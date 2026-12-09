@@ -1,0 +1,286 @@
+//! Invitations: by email and by link, accept, decline, expiry, revoke, seat limits, duplicates.
+
+mod common;
+
+use common::{error, organization, user};
+use laravel::event;
+use laravel::mail;
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
+use laravel_organization::prelude::*;
+use laravel_organization::{
+    Error, InvitationDeclined, InvitationMail, InvitationRevoked, MemberInvited, MemberJoined,
+    OrganizationServiceProvider, PlanProvider, async_trait,
+};
+
+#[laravel::test(app = common::create)]
+async fn an_email_invitation_is_sent_and_accepted() {
+    let mail = mail::fake();
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+
+    let invitation = acme
+        .invite("Dana@Example.com ")
+        .as_role(Role::Admin)
+        .invited_by(&taylor)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invitation.email.as_deref(), Some("dana@example.com"));
+    assert_eq!(invitation.role, Role::Admin);
+    assert_eq!(invitation.invited_by, Some(taylor.id));
+    assert!(
+        invitation
+            .url()
+            .ends_with(&format!("/invitations/{}", invitation.token))
+    );
+    mail.assert_sent_where::<InvitationMail>(|sent| {
+        sent.has_to("dana@example.com")
+            && sent.subject() == "You're invited to join Acme"
+            && sent
+                .html()
+                .is_some_and(|html| html.contains(&invitation.url()) && html.contains("as admin"))
+    });
+
+    let dana = user("Dana").await;
+    let found = Invitation::find_by_token_or_fail(&invitation.token)
+        .await
+        .unwrap();
+    let member = found.accept(&dana).await.unwrap();
+    assert_eq!(member.role, Role::Admin);
+    assert_eq!(dana.role_in(&acme).await.unwrap(), Some(Role::Admin));
+
+    let again = Invitation::find_by_token_or_fail(&invitation.token)
+        .await
+        .unwrap();
+    assert!(again.accepted_at.is_some());
+    assert_eq!(
+        error(&again.accept(&dana).await.unwrap_err()),
+        Error::InvitationClosed("accepted")
+    );
+}
+
+#[laravel::test(app = common::create)]
+async fn an_email_invitation_is_only_for_its_address() {
+    let _mail = mail::fake();
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let invitation = acme.invite("dana@example.com").send().await.unwrap();
+
+    let sam = user("Sam").await;
+    let wrong = invitation.accept(&sam).await.unwrap_err();
+    assert_eq!(
+        error(&wrong),
+        Error::WrongRecipient {
+            email: "dana@example.com".into()
+        }
+    );
+    assert!(!sam.is_member_of(&acme).await.unwrap());
+}
+
+#[laravel::test(app = common::create)]
+async fn a_link_lets_several_people_join_until_it_expires(app: Application) {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let link = acme
+        .invite_link()
+        .as_role(Role::Member)
+        .expires_in(2.days())
+        .create()
+        .await
+        .unwrap();
+    assert!(link.is_link());
+
+    let dana = user("Dana").await;
+    let sam = user("Sam").await;
+    link.accept(&dana).await.unwrap();
+    link.accept(&sam).await.unwrap();
+    assert_eq!(acme.members().await.unwrap().len(), 3);
+    let used = Invitation::find_by_token(&link.token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(used.uses, 2);
+
+    let twice = used.accept(&dana).await.unwrap_err();
+    assert!(matches!(error(&twice), Error::AlreadyAMember { .. }));
+
+    app.travel(3.days());
+    let late = user("Late").await;
+    assert_eq!(
+        error(&used.accept(&late).await.unwrap_err()),
+        Error::InvitationExpired
+    );
+}
+
+#[laravel::test(app = common::create)]
+async fn an_email_invitation_expires_after_the_configured_lifetime(app: Application) {
+    let _mail = mail::fake();
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let invitation = acme.invite("dana@example.com").send().await.unwrap();
+
+    app.travel(6.days());
+    let pending = acme
+        .invitations()
+        .filter(Invitation::is_pending())
+        .count()
+        .await
+        .unwrap();
+    assert_eq!(pending, 1);
+    app.travel(2.days());
+    let dana = user("Dana").await;
+    assert_eq!(
+        error(&invitation.accept(&dana).await.unwrap_err()),
+        Error::InvitationExpired
+    );
+    let pending = acme
+        .invitations()
+        .filter(Invitation::is_pending())
+        .count()
+        .await
+        .unwrap();
+    assert_eq!(pending, 0);
+}
+
+#[laravel::test(app = common::create)]
+async fn an_invitation_may_be_declined_or_revoked() {
+    let events = event::fake()
+        .only::<MemberInvited>()
+        .only::<InvitationDeclined>()
+        .only::<InvitationRevoked>()
+        .only::<MemberJoined>();
+    let _mail = mail::fake();
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let dana = user("Dana").await;
+
+    let mut declined = acme.invite("dana@example.com").send().await.unwrap();
+    declined.decline().await.unwrap();
+    assert_eq!(
+        error(&declined.accept(&dana).await.unwrap_err()),
+        Error::InvitationClosed("declined")
+    );
+
+    let mut revoked = acme.invite("dana@example.com").send().await.unwrap();
+    revoked.revoke().await.unwrap();
+    assert_eq!(
+        error(&revoked.accept(&dana).await.unwrap_err()),
+        Error::InvitationClosed("revoked")
+    );
+    assert_eq!(
+        error(&revoked.revoke().await.unwrap_err()),
+        Error::InvitationClosed("revoked")
+    );
+
+    let mut link = acme.invite_link().create().await.unwrap();
+    assert_eq!(
+        error(&link.decline().await.unwrap_err()),
+        Error::LinkCannotBeDeclined
+    );
+    link.revoke().await.unwrap();
+    assert_eq!(
+        error(&link.accept(&dana).await.unwrap_err()),
+        Error::InvitationClosed("revoked")
+    );
+
+    events.assert_dispatched_times::<MemberInvited>(3);
+    events.assert_dispatched_times::<InvitationDeclined>(1);
+    events.assert_dispatched_times::<InvitationRevoked>(2);
+    events.assert_not_dispatched::<MemberJoined>();
+}
+
+#[laravel::test(app = common::create)]
+async fn a_pending_invitation_or_a_member_cant_be_invited_again() {
+    let _mail = mail::fake();
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    acme.invite("dana@example.com").send().await.unwrap();
+
+    let duplicate = acme.invite("DANA@example.com").send().await.unwrap_err();
+    assert!(matches!(error(&duplicate), Error::AlreadyInvited { .. }));
+
+    let member = acme.invite("taylor@example.com").send().await.unwrap_err();
+    assert!(matches!(error(&member), Error::AlreadyAMember { .. }));
+
+    // Another organization may invite the same address.
+    let globex = organization("Globex", &taylor).await;
+    globex.invite("dana@example.com").send().await.unwrap();
+}
+
+#[laravel::test(app = common::create)]
+async fn an_unknown_token_is_a_404(app: Application) {
+    let _ = &app;
+    let missing = Invitation::find_by_token_or_fail("nope").await.unwrap_err();
+    assert_eq!(missing.status().as_u16(), 404);
+    assert!(Invitation::find_by_token("nope").await.unwrap().is_none());
+}
+
+/// Three seats in every organization.
+struct ThreeSeats;
+
+#[async_trait]
+impl PlanProvider for ThreeSeats {
+    async fn seats(&self, _organization: &Organization) -> laravel::Result<Option<u64>> {
+        Ok(Some(3))
+    }
+}
+
+fn three_seats() -> Application {
+    common::configure_with(OrganizationServiceProvider::new().plans(ThreeSeats)).create()
+}
+
+#[laravel::test(app = three_seats)]
+async fn the_plans_seat_limit_refuses_more_members() {
+    let _mail = mail::fake();
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let dana = user("Dana").await;
+    acme.add_member(&dana, Role::Member).await.unwrap();
+
+    // The owner, Dana and one invitation fill the three seats...
+    let invitation = acme.invite("sam@example.com").send().await.unwrap();
+    let full = acme.invite("lee@example.com").send().await.unwrap_err();
+    assert!(matches!(
+        error(&full),
+        Error::SeatLimitReached { seats: 3, .. }
+    ));
+
+    // ...a link can't go past them either...
+    let link = acme.invite_link().create().await.unwrap();
+    let sam = user("Sam").await;
+    invitation.accept(&sam).await.unwrap();
+    let lee = user("Lee").await;
+    let refused = link.accept(&lee).await.unwrap_err();
+    assert!(matches!(error(&refused), Error::SeatLimitReached { .. }));
+    assert!(!lee.is_member_of(&acme).await.unwrap());
+
+    // ...nor can adding a member directly.
+    let direct = acme.add_member(&lee, Role::Member).await.unwrap_err();
+    assert!(matches!(error(&direct), Error::SeatLimitReached { .. }));
+    assert!(error(&direct).to_string().contains("all 3 of its seats"));
+}
+
+#[laravel::test(app = common::create)]
+async fn accepting_dispatches_member_joined_with_the_invitation() {
+    let events = event::fake().only::<MemberJoined>();
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let link = acme
+        .invite_link()
+        .as_role(Role::Admin)
+        .create()
+        .await
+        .unwrap();
+    let dana = user("Dana").await;
+    link.accept(&dana).await.unwrap();
+
+    events.assert_dispatched_where::<MemberJoined>(|event| {
+        event.user_id == dana.id
+            && event.role == Role::Admin
+            && event
+                .invitation
+                .as_ref()
+                .is_some_and(|invitation| invitation.id == link.id)
+    });
+}

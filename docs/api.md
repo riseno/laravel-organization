@@ -1,0 +1,154 @@
+# API reference
+
+Every public item of `laravel_organization`, one line each. `use laravel_organization::prelude::*;`
+imports the traits and the common types. Methods return `laravel::Result`; a failure carries an
+[`Error`](#error) with its HTTP status.
+
+## Setup
+
+| Item | Signature | Does |
+| --- | --- | --- |
+| `OrganizationServiceProvider<U>` | `::<User>::new()` | Registers migrations, commands, the invitation view, events, the session the switcher uses, and the guard |
+| | `.roles([Role, ..])` | The roles, highest first; must include `Role::Owner` |
+| | `.plans(impl PlanProvider)` | Seat limits; `Unlimited` by default |
+| | `.isolation(impl Isolation)` | How tenants are kept apart; `SharedDatabase` by default |
+| `HasOrganizations` | `impl HasOrganizations for User {}` | The user as a member; needs `Model<Key = i64>` |
+| `OrganizationConfig` | section | `resolvers`, `header`, `project_header`, `domain`, `personal`, `invitation_lifetime`, `invitation_url`, `roles` |
+| `Resolver` | `Domain`, `Subdomain`, `Path`, `Header`, `Session` | `Resolver::ALL` is the default order; `.name()`; parses from its name |
+
+## Tenants
+
+| Item | Signature | Does |
+| --- | --- | --- |
+| `Organization` | `#[model]`: `id, owner_id, name, slug, personal, domain, settings, deleted_at, created_at, updated_at` | Created with `create!(Organization { name, owner_id })`; slug from the name, unique; route key `slug` |
+| | `.projects()`, `.invitations()` | Relation queries |
+| | `Organization::current() -> Option<Organization>` | The current organization |
+| | `.make_current()`, `Organization::forget_current()` | Set or clear it |
+| | `.execute(\|\| work).await -> output` | Run `work` as this organization, then restore the previous |
+| | `.trash()`, `.restore()`, `.trashed() -> bool` | Soft deletes; `delete()` removes for good |
+| | `.transfer_ownership(&user)` | Make a member the owner; the old owner becomes the highest role below owner |
+| | `.invite(email) -> PendingInvitation` | Start an email invitation |
+| | `.invite_link() -> PendingInviteLink` | Start an invitation link |
+| `Project` | `#[model]`, `#[belongs_to_organization]`: `id, organization_id, owner_id, name, slug, settings, deleted_at, created_at, updated_at` | Created with `create!(org.projects() { name })`; slug unique in the organization; owner defaults to the organization's |
+| | `Project::current() -> Option<Project>` | The current project |
+| | `.execute(\|\| work).await -> Result<output>` | Run `work` with this project and its organization current |
+| | `.trash()`, `.restore()`, `.trashed()` | Soft deletes |
+| | `.organization()` | Relation query |
+| `Tenant` | trait: `LEVEL`, `organization_id()`, `owner_id()`, `parents()` | A level with members; implemented by `Organization`, `Project`, and an app's own level |
+| | `.members() -> Vec<Member>` | Everyone with a role here, owner first |
+| | `.add_member(&user, role) -> Member` | Organization: join (checks seats). Below: set an override |
+| | `.update_role(&user, role) -> Member` | Change the role here |
+| | `.remove_member(&user)` | Organization: leave, with every override. Below: clear the override |
+| `Member` | `user_id, role, inherited, joined_at` | A member's role somewhere |
+
+## Users and roles
+
+| Item | Signature | Does |
+| --- | --- | --- |
+| `HasOrganizations` | `.organizations() -> Vec<Organization>` | Owned or joined, not trashed, oldest first |
+| | `.role_in(&tenant) -> Option<Role>` | Override here, else the nearest above, else the organization role |
+| | `.has_role_in(&tenant, role) -> bool` | That role or a higher one |
+| | `.is_member_of(&tenant) -> bool` | Any role there |
+| | `.owns(&organization) -> bool` | Is the owner |
+| | `.switch_to(&organization)` | Make it current and keep it in the session |
+| | `.invitation_email() -> Option<String>` | The `email` column; override for another source |
+| `Role` | `Owner`, `Admin`, `Member`, `Custom(&'static str)` | Compares and stores by name |
+| | `Role::custom(name)`, `.name()`, `Role::DEFAULT` | A role of your own, its name, the default list |
+
+## Invitations
+
+| Item | Signature | Does |
+| --- | --- | --- |
+| `PendingInvitation` | `.as_role(role)`, `.expires_in(span)`, `.invited_by(&user)` | Options; `Role::Member` and `ORGANIZATION_INVITATION_LIFETIME` by default |
+| | `.send() -> Invitation` | Store and email it; refuses members, pending duplicates and a full plan |
+| `PendingInviteLink` | `.as_role(role)`, `.expires_in(span)`, `.invited_by(&user)` | Options |
+| | `.create() -> Invitation` | Store the link |
+| `Invitation` | `#[model]`: `id, organization_id, email, role, token, invited_by, uses, expires_at, accepted_at, declined_at, revoked_at, created_at, updated_at` | `email` is `None` for a link |
+| | `Invitation::find_by_token(token) -> Option<Invitation>` | Look it up |
+| | `Invitation::find_by_token_or_fail(token) -> Invitation` | Or a `404` |
+| | `Invitation::is_pending() -> Condition` | Open and unexpired, for `.filter(..)` |
+| | `.url() -> String` | The accept page, from `ORGANIZATION_INVITATION_URL` |
+| | `.accept(&user) -> Member` | Join with its role; checks expiry, recipient, membership, seats |
+| | `.decline()`, `.revoke()` | Close it |
+| | `.is_link() -> bool` | Link or email |
+| `InvitationMail` | `#[derive(Mailable)]`: `organization, email, role, url, expires_on` | The email; view `organization::mail.invitation` |
+| `PlanProvider` | `async fn seats(&self, &Organization) -> Result<Option<u64>>` | Seats including the owner; `None` for no limit |
+| `Unlimited` | `PlanProvider` | Any number of members |
+
+## The current tenant
+
+| Item | Signature | Does |
+| --- | --- | --- |
+| `IdentifyOrganization` | middleware | Resolves the organization (and the project from `{project}` or `X-Project`), checks membership, makes them current, shares them with views and Inertia |
+| `Current<T>` | extractor for `Organization` and `Project` | The current one, or `NoCurrentOrganization` / `NoCurrentProject` |
+| `without_organization_scope(future).await` | fn | Run `future` with the tenant checks off |
+
+## Scoped models
+
+| Item | Signature | Does |
+| --- | --- | --- |
+| `#[belongs_to_organization]` | attribute above `#[model]`, needs `organization_id: i64` | Implements `BelongsToTenant`, adds the hooks, registers the table with the guard |
+| `#[belongs_to_project]` | attribute above `#[model]`, needs `project_id: i64` | The same for the current project, plus `BelongsToProject` |
+| `BelongsToTenant` | `M::scoped() -> Builder<M>` | The current tenant's rows |
+| | `M::tenant_scope() -> Condition` | The condition, for relations and eager loads |
+| | `M::without_organization_scope() -> Builder<M>` | Every tenant's rows |
+| `BelongsToProject` | `M::without_project_scope() -> Builder<M>` | Every project's rows in the current organization |
+| `Scoped<M>` | extractor | Route model binding within the current tenant; another tenant's key is a `404` |
+| `hooks::creating`, `hooks::updating`, `hooks::deleting` | fns | The tenant checks, for a model with `#[model(hooks)]` of its own |
+| `Isolation` | `connection(&Organization) -> Option<String>`, `scopes_rows() -> bool` | How tenants are kept apart |
+| `SharedDatabase` | `Isolation` | One database, rows scoped by their tenant column; the only mode so far |
+
+## Policies
+
+| Item | Abilities |
+| --- | --- |
+| `OrganizationPolicy` | `view` (members), `update`, `invite`, `manage_members`, `create_project` (admins), `delete`, `transfer_ownership` (owner) |
+| `ProjectPolicy` | `view` (members), `update`, `delete`, `manage_members` (admins, by the role in the project) |
+
+Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`.
+
+## Events
+
+| Event | Fields |
+| --- | --- |
+| `OrganizationCreated` | `organization` |
+| `OrganizationTrashed`, `OrganizationRestored` | `organization` |
+| `ProjectCreated`, `ProjectTrashed`, `ProjectRestored` | `project` |
+| `MemberInvited` | `organization, invitation` |
+| `InvitationDeclined`, `InvitationRevoked` | `invitation` |
+| `MemberJoined` | `organization, user_id, role, invitation: Option<Invitation>` |
+| `MemberRemoved` | `organization, user_id` |
+| `RoleChanged` | `organization, level, tenant_id, user_id, from, to` |
+| `OwnershipTransferred` | `organization, from, to` |
+| `OrganizationSwitched` | `organization, user_id` |
+
+## Commands
+
+| Command | Does |
+| --- | --- |
+| `organization:create <name> --owner <email> [--slug <slug>] [--personal]` | Create an organization |
+| `organization:list [--trashed]` | List organizations with owner, member count and status |
+
+## Error
+
+| Variant | Status | When |
+| --- | --- | --- |
+| `NoCurrentOrganization`, `NoCurrentProject` | 500 | Scoped code ran with no tenant current |
+| `UnscopedQuery { model, table, column, level }` | 500 | A query of a scoped table without its tenant column |
+| `CrossTenantWrite { model, level }` | 403 | A write to another tenant's row, or moving a row |
+| `OrganizationNotFound(name)`, `ProjectNotFound(name)` | 404 | The request names nothing that exists |
+| `NoOrganizationNamed` | 404 | No resolver found a name |
+| `Unauthenticated` | 401 | A guest on an organization's route |
+| `NotAMember { organization }` | 403 | Not a member |
+| `AlreadyAMember { organization }`, `AlreadyInvited { email, organization }` | 409 | Duplicate membership or invitation |
+| `SeatLimitReached { organization, seats }` | 403 | The plan is full |
+| `InvitationExpired`, `InvitationClosed(how)` | 410 | Expired, or accepted, declined or revoked |
+| `WrongRecipient { email }` | 403 | An email invitation for another address |
+| `LinkCannotBeDeclined` | 409 | `decline()` on a link |
+| `InvitationNotFound` | 404 | No invitation has the token |
+| `OwnerCannotChange { organization }` | 409 | Removing, demoting or overriding the owner |
+| `OwnerIsTransferred` | 422 | Giving `Role::Owner` as a role |
+| `NotInOrganization { organization }` | 409 | A project role for a non-member |
+| `UnknownRole { role, roles }` | 500 | A role that isn't configured |
+| `NoEmail(type)` | 500 | The user type has no `email` for an email invitation |
+| `NoSession` | 500 | `switch_to` on a route without a session |

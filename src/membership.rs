@@ -1,0 +1,370 @@
+use std::any::Any;
+
+use laravel::model::{create, model, update};
+use laravel::time::Timestamp;
+use serde::Serialize;
+
+use crate::{
+    Error, MemberJoined, MemberRemoved, Organization, Role, RoleChanged, Tenant, service_provider,
+};
+
+/// A member's role at one level. The organization's row makes them a member, and a lower
+/// level's row overrides their role there. The owner has no row: `owner_id` makes them one.
+#[model]
+pub(crate) struct Membership {
+    pub(crate) id: i64,
+    pub(crate) organization_id: i64,
+    pub(crate) user_id: i64,
+    pub(crate) level: String,
+    pub(crate) tenant_id: i64,
+    pub(crate) role: Role,
+    pub(crate) created_at: Timestamp,
+    pub(crate) updated_at: Timestamp,
+}
+
+impl Membership {
+    /// The user's row at one level of the organization.
+    pub(crate) async fn of(
+        organization_id: i64,
+        user_id: i64,
+        level: &str,
+        tenant_id: i64,
+    ) -> laravel::Result<Option<Self>> {
+        Self::query()
+            .filter(
+                Self::organization_id.eq(organization_id)
+                    & Self::user_id.eq(user_id)
+                    & Self::level.eq(level)
+                    & Self::tenant_id.eq(tenant_id),
+            )
+            .first()
+            .await
+    }
+}
+
+/// A member of an organization or a project, with the role they have there.
+///
+/// ```no_run
+/// use laravel_organization::{Role, Tenant};
+///
+/// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+/// let admins = acme
+///     .members()
+///     .await?
+///     .into_iter()
+///     .filter(|member| member.role == Role::Admin);
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Member {
+    /// The user's key.
+    pub user_id: i64,
+    /// Their role here.
+    pub role: Role,
+    /// Whether the role comes from a level above, as an organization role does in a project
+    /// without an override.
+    pub inherited: bool,
+    /// When they joined the organization.
+    pub joined_at: Timestamp,
+}
+
+/// The organization `tenant` is, or belongs to.
+pub(crate) async fn organization_of<T: Tenant>(tenant: &T) -> laravel::Result<Organization> {
+    match (tenant as &dyn Any).downcast_ref::<Organization>() {
+        Some(organization) => Ok(organization.clone()),
+        None => Organization::find_or_fail(tenant.organization_id()).await,
+    }
+}
+
+/// Every row of the organization, or of one user in it.
+async fn rows(organization_id: i64, user_id: Option<i64>) -> laravel::Result<Vec<Membership>> {
+    let mut query = Membership::query().filter(Membership::organization_id.eq(organization_id));
+    if let Some(user_id) = user_id {
+        query = query.filter(Membership::user_id.eq(user_id));
+    }
+    query.order_by(Membership::id).get().await
+}
+
+/// The user's role in `tenant` and whether it's inherited, from the organization's `rows`: the
+/// override nearest to `tenant`, else the organization role. `None` when they aren't in the
+/// organization, or are its owner, whom the caller checks first.
+fn effective<T: Tenant>(tenant: &T, user_id: i64, rows: &[Membership]) -> Option<(Role, bool)> {
+    let joined = |level: &str, id: i64| {
+        rows.iter()
+            .find(|row| row.user_id == user_id && row.level == level && row.tenant_id == id)
+    };
+    let member = joined(Organization::LEVEL, tenant.organization_id())?;
+    if T::LEVEL != Organization::LEVEL && tenant.owner_id() == user_id {
+        return Some((Role::Owner, false));
+    }
+    let own = (T::LEVEL, tenant.__id());
+    for (level, id) in std::iter::once(own).chain(tenant.parents()) {
+        if level == Organization::LEVEL {
+            break;
+        }
+        if let Some(row) = joined(level, id) {
+            return Some((row.role, level != T::LEVEL));
+        }
+    }
+    Some((member.role, T::LEVEL != Organization::LEVEL))
+}
+
+pub(crate) async fn role_of<T: Tenant>(tenant: &T, user_id: i64) -> laravel::Result<Option<Role>> {
+    let organization = organization_of(tenant).await?;
+    if organization.owner_id == user_id {
+        return Ok(Some(Role::Owner));
+    }
+    let rows = rows(organization.id, Some(user_id)).await?;
+    Ok(effective(tenant, user_id, &rows).map(|(role, _)| role))
+}
+
+pub(crate) async fn members<T: Tenant>(tenant: &T) -> laravel::Result<Vec<Member>> {
+    let organization = organization_of(tenant).await?;
+    let rows = rows(organization.id, None).await?;
+    let owner = Member {
+        user_id: organization.owner_id,
+        role: Role::Owner,
+        inherited: T::LEVEL != Organization::LEVEL,
+        joined_at: organization.created_at,
+    };
+    let members = rows
+        .iter()
+        .filter(|row| row.level == Organization::LEVEL)
+        .filter_map(|row| {
+            let (role, inherited) = effective(tenant, row.user_id, &rows)?;
+            Some(Member {
+                user_id: row.user_id,
+                role,
+                inherited,
+                joined_at: row.created_at,
+            })
+        });
+    Ok(std::iter::once(owner).chain(members).collect())
+}
+
+/// The role a caller may give: configured, and not owner.
+fn assignable(role: Role) -> laravel::Result<Role> {
+    if role == Role::Owner {
+        return Err(Error::OwnerIsTransferred.into());
+    }
+    Ok(Role::from_name(role.name())?)
+}
+
+pub(crate) async fn add<T: Tenant>(
+    tenant: &T,
+    user_id: i64,
+    role: Role,
+) -> laravel::Result<Member> {
+    let role = assignable(role)?;
+    let organization = organization_of(tenant).await?;
+    if T::LEVEL != Organization::LEVEL {
+        return set_override(tenant, &organization, user_id, role).await;
+    }
+    if role_of(&organization, user_id).await?.is_some() {
+        return Err(Error::AlreadyAMember {
+            organization: organization.name,
+        }
+        .into());
+    }
+    service_provider::check_seats(&organization, 1).await?;
+    let row = join(&organization, user_id, role).await?;
+    MemberJoined {
+        organization,
+        user_id,
+        role,
+        invitation: None,
+    }
+    .dispatch()
+    .await?;
+    Ok(Member {
+        user_id,
+        role,
+        inherited: false,
+        joined_at: row.created_at,
+    })
+}
+
+/// Adds the organization's row for a new member.
+pub(crate) async fn join(
+    organization: &Organization,
+    user_id: i64,
+    role: Role,
+) -> laravel::Result<Membership> {
+    create!(Membership {
+        organization_id: organization.id,
+        user_id,
+        level: Organization::LEVEL,
+        tenant_id: organization.id,
+        role,
+    })
+    .await
+}
+
+pub(crate) async fn update_role<T: Tenant>(
+    tenant: &T,
+    user_id: i64,
+    role: Role,
+) -> laravel::Result<Member> {
+    let role = assignable(role)?;
+    let organization = organization_of(tenant).await?;
+    if T::LEVEL != Organization::LEVEL {
+        return set_override(tenant, &organization, user_id, role).await;
+    }
+    if organization.owner_id == user_id {
+        return Err(Error::OwnerCannotChange {
+            organization: organization.name,
+        }
+        .into());
+    }
+    let mut row = Membership::of(
+        organization.id,
+        user_id,
+        Organization::LEVEL,
+        organization.id,
+    )
+    .await?
+    .ok_or_else(|| Error::NotAMember {
+        organization: organization.name.clone(),
+    })?;
+    let from = row.role;
+    update!(row { role }).await?;
+    if from != role {
+        RoleChanged {
+            organization: organization.clone(),
+            level: T::LEVEL,
+            tenant_id: organization.id,
+            user_id,
+            from,
+            to: role,
+        }
+        .dispatch()
+        .await?;
+    }
+    Ok(Member {
+        user_id,
+        role,
+        inherited: false,
+        joined_at: row.created_at,
+    })
+}
+
+/// Sets the user's role in a project or another level below the organization.
+async fn set_override<T: Tenant>(
+    tenant: &T,
+    organization: &Organization,
+    user_id: i64,
+    role: Role,
+) -> laravel::Result<Member> {
+    if organization.owner_id == user_id {
+        return Err(Error::OwnerCannotChange {
+            organization: organization.name.clone(),
+        }
+        .into());
+    }
+    let rows = rows(organization.id, Some(user_id)).await?;
+    let Some((from, _)) = effective(tenant, user_id, &rows) else {
+        return Err(Error::NotInOrganization {
+            organization: organization.name.clone(),
+        }
+        .into());
+    };
+    let joined_at = rows
+        .iter()
+        .find(|row| row.level == Organization::LEVEL)
+        .map_or(organization.created_at, |row| row.created_at);
+    match rows
+        .into_iter()
+        .find(|row| row.level == T::LEVEL && row.tenant_id == tenant.__id())
+    {
+        Some(mut row) => update!(row { role }).await?,
+        None => {
+            create!(Membership {
+                organization_id: organization.id,
+                user_id,
+                level: T::LEVEL,
+                tenant_id: tenant.__id(),
+                role,
+            })
+            .await?;
+        }
+    }
+    if from != role {
+        RoleChanged {
+            organization: organization.clone(),
+            level: T::LEVEL,
+            tenant_id: tenant.__id(),
+            user_id,
+            from,
+            to: role,
+        }
+        .dispatch()
+        .await?;
+    }
+    Ok(Member {
+        user_id,
+        role,
+        inherited: false,
+        joined_at,
+    })
+}
+
+pub(crate) async fn remove<T: Tenant>(tenant: &T, user_id: i64) -> laravel::Result<()> {
+    let organization = organization_of(tenant).await?;
+    if organization.owner_id == user_id {
+        return Err(Error::OwnerCannotChange {
+            organization: organization.name,
+        }
+        .into());
+    }
+    if T::LEVEL != Organization::LEVEL {
+        let Some(row) = Membership::of(organization.id, user_id, T::LEVEL, tenant.__id()).await?
+        else {
+            return Ok(());
+        };
+        let from = row.role;
+        row.delete().await?;
+        let to = role_of(tenant, user_id).await?.unwrap_or(from);
+        if from != to {
+            RoleChanged {
+                organization,
+                level: T::LEVEL,
+                tenant_id: tenant.__id(),
+                user_id,
+                from,
+                to,
+            }
+            .dispatch()
+            .await?;
+        }
+        return Ok(());
+    }
+    let removed = Membership::query()
+        .filter(Membership::organization_id.eq(organization.id) & Membership::user_id.eq(user_id))
+        .delete()
+        .await?;
+    if removed == 0 {
+        return Err(Error::NotAMember {
+            organization: organization.name,
+        }
+        .into());
+    }
+    MemberRemoved {
+        organization,
+        user_id,
+    }
+    .dispatch()
+    .await
+}
+
+/// The organizations the user owns or is a member of, oldest first, without trashed ones.
+pub(crate) async fn organizations_of(user_id: i64) -> laravel::Result<Vec<Organization>> {
+    let joined = Membership::query()
+        .filter(Membership::user_id.eq(user_id) & Membership::level.eq(Organization::LEVEL))
+        .select_column(Membership::organization_id);
+    Organization::query()
+        .filter(Organization::deleted_at.is_null())
+        .filter(Organization::owner_id.eq(user_id) | Organization::id.is_in(joined))
+        .order_by(Organization::id)
+        .get()
+        .await
+}

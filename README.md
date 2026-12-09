@@ -1,0 +1,380 @@
+# laravel-organization
+
+SaaS accounts and tenancy for [Laravel Rust](https://laravel.com/rust): organizations and their projects, members with roles that projects inherit, invitations by email or link, the current organization from the domain, subdomain, path, header or session, and models whose rows belong to it. Tenants share one database; a query of a scoped model that forgets the scope fails instead of returning another organization's rows.
+
+Requires Rust 1.99 or newer and `laravel-rust` 0.3.0.
+
+## At a glance
+
+```rust
+// Set up: src/app.rs and src/models/user.rs
+providers.add(OrganizationServiceProvider::<User>::new());
+impl HasOrganizations for User {}
+
+// Organizations and projects are models
+let acme = create!(Organization { name: "Acme", owner_id: user.id }).await?;  // slug "acme"
+let website = create!(acme.projects() { name: "Website" }).await?;
+
+// Members and roles: Owner, Admin, Member, or your own
+acme.add_member(&dana, Role::Member).await?;
+acme.update_role(&dana, Role::Admin).await?;
+website.add_member(&sam, Role::Admin).await?;        // overrides Sam's role in this project
+user.has_role_in(&website, Role::Admin).await?;      // that role or higher, inherited unless overridden
+acme.transfer_ownership(&dana).await?;
+acme.remove_member(&sam).await?;
+
+// Invitations
+acme.invite("lee@example.com").as_role(Role::Admin).send().await?;
+let link = acme.invite_link().expires_in(7.days()).create().await?;   // link.url()
+Invitation::find_by_token_or_fail(&token).await?.accept(&user).await?;
+
+// The current organization
+route.middleware((Authenticate, IdentifyOrganization)).group(|route| { /* .. */ });
+user.switch_to(&acme).await?;                        // kept in the session
+Organization::current();                             // Option<Organization>
+pub async fn show(Current(org): Current<Organization>) { /* .. */ }
+acme.execute(|| Invoice::scoped().get()).await?;     // in a command, job or test
+
+// Scoped models
+#[belongs_to_organization]                           // or #[belongs_to_project]
+#[model]
+pub struct Invoice { pub id: i64, pub organization_id: i64, pub number: String }
+
+Invoice::scoped().get().await?;                      // the current organization's rows only
+create!(Invoice { number: "1001" }).await?;          // organization_id filled in
+user.invoices().filter(Invoice::tenant_scope());     // a relation, in the tenant
+pub async fn show(Scoped(invoice): Scoped<Invoice>)  // route binding, in the tenant
+Invoice::without_organization_scope().get().await?;  // every organization's, on purpose
+Invoice::all().await?;                               // Err(UnscopedQuery): forgot the scope
+
+// Policies, events, commands
+user.authorize(OrganizationPolicy::invite, &acme).await?;
+// OrganizationCreated, ProjectCreated, MemberInvited, MemberJoined, RoleChanged, OwnershipTransferred, ...
+// laravel organization:create "Acme" --owner dana@example.com     laravel organization:list
+```
+
+`docs/api.md` lists every public type and method.
+
+- [Installation](#installation)
+- [Organizations and projects](#organizations-and-projects)
+- [Members and roles](#members-and-roles)
+- [Invitations](#invitations)
+- [The current organization](#the-current-organization)
+- [Scoped models](#scoped-models): [how the scope is enforced](#how-the-scope-is-enforced)
+- [Policies](#policies), [events](#events), [commands](#commands), [configuration](#configuration)
+- [Testing](#testing)
+- [Trying it out](#trying-it-out)
+- [What isn't supported yet](#what-isnt-supported-yet)
+
+## Installation
+
+```toml
+[dependencies]
+laravel-organization = { git = "https://github.com/riseno/laravel-organization" }
+```
+
+The default `database` feature is the whole package: organizations live in the database, through the application's driver, such as `laravel-rust`'s `database-postgres`. The `inertia` feature shares the current organization and project with Inertia pages.
+
+Register the provider with your user model in `src/app.rs`, implement `HasOrganizations` for the model, then run `migrate`:
+
+```rust
+use laravel_organization::OrganizationServiceProvider;
+
+.with_providers(|providers| {
+    providers.add(OrganizationServiceProvider::<User>::new());
+})
+```
+
+```rust
+// src/models/user.rs
+impl laravel_organization::HasOrganizations for User {}
+```
+
+The provider adds the `organizations`, `projects`, `memberships` and `invitations` tables, the `organization:*` commands, the invitation email's view, and the guard that fails unscoped queries. `use laravel_organization::prelude::*;` brings the traits and types into scope.
+
+## Organizations and projects
+
+`Organization` and `Project` are `#[model]`s, so `create!`, `update!`, queries and route model binding work as for your own models. Each has a name, a slug made from the name, an owner, `settings` (a JSON object), soft deletes and timestamps:
+
+```rust
+use laravel::model::create;
+use laravel_organization::prelude::*;
+
+let acme = create!(Organization { name: "Acme", owner_id: user.id }).await?;
+let website = create!(acme.projects() { name: "Website" }).await?;
+
+assert_eq!((acme.slug.as_str(), website.slug.as_str()), ("acme", "website"));
+assert_eq!(website.owner_id, user.id); // the organization's owner unless the create names one
+```
+
+A slug is unique: among organizations for an organization, within its organization for a project. A taken one gets `-2`, `-3` and so on. Route model binding finds both by slug, as in `/{organization}/projects/{project}`.
+
+`trash()` soft deletes and `restore()` brings back; a trashed organization resolves to no request and lists in no user's organizations. `delete()` removes the row and, through foreign keys, everything that belongs to it. `OrganizationCreated` and `ProjectCreated` follow every create.
+
+Projects are the default second level. An application that needs only organizations doesn't use them. One that needs a level below projects, such as environments, gives its model the same columns and implements `Tenant`, and roles inherit into it the same way; see `Tenant`'s documentation.
+
+## Members and roles
+
+The owner is `owner_id`. Everyone else is a member with a role, which projects inherit unless a project overrides it:
+
+```rust
+acme.add_member(&dana, Role::Member).await?;
+website.add_member(&dana, Role::Admin).await?; // an override, in this project only
+
+dana.role_in(&acme).await?;            // Some(Role::Member)
+dana.role_in(&website).await?;         // Some(Role::Admin)
+dana.has_role_in(&docs, Role::Admin).await?; // false: Docs inherits Member
+
+website.remove_member(&dana).await?;   // back to Member in Website
+acme.remove_member(&dana).await?;      // out of Acme and its projects
+```
+
+`has_role_in` asks for a role or a higher one, by the order of the roles. `members()` lists everyone with their role there, the owner first, and whether the role is inherited. `user.organizations()` lists what the user owns or belongs to, `user.is_member_of(&tenant)` and `user.owns(&org)` answer the obvious.
+
+The owner can't be removed, demoted or overridden; `acme.transfer_ownership(&dana)` makes a member the owner, and the previous owner becomes the highest role below owner. A project role needs the user in the organization first.
+
+The roles are `Role::Owner`, `Role::Admin` and `Role::Member` by default. List your own, highest first:
+
+```rust
+const BILLING: Role = Role::custom("billing");
+
+OrganizationServiceProvider::<User>::new().roles([Role::Owner, Role::Admin, BILLING, Role::Member])
+```
+
+An enum of your own works too, through `From<YourRole> for Role`. A role that isn't listed is refused with `UnknownRole`, and so is a list without `Role::Owner`, when the application starts.
+
+## Invitations
+
+An email invitation is for one address and used once; a link is for whoever holds it, until it expires or is revoked:
+
+```rust
+acme.invite("dana@example.com").as_role(Role::Admin).invited_by(&taylor).send().await?;
+let link = acme.invite_link().as_role(Role::Member).expires_in(7.days()).create().await?;
+let url = link.url();
+```
+
+`send` emails the link with the `organization::mail.invitation` view, on `laravel::mail`; put your own at `resources/views/vendor/organization/mail/invitation.html`. Invitations last `ORGANIZATION_INVITATION_LIFETIME` minutes, 7 days by default, and their URL is `ORGANIZATION_INVITATION_URL` with the token, `/invitations/{token}` by default. Route that page to a handler that accepts:
+
+```rust
+// POST /invitations/{token}
+pub async fn accept(user: Authenticated<User>, Params(token): Params<String>) -> laravel::Result<Redirect> {
+    Invitation::find_by_token_or_fail(&token).await?.accept(&*user).await?;
+    Ok(Redirect::to("/dashboard"))
+}
+```
+
+`accept` checks that the invitation is open and unexpired, that an email invitation is for the user's `email`, that they aren't a member already, and the seats, then adds them with the invitation's role. `decline()` turns down an email invitation, `revoke()` withdraws either kind, and `organization.invitations().filter(Invitation::is_pending())` lists the open ones. Inviting a member, or an address with a pending invitation, is refused.
+
+Seats come from a `PlanProvider`, which allows any number until plans arrive in a later version. Sending, accepting and `add_member` check it:
+
+```rust
+struct Plans;
+
+#[laravel_organization::async_trait]
+impl PlanProvider for Plans {
+    async fn seats(&self, organization: &Organization) -> laravel::Result<Option<u64>> {
+        Ok(Some(if organization.personal { 1 } else { 10 }))
+    }
+}
+
+OrganizationServiceProvider::<User>::new().plans(Plans)
+```
+
+## The current organization
+
+`IdentifyOrganization` finds the organization a request is for, checks that the signed-in user is a member, and makes it current. Put it after `Authenticate`:
+
+```rust
+route.middleware((Authenticate, IdentifyOrganization)).group(|route| {
+    route.get("/dashboard", dashboard);                       // the subdomain, header or session
+    route.get("/{organization}/projects/{project}", project); // the path
+});
+```
+
+It tries each resolver in `ORGANIZATION_RESOLVERS` order, and the first that names an organization decides:
+
+| Resolver | Names the organization by |
+| --- | --- |
+| `domain` | The host, as an organization's `domain`, such as `app.acme.com` |
+| `subdomain` | The host's subdomain of `ORGANIZATION_DOMAIN` (`APP_URL`'s host by default), as the slug in `acme.example.com` |
+| `path` | The route's `{organization}` parameter, as the slug |
+| `header` | The `X-Organization` header, as the slug, for API clients |
+| `session` | What the user last switched to, else their personal organization, else the first they joined |
+
+A name that matches nothing is a `404`, a guest is a `401`, and a user who isn't a member is a `403`. The route's `{project}` or the `X-Project` header names the current project, within the organization.
+
+```rust
+user.switch_to(&acme).await?;            // for the session resolver, on `web` routes
+Organization::current();                 // the request's organization, or None
+Project::current();
+pub async fn dashboard(Current(org): Current<Organization>) -> String { org.name } // fails closed
+acme.make_current();                     // and Organization::forget_current()
+acme.execute(|| async { /* .. */ }).await; // as Acme, then back
+```
+
+Views get `organization` and `project`. With the `inertia` feature, so do Inertia pages, as shared props. A job dispatched inside an organization runs inside it: the organization travels in the job's context.
+
+## Scoped models
+
+Mark a model whose rows belong to an organization with `#[belongs_to_organization]`, or to a project with `#[belongs_to_project]`, above `#[model]`. It needs a `pub organization_id: i64` (or `project_id`) column:
+
+```rust
+use laravel::model::{create, model};
+use laravel_organization::prelude::*;
+
+#[belongs_to_organization]
+#[model]
+pub struct Invoice {
+    pub id: i64,
+    pub organization_id: i64,
+    pub number: String,
+    #[default]
+    pub paid: bool,
+}
+
+let invoices = Invoice::scoped().filter(Invoice::number.starts_with("2026")).get().await?;
+let invoice = Invoice::scoped().find_or_fail(id).await?;
+create!(Invoice { number: "1001" }).await?; // in the current organization
+update!(Invoice::scoped() { paid: true }).await?;
+```
+
+- **Reads, updates and deletes** start from `Invoice::scoped()`, which keeps the current organization's rows. For a relation or an eager load, filter with `Invoice::tenant_scope()`: `user.invoices().filter(Invoice::tenant_scope())`, or `User::invoices.query(|q| q.filter(Invoice::tenant_scope()))`.
+- **Creates** fill in the current organization. A create that names another one fails with `CrossTenantWrite`; outside any organization, as in a seeder, a create names its own.
+- **A model's own writes**, `update!(invoice { .. })` and `invoice.delete()`, check that the row is the current organization's.
+- **No current organization fails closed**: `Invoice::scoped()` and creates fail with `NoCurrentOrganization` instead of reading or writing every row.
+- **Crossing organizations is explicit**: `Invoice::without_organization_scope()` reads every organization's rows, and `without_organization_scope(async { .. })` lets the code inside read and write across them.
+- **Route binding**: take `Scoped(invoice): Scoped<Invoice>` rather than `invoice: Invoice`, which finds the row by key within the organization, so another organization's key is a `404`.
+- **Project models** do the same with the current project, and `Task::without_project_scope()` reads every project's rows in the current organization.
+
+A model with hooks of its own, `#[model(hooks)]`, calls `laravel_organization::hooks::{creating, updating, deleting}` from them.
+
+### How the scope is enforced
+
+Laravel Rust's `#[model]` generates `Invoice::all()`, `find()`, `query()`, route binding and the queue's model reloads, and gives a package no hook into the queries they start: there are hooks for single-model writes, and none for reads. So the scope can't be added to `Invoice::all()`. Instead:
+
+1. **A typed API**: `scoped()`, `tenant_scope()`, `Scoped<M>`, and hooks that fill in and check the tenant on every model write.
+2. **A guard** that makes forgetting the scope an error. The provider registers a `before_executing` callback on every connection, and `#[belongs_to_organization]` registers the model's table. Before a select, update or delete of a scoped table runs, the guard checks that its condition compares the tenant column. One that doesn't fails with `UnscopedQuery`, naming the model and the fix, so `Invoice::all()`, `Invoice::find(id)`, `taylor.invoices().get()`, a bulk `update!` and plain route binding fail rather than return or change another organization's rows. A model's own update or delete names only its key, so the guard lets it through only right after the model's hooks checked its tenant. An update that sets the tenant column is refused. With no current organization, `scoped()` compares the column with `NULL`, which matches no row, and the guard turns that into `NoCurrentOrganization`.
+
+The limits, which `tests/scoping.rs` pins down:
+
+- The guard reads the SQL, not the bound values: a hand-written `filter(Invoice::organization_id.eq(other))` is an explicit choice it lets through, as is `without_organization_scope`.
+- `invoice.refresh()`, `fresh()` and `update_values()` read by key alone, like `find`, so they fail on a scoped model: read it again with `Invoice::scoped().find(id)`.
+- A queued job that carries a scoped model fails, because the worker reloads it by key alone. Carry its key and read it with `scoped()`, which works: the job runs in its organization.
+- `insert`, `upsert` and raw `db::query!` bypass the hooks; the guard still checks raw selects, updates and deletes of the table.
+- The `unique` and `exists` validation rules read the table unscoped and fail on it.
+- The SQL checks are written for the quoting and placeholders of all three drivers, and tested on SQLite.
+
+**The upstream hook that would make it automatic**: in `laravel-rust-database`, have `model::__query::<M>()`, which every model query starts from (`query()`, `all()`, `find()`, relations, route binding, the queue's reload), apply a scope trait that `#[model]` implements as a no-op, the way it implements `Hooks`: `trait Scopes { fn scope(query: Builder<Self>) -> Builder<Self> { query } }`, opted into with `#[model(scopes)]`, with `Builder::without_scopes()` to opt out. `#[belongs_to_organization]` would implement it, `Invoice::all()` would be scoped like Eloquent's global scopes, and the guard could stay as a check rather than the enforcement.
+
+PostgreSQL row-level security, the database's own enforcement, comes in a later version.
+
+## Policies
+
+`OrganizationPolicy` and `ProjectPolicy` check abilities by the default roles: members may `view`, admins may `update`, `invite`, `manage_members` and `create_project`, and the owner may `delete` and `transfer_ownership`. In a project, the role is the project's:
+
+```rust
+user.authorize(OrganizationPolicy::invite, &acme).await?;
+let may_edit = user.can(ProjectPolicy::update, &website).await?;
+```
+
+With roles of your own, write the policy with `has_role_in`:
+
+```rust
+#[policy]
+impl InvoicePolicy {
+    pub async fn update(user: &User, invoice: &Invoice) -> laravel::Result<bool> {
+        let organization = Organization::find_or_fail(invoice.organization_id).await?;
+        user.has_role_in(&organization, Role::Admin).await
+    }
+}
+```
+
+## Events
+
+| Event | When |
+| --- | --- |
+| `OrganizationCreated`, `ProjectCreated` | After every create of the model |
+| `OrganizationTrashed`, `OrganizationRestored`, `ProjectTrashed`, `ProjectRestored` | `trash()` and `restore()` |
+| `MemberInvited` | An email invitation is sent or a link created |
+| `InvitationDeclined`, `InvitationRevoked` | `decline()` and `revoke()` |
+| `MemberJoined` | `accept()` or `add_member()` in an organization, with the invitation if any |
+| `MemberRemoved` | `remove_member()` in an organization |
+| `RoleChanged` | A role changes in an organization, or a project's override is set or cleared |
+| `OwnershipTransferred` | `transfer_ownership()` |
+| `OrganizationSwitched` | `switch_to()` |
+
+`OrganizationCreated` and `ProjectCreated` follow `laravel::model::Created<..>`, so `event::fake()` records that instead; fake them with `event::fake().only::<OrganizationCreated>()`.
+
+## Commands
+
+```shell
+laravel organization:create "Acme" --owner dana@example.com [--slug acme] [--personal]
+laravel organization:list [--trashed]
+```
+
+## Configuration
+
+| Variable | Default | |
+| --- | --- | --- |
+| `ORGANIZATION_RESOLVERS` | `domain,subdomain,path,header,session` | The resolvers, in order |
+| `ORGANIZATION_HEADER` | `X-Organization` | The header that names the organization |
+| `ORGANIZATION_PROJECT_HEADER` | `X-Project` | The header that names the project |
+| `ORGANIZATION_DOMAIN` | `APP_URL`'s host | The domain whose subdomains are slugs |
+| `ORGANIZATION_PERSONAL` | `false` | Give every new user a personal organization, named "Dana's Organization" |
+| `ORGANIZATION_INVITATION_LIFETIME` | `10080` (minutes) | How long an invitation lasts |
+| `ORGANIZATION_INVITATION_URL` | `/invitations/{token}` | The page that accepts an invitation |
+
+They're the `OrganizationConfig` section, which `with_config` can change, as `config.section_mut::<OrganizationConfig>().resolvers = vec![Resolver::Header]`.
+
+## Testing
+
+Run code as an organization with `execute`, and requests with the header:
+
+```rust
+let invoices = acme.execute(|| Invoice::scoped().get()).await?;
+
+app.get("/invoices").header("x-organization", "acme").acting_as(&user).await.assert_ok();
+```
+
+`execute` takes a closure so the queries inside it are built once the organization is current. The package's own tests run with `cargo test` on SQLite in memory; `cargo test --all-features` adds the Inertia props.
+
+## Trying it out
+
+`examples/organization-demo` is a small JSON app: sign up with a personal organization, create an organization and a project, make an invitation link, accept it as a second user, switch organizations, and list notes, a scoped model. `tests/demo.rs` walks through it, and CI builds it.
+
+```shell
+cargo run --example organization-demo -- key:generate
+cargo run --example organization-demo -- migrate
+cargo run --example organization-demo -- serve
+```
+
+Then, from another terminal:
+
+```shell
+json='Content-Type: application/json'
+curl -c taylor -H "$json" -d '{"name":"Taylor","email":"taylor@example.com","password":"password1"}' localhost:8000/signup
+curl -b taylor -H "$json" -d '{"body":"Hello"}' localhost:8000/notes      # in Taylor's personal organization
+curl -b taylor -c taylor -H "$json" -d '{"name":"Acme"}' localhost:8000/organizations
+curl -b taylor -c taylor -X POST localhost:8000/organizations/acme/switch
+curl -b taylor localhost:8000/notes                                       # []: Acme has none
+curl -b taylor -X POST localhost:8000/invite-links                        # a link for a second user
+```
+
+`key:generate` writes the key to `.env`, and the data goes to `organization-demo.sqlite`, both beside where you run it.
+
+## What isn't supported yet
+
+These come in the next version:
+
+- Scoping the cache, storage, broadcasts and logs to the organization.
+- Per-organization settings and feature flags, beyond the `settings` column.
+- Plans and their limits, through `PlanProvider`.
+- Suspending organizations, deleting them after a grace period, and exporting them.
+- Impersonation, with an audit log.
+- Verifying custom domains through DNS, and joining an organization by email domain.
+- PostgreSQL row-level security.
+- A database for each organization, through `Isolation`; `SharedDatabase` is the only mode.
+
+## License
+
+MIT

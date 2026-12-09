@@ -1,0 +1,121 @@
+# API sketch (pass 1)
+
+The public API, drafted before the code and kept to it. Changes made while writing the tests:
+`execute` takes a closure, since a query built before the tenant is current isn't scoped to it;
+`OrganizationPolicy` and `ProjectPolicy` joined the prelude. Names follow Laravel, Jetstream's teams and
+laravel-rust: models are `#[model]`s created with `create!`, roles are typed, abilities are
+policy methods, errors carry their HTTP status and say what to do next.
+
+## Setup
+
+```rust
+// src/app.rs
+providers.add(OrganizationServiceProvider::<User>::new());          // migrations, middleware, commands
+providers.add(OrganizationServiceProvider::<User>::new()
+    .roles([Role::Owner, Role::Admin, BILLING, Role::Member])        // highest first
+    .plans(MyPlans));                                                 // seat limits (pass 2: PlanProvider)
+
+// src/models/user.rs
+impl HasOrganizations for User {}                                     // one line
+```
+
+## Tenants
+
+```rust
+let org = create!(Organization { name: "Acme", owner_id: user.id }).await?;   // slug "acme"
+let project = create!(org.projects() { name: "Website" }).await?;            // slug "website"
+org.trash().await?;  org.restore().await?;  org.trashed();                   // soft deletes
+```
+
+`Organization` and `Project` are plain `#[model]`s: queries, `update!`, route model binding by
+slug (`/{organization}`), and `org.projects()` all work as usual. An app adds a level, such as
+`Environment`, with its own model and `impl Tenant for Environment`.
+
+## Members and roles
+
+```rust
+org.add_member(&user, Role::Member).await?;
+org.update_role(&user, Role::Admin).await?;
+org.remove_member(&user).await?;
+org.transfer_ownership(&dana).await?;
+org.members().await?;                              // Vec<Member>, the owner first
+
+project.add_member(&user, Role::Admin).await?;     // overrides the org role in this project
+project.remove_member(&user).await?;               // back to the org role
+
+user.organizations().await?;
+user.role_in(&project).await?;                     // Option<Role>: the override, else the org role
+user.has_role_in(&project, Role::Admin).await?;    // that role or a higher one
+user.is_member_of(&org).await?;
+user.owns(&org);
+```
+
+`Role::Owner`, `Role::Admin`, `Role::Member` and `Role::custom("billing")`. An app enum works
+through `From<AppRole> for Role`.
+
+## Invitations
+
+```rust
+org.invite("dana@example.com").as_role(Role::Admin).send().await?;            // emails a link
+let link = org.invite_link().as_role(Role::Member).expires_in(7.days()).create().await?;
+link.url()?;                                                                   // share it
+
+let invitation = Invitation::find_by_token_or_fail(&token).await?;
+invitation.accept(&user).await?;                   // Member; checks expiry, recipient, seats
+invitation.decline().await?;
+invitation.revoke().await?;
+org.invitations().filter(Invitation::is_pending()).get().await?;
+```
+
+## The current tenant
+
+```rust
+route.middleware((Authenticate, IdentifyOrganization)).group(..);   // domain, subdomain, path, header, session
+user.switch_to(&org).await?;                       // kept in the session
+Organization::current();                           // Option<Organization>
+Project::current();
+pub async fn show(Current(org): Current<Organization>) { .. }       // fails closed
+org.execute(|| async { .. }).await;                // run code as the organization (a closure, as
+                                                   // spatie's `execute`, so queries build inside it)
+```
+
+Views get `organization` and `project`; Inertia pages get them as shared props (`inertia` feature).
+Queued jobs dispatched inside a tenant run inside it.
+
+## Scoped models
+
+```rust
+#[belongs_to_organization]   // or #[belongs_to_project]; above #[model]
+#[model]
+pub struct Invoice { pub id: i64, pub organization_id: i64, pub number: String }
+
+Invoice::scoped().get().await?;                    // the current organization's rows
+create!(Invoice { number: "1001" }).await?;        // fills organization_id
+user.invoices().filter(Invoice::tenant_scope()).get().await?;
+Invoice::without_organization_scope().get().await?;              // every organization's rows
+laravel_organization::without_organization_scope(async { .. }).await;
+pub async fn show(Scoped(invoice): Scoped<Invoice>) { .. }        // route binding in the tenant
+```
+
+`Invoice::all()`, `Invoice::find(id)` and other unscoped reads of a scoped table fail with
+`UnscopedQuery` instead of returning other organizations' rows.
+
+## Policies
+
+```rust
+user.authorize(OrganizationPolicy::invite, &org).await?;
+user.can(ProjectPolicy::update, &project).await?;
+```
+
+## Events
+
+`OrganizationCreated`, `OrganizationTrashed`, `OrganizationRestored`, `ProjectCreated`,
+`ProjectTrashed`, `ProjectRestored`, `MemberInvited`, `InvitationDeclined`, `InvitationRevoked`,
+`MemberJoined`, `MemberRemoved`, `RoleChanged`, `OwnershipTransferred`, `OrganizationSwitched`.
+
+## Commands
+
+```shell
+laravel organization:create "Acme" --owner dana@example.com
+laravel organization:list
+```

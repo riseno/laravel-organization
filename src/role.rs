@@ -1,0 +1,213 @@
+use std::borrow::Cow;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+
+use laravel::db::{Decode, Row, Value};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::{Error, OrganizationConfig};
+
+/// What a member may do in an organization or a project.
+///
+/// `Owner`, `Admin` and `Member` come built in. Add your own with [`Role::custom`], and list every
+/// role, highest first, with [`OrganizationServiceProvider::roles`](crate::OrganizationServiceProvider::roles).
+/// A role compares by its name and is stored as its name.
+///
+/// ```
+/// use laravel_organization::Role;
+///
+/// const BILLING: Role = Role::custom("billing");
+///
+/// assert_eq!(Role::Admin.name(), "admin");
+/// assert_eq!(BILLING.to_string(), "billing");
+/// assert_eq!(Role::custom("admin"), Role::Admin);
+/// ```
+///
+/// An application's own enum works wherever a role goes, through `From<YourRole> for Role`.
+#[derive(Clone, Copy, Debug, Eq)]
+pub enum Role {
+    /// Owns the organization: one per organization, changed by
+    /// [`transfer_ownership`](crate::Organization::transfer_ownership).
+    Owner,
+    /// Manages members, invitations and settings.
+    Admin,
+    /// Works in the organization.
+    Member,
+    /// A role of the application's, such as `Role::custom("billing")`.
+    Custom(&'static str),
+}
+
+impl Role {
+    /// The roles an application has unless it lists its own: owner, admin and member.
+    pub const DEFAULT: [Self; 3] = [Self::Owner, Self::Admin, Self::Member];
+
+    /// A role of your own, named as it's stored, such as `"billing"`.
+    ///
+    /// ```
+    /// use laravel_organization::Role;
+    ///
+    /// const BILLING: Role = Role::custom("billing");
+    /// ```
+    #[must_use]
+    pub const fn custom(name: &'static str) -> Self {
+        Self::Custom(name)
+    }
+
+    /// The role's name, as the database stores it: `"owner"`, `"admin"`, `"member"`, or a custom
+    /// role's own.
+    ///
+    /// ```
+    /// assert_eq!(laravel_organization::Role::Owner.name(), "owner");
+    /// ```
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Admin => "admin",
+            Self::Member => "member",
+            Self::Custom(name) => name,
+        }
+    }
+
+    /// The configured role named `name`.
+    pub(crate) fn from_name(name: &str) -> Result<Self, Error> {
+        let roles = configured();
+        roles
+            .iter()
+            .copied()
+            .find(|role| role.name() == name)
+            .ok_or_else(|| Error::UnknownRole {
+                role: name.to_owned(),
+                roles: list(&roles),
+            })
+    }
+
+    /// Whether this role is `other` or ranks above it in the configured roles.
+    pub(crate) fn is_at_least(self, other: Self) -> bool {
+        let roles = configured();
+        let rank = |role: Self| roles.iter().position(|known| *known == role);
+        matches!((rank(self), rank(other)), (Some(this), Some(other)) if this <= other)
+    }
+}
+
+/// The application's roles, highest first. Outside an application, the default roles.
+pub(crate) fn configured() -> Vec<Role> {
+    if laravel::context::Context::current().is_none() {
+        return Role::DEFAULT.to_vec();
+    }
+    laravel::config()
+        .section::<OrganizationConfig>()
+        .roles
+        .clone()
+}
+
+/// The roles' names, for error messages.
+pub(crate) fn list(roles: &[Role]) -> String {
+    roles
+        .iter()
+        .map(|role| role.name())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Checks the roles an application lists, when it starts.
+pub(crate) fn check(roles: &[Role]) -> Result<(), String> {
+    if !roles.contains(&Role::Owner) {
+        return Err(format!(
+            "OrganizationServiceProvider::roles must list Role::Owner, which owns each organization; it lists {}",
+            list(roles)
+        ));
+    }
+    if roles.len() < 2 {
+        return Err("OrganizationServiceProvider::roles must list a role besides Role::Owner, for the members".to_owned());
+    }
+    for (index, role) in roles.iter().enumerate() {
+        if role.name().is_empty() || roles[..index].contains(role) {
+            return Err(format!(
+                "OrganizationServiceProvider::roles lists `{}` twice or with an empty name",
+                role.name()
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl PartialEq for Role {
+    fn eq(&self, other: &Self) -> bool {
+        self.name() == other.name()
+    }
+}
+
+impl Hash for Role {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name().hash(state);
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.name())
+    }
+}
+
+impl Serialize for Role {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for Role {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Self::from_name(&name).map_err(serde::de::Error::custom)
+    }
+}
+
+impl From<Role> for Value<'static> {
+    fn from(role: Role) -> Self {
+        Value::Text(Some(Cow::Borrowed(role.name())))
+    }
+}
+
+impl<'a> From<&'a Role> for Value<'a> {
+    fn from(role: &'a Role) -> Self {
+        (*role).into()
+    }
+}
+
+impl Decode for Role {
+    fn decode(row: &Row, index: usize) -> laravel::Result<Self> {
+        Ok(Self::from_name(&String::decode(row, index)?)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roles_compare_by_name() {
+        assert_eq!(Role::custom("owner"), Role::Owner);
+        assert_ne!(Role::custom("billing"), Role::Member);
+    }
+
+    #[test]
+    fn the_default_roles_rank_owner_admin_member() {
+        assert!(Role::Owner.is_at_least(Role::Admin));
+        assert!(Role::Admin.is_at_least(Role::Admin));
+        assert!(!Role::Member.is_at_least(Role::Admin));
+        assert!(!Role::custom("billing").is_at_least(Role::Member));
+    }
+
+    #[test]
+    fn a_role_list_needs_an_owner_and_unique_names() {
+        assert!(check(&Role::DEFAULT).is_ok());
+        assert!(
+            check(&[Role::Admin, Role::Member])
+                .unwrap_err()
+                .contains("Role::Owner")
+        );
+        assert!(check(&[Role::Owner]).is_err());
+        assert!(check(&[Role::Owner, Role::Member, Role::custom("member")]).is_err());
+    }
+}

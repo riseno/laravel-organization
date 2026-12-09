@@ -1,0 +1,171 @@
+use laravel::errors::Status;
+
+/// What organizations, members, invitations and scoped models fail with.
+///
+/// `?` turns it into `laravel::Error` with the status each variant names. Match it with
+/// `error.downcast_ref::<laravel_organization::Error>()`:
+///
+/// ```
+/// use laravel_organization::Error;
+///
+/// fn needs_an_upgrade(error: &laravel::Error) -> bool {
+///     matches!(error.downcast_ref::<Error>(), Some(Error::SeatLimitReached { .. }))
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Status)]
+#[non_exhaustive]
+pub enum Error {
+    /// Code that needs the current organization ran without one.
+    #[error(
+        "No organization is current. Put `IdentifyOrganization` on the route, or run the code inside `organization.execute(..)`; read every organization's rows with `without_organization_scope()`."
+    )]
+    NoCurrentOrganization,
+    /// Code that needs the current project ran without one.
+    #[error(
+        "No project is current. Name it in the route's `{{project}}` parameter or the `X-Project` header, or run the code inside `project.execute(..)`."
+    )]
+    NoCurrentProject,
+    /// A query reads or changes a scoped model's table without its tenant column, so it would
+    /// see every organization's rows.
+    #[error(
+        "`{model}` is scoped to the current {level}, but this query reads or changes `{table}` without `{column}`, so it would see every {level}'s rows. Start it from `{model}::scoped()`, filter a relation with `.filter({model}::tenant_scope())`, or read across tenants with `{model}::without_organization_scope()`."
+    )]
+    UnscopedQuery {
+        /// The model, such as `Invoice`.
+        model: &'static str,
+        /// The model's table.
+        table: &'static str,
+        /// The tenant column, `organization_id` or `project_id`.
+        column: &'static str,
+        /// `organization` or `project`.
+        level: &'static str,
+    },
+    /// A write would put a row in, or change a row of, another tenant than the current one.
+    #[error(
+        "This `{model}` belongs to another {level}. Write it inside `without_organization_scope(..)` if you mean to."
+    )]
+    #[status(403)]
+    CrossTenantWrite {
+        /// The model, such as `Invoice`.
+        model: &'static str,
+        /// `organization` or `project`.
+        level: &'static str,
+    },
+    /// The request names an organization that isn't there, or doesn't name one at all.
+    #[error("No organization matches `{0}`.")]
+    #[status(404)]
+    OrganizationNotFound(String),
+    /// No resolver found an organization's name in the request.
+    #[error(
+        "This request doesn't name an organization. Name it in the path, the subdomain or the `X-Organization` header, or switch to one first."
+    )]
+    #[status(404)]
+    NoOrganizationNamed,
+    /// The request names a project that isn't in the current organization.
+    #[error("No project in this organization matches `{0}`.")]
+    #[status(404)]
+    ProjectNotFound(String),
+    /// A guest asked for an organization's page.
+    #[error("Sign in first: put `Authenticate` before `IdentifyOrganization` on the route.")]
+    #[status(401)]
+    Unauthenticated,
+    /// The user isn't a member of the organization.
+    #[error("You aren't a member of {organization}.")]
+    #[status(403)]
+    NotAMember {
+        /// The organization's name.
+        organization: String,
+    },
+    /// The user is a member already.
+    #[error("This user is already a member of {organization}.")]
+    #[status(409)]
+    AlreadyAMember {
+        /// The organization's name.
+        organization: String,
+    },
+    /// The address has a pending invitation already.
+    #[error(
+        "{email} has a pending invitation to {organization} already. Revoke it to send another."
+    )]
+    #[status(409)]
+    AlreadyInvited {
+        /// The invited address.
+        email: String,
+        /// The organization's name.
+        organization: String,
+    },
+    /// The organization's plan has no seat left.
+    #[error(
+        "{organization} has used all {seats} of its seats. Remove a member or revoke an invitation, or raise the plan's limit."
+    )]
+    #[status(403)]
+    SeatLimitReached {
+        /// The organization's name.
+        organization: String,
+        /// How many members the plan allows.
+        seats: u64,
+    },
+    /// The invitation ran out.
+    #[error("This invitation expired. Ask for a new one.")]
+    #[status(410)]
+    InvitationExpired,
+    /// The invitation was revoked, accepted or declined, and can't be used again.
+    #[error("This invitation was {0} already.")]
+    #[status(410)]
+    InvitationClosed(&'static str),
+    /// The invitation was sent to another address.
+    #[error("This invitation is for {email}. Sign in with that address to accept it.")]
+    #[status(403)]
+    WrongRecipient {
+        /// The invited address.
+        email: String,
+    },
+    /// Only an email invitation has someone to decline it.
+    #[error("A link invitation has no recipient to decline it. Revoke it instead.")]
+    #[status(409)]
+    LinkCannotBeDeclined,
+    /// No invitation has the token.
+    #[error("No invitation matches this link. It may have been revoked; ask for a new one.")]
+    #[status(404)]
+    InvitationNotFound,
+    /// The organization's owner can't be removed, demoted or overridden.
+    #[error(
+        "The owner of {organization} can't lose that role. Transfer ownership first with `organization.transfer_ownership(&new_owner)`."
+    )]
+    #[status(409)]
+    OwnerCannotChange {
+        /// The organization's name.
+        organization: String,
+    },
+    /// Ownership moves with `transfer_ownership`, not with a role.
+    #[error(
+        "Make someone the owner with `organization.transfer_ownership(&user)`, not with `Role::Owner`."
+    )]
+    #[status(422)]
+    OwnerIsTransferred,
+    /// A project's role needs the user in the organization first.
+    #[error("Add the user to {organization} first, with `organization.add_member(&user, role)`.")]
+    #[status(409)]
+    NotInOrganization {
+        /// The organization's name.
+        organization: String,
+    },
+    /// The role isn't one of the application's roles.
+    #[error("`{role}` isn't one of the roles `OrganizationServiceProvider::roles` lists: {roles}.")]
+    UnknownRole {
+        /// The role's name.
+        role: String,
+        /// The configured roles' names.
+        roles: String,
+    },
+    /// The user model has no email address for an email invitation to match.
+    #[error(
+        "`{0}` has no `email` column, so an email invitation can't be matched to it. Implement `HasOrganizations::invitation_email` for it."
+    )]
+    NoEmail(&'static str),
+    /// `switch_to` ran outside a route with a session.
+    #[error(
+        "`switch_to` keeps the organization in the session, which only routes in the `web` group have. API clients send the `X-Organization` header instead."
+    )]
+    NoSession,
+}

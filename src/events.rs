@@ -1,0 +1,274 @@
+//! The events each action dispatches.
+
+use laravel::event::Event;
+
+use crate::{Invitation, Organization, Project, Role};
+
+/// An organization was created, by any create of the model: `create!(Organization { .. })`, its
+/// builder, or a personal organization at sign-up.
+///
+/// It follows `laravel::model::Created<Organization>`, so `event::fake()` records that event
+/// instead. Fake only this one with `event::fake().only::<OrganizationCreated>()`.
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::OrganizationCreated;
+///
+/// #[listener]
+/// pub async fn on_organization_created(event: Event<OrganizationCreated>) {
+///     tracing::info!(?event, "OrganizationCreated");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct OrganizationCreated {
+    /// The new organization.
+    pub organization: Organization,
+}
+
+/// An organization was [trashed](Organization::trash).
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::OrganizationTrashed;
+///
+/// #[listener]
+/// pub async fn on_organization_trashed(event: Event<OrganizationTrashed>) {
+///     tracing::info!(?event, "OrganizationTrashed");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct OrganizationTrashed {
+    /// The trashed organization.
+    pub organization: Organization,
+}
+
+/// A trashed organization was [restored](Organization::restore).
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::OrganizationRestored;
+///
+/// #[listener]
+/// pub async fn on_organization_restored(event: Event<OrganizationRestored>) {
+///     tracing::info!(?event, "OrganizationRestored");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct OrganizationRestored {
+    /// The restored organization.
+    pub organization: Organization,
+}
+
+/// A project was created, by any create of the model, as with [`OrganizationCreated`].
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::ProjectCreated;
+///
+/// #[listener]
+/// pub async fn on_project_created(event: Event<ProjectCreated>) {
+///     tracing::info!(?event, "ProjectCreated");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct ProjectCreated {
+    /// The new project.
+    pub project: Project,
+}
+
+/// A project was [trashed](Project::trash).
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::ProjectTrashed;
+///
+/// #[listener]
+/// pub async fn on_project_trashed(event: Event<ProjectTrashed>) {
+///     tracing::info!(?event, "ProjectTrashed");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct ProjectTrashed {
+    /// The trashed project.
+    pub project: Project,
+}
+
+/// A trashed project was [restored](Project::restore).
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::ProjectRestored;
+///
+/// #[listener]
+/// pub async fn on_project_restored(event: Event<ProjectRestored>) {
+///     tracing::info!(?event, "ProjectRestored");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct ProjectRestored {
+    /// The restored project.
+    pub project: Project,
+}
+
+/// Someone was invited by email, or an invitation link was made.
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::MemberInvited;
+///
+/// #[listener]
+/// pub async fn on_member_invited(event: Event<MemberInvited>) {
+///     tracing::info!(?event, "MemberInvited");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct MemberInvited {
+    /// The organization they're invited to.
+    pub organization: Organization,
+    /// The invitation, whose `email` is `None` for a link.
+    pub invitation: Invitation,
+}
+
+/// The recipient of an email invitation declined it.
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::InvitationDeclined;
+///
+/// #[listener]
+/// pub async fn on_invitation_declined(event: Event<InvitationDeclined>) {
+///     tracing::info!(?event, "InvitationDeclined");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct InvitationDeclined {
+    /// The declined invitation.
+    pub invitation: Invitation,
+}
+
+/// An invitation was revoked before it was used.
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::InvitationRevoked;
+///
+/// #[listener]
+/// pub async fn on_invitation_revoked(event: Event<InvitationRevoked>) {
+///     tracing::info!(?event, "InvitationRevoked");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct InvitationRevoked {
+    /// The revoked invitation.
+    pub invitation: Invitation,
+}
+
+/// A user joined an organization, by accepting an invitation or through
+/// [`add_member`](crate::Tenant::add_member).
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::MemberJoined;
+///
+/// #[listener]
+/// pub async fn on_member_joined(event: Event<MemberJoined>) {
+///     tracing::info!(?event, "MemberJoined");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct MemberJoined {
+    /// The organization they joined.
+    pub organization: Organization,
+    /// The user's key.
+    pub user_id: i64,
+    /// Their role.
+    pub role: Role,
+    /// The invitation they accepted, if they joined through one.
+    pub invitation: Option<Invitation>,
+}
+
+/// A user left an organization, through [`remove_member`](crate::Tenant::remove_member).
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::MemberRemoved;
+///
+/// #[listener]
+/// pub async fn on_member_removed(event: Event<MemberRemoved>) {
+///     tracing::info!(?event, "MemberRemoved");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct MemberRemoved {
+    /// The organization they left.
+    pub organization: Organization,
+    /// The user's key.
+    pub user_id: i64,
+}
+
+/// A member's role changed in an organization, or in a project by an override set or cleared.
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::RoleChanged;
+///
+/// #[listener]
+/// pub async fn on_role_changed(event: Event<RoleChanged>) {
+///     tracing::info!(?event, "RoleChanged");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct RoleChanged {
+    /// The organization the role is in.
+    pub organization: Organization,
+    /// The level the role changed at: `organization`, `project`, or an application's own.
+    pub level: &'static str,
+    /// The key of the organization, project or other tenant.
+    pub tenant_id: i64,
+    /// The user's key.
+    pub user_id: i64,
+    /// The role they had there.
+    pub from: Role,
+    /// The role they have now.
+    pub to: Role,
+}
+
+/// An organization has a new owner.
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::OwnershipTransferred;
+///
+/// #[listener]
+/// pub async fn on_ownership_transferred(event: Event<OwnershipTransferred>) {
+///     tracing::info!(?event, "OwnershipTransferred");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct OwnershipTransferred {
+    /// The organization, with its new `owner_id`.
+    pub organization: Organization,
+    /// The previous owner's key, an admin now.
+    pub from: i64,
+    /// The new owner's key.
+    pub to: i64,
+}
+
+/// A user [switched](crate::HasOrganizations::switch_to) to another organization.
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::OrganizationSwitched;
+///
+/// #[listener]
+/// pub async fn on_organization_switched(event: Event<OrganizationSwitched>) {
+///     tracing::info!(?event, "OrganizationSwitched");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct OrganizationSwitched {
+    /// The organization they switched to.
+    pub organization: Organization,
+    /// The user's key.
+    pub user_id: i64,
+}

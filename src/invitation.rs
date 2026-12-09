@@ -1,0 +1,561 @@
+use laravel::db::Condition;
+use laravel::mail::{self, Mailable};
+use laravel::model::{BelongsTo, create, model, update};
+use laravel::time::{Span, Timestamp};
+
+use crate::membership::{self, Member};
+use crate::{
+    Error, HasOrganizations, InvitationDeclined, InvitationRevoked, MemberInvited, MemberJoined,
+    Organization, OrganizationConfig, Role, service_provider,
+};
+
+/// An invitation to an organization: by email for one address, or a link for whoever holds it.
+///
+/// [`Organization::invite`] and [`Organization::invite_link`] make one. The page at its
+/// [`url`](Self::url) finds it by token and accepts it:
+///
+/// ```no_run
+/// use laravel::auth::Authenticated;
+/// use laravel::http::Redirect;
+/// use laravel::routing::Params;
+/// use laravel_organization::{HasOrganizations, Invitation};
+/// # use laravel::model::model;
+/// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+/// # impl HasOrganizations for User {}
+///
+/// // POST /invitations/{token}
+/// pub async fn accept(user: Authenticated<User>, Params(token): Params<String>) -> laravel::Result<Redirect> {
+///     let invitation = Invitation::find_by_token_or_fail(&token).await?;
+///     invitation.accept(&*user).await?;
+///     Ok(Redirect::to("/dashboard"))
+/// }
+/// ```
+#[model]
+#[derive(serde::Deserialize)]
+pub struct Invitation {
+    /// The invitation's key.
+    pub id: i64,
+    /// The organization it's to.
+    pub organization_id: i64,
+    /// The invited address, or `None` for a link.
+    pub email: Option<String>,
+    /// The role the invitation gives.
+    pub role: Role,
+    /// The secret in the invitation's URL.
+    #[serde(skip)]
+    pub token: String,
+    /// Who sent it, when [`invited_by`](PendingInvitation::invited_by) named them.
+    pub invited_by: Option<i64>,
+    /// How many people joined through it. A link may be used again and again.
+    #[default]
+    pub uses: i64,
+    /// When it stops working.
+    pub expires_at: Option<Timestamp>,
+    /// When its recipient accepted an email invitation.
+    pub accepted_at: Option<Timestamp>,
+    /// When its recipient declined an email invitation.
+    pub declined_at: Option<Timestamp>,
+    /// When it was revoked.
+    pub revoked_at: Option<Timestamp>,
+    /// When it was made.
+    pub created_at: Timestamp,
+    /// When it last changed.
+    pub updated_at: Timestamp,
+
+    /// The organization it's to.
+    #[belongs_to]
+    pub organization: BelongsTo<Organization>,
+}
+
+impl Invitation {
+    /// The invitation with this token, or `None`.
+    ///
+    /// ```no_run
+    /// # async fn example(token: &str) -> laravel::Result<()> {
+    /// let invitation = laravel_organization::Invitation::find_by_token(token).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn find_by_token(token: &str) -> laravel::Result<Option<Self>> {
+        Self::first_where(Self::token.eq(token)).await
+    }
+
+    /// The invitation with this token.
+    ///
+    /// ```no_run
+    /// # async fn example(token: &str) -> laravel::Result<()> {
+    /// let invitation = laravel_organization::Invitation::find_by_token_or_fail(token).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`InvitationNotFound`](Error::InvitationNotFound), a `404`.
+    pub async fn find_by_token_or_fail(token: &str) -> laravel::Result<Self> {
+        Ok(Self::find_by_token(token)
+            .await?
+            .ok_or(Error::InvitationNotFound)?)
+    }
+
+    /// The invitations that may still be accepted: not accepted, declined, revoked or expired.
+    ///
+    /// ```no_run
+    /// use laravel_organization::Invitation;
+    ///
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let pending = acme.invitations().filter(Invitation::is_pending()).get().await?;
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn is_pending() -> Condition {
+        Self::accepted_at.is_null()
+            & Self::declined_at.is_null()
+            & Self::revoked_at.is_null()
+            & (Self::expires_at.is_null() | Self::expires_at.is_future())
+    }
+
+    /// Whether it's a link rather than an email invitation.
+    ///
+    /// ```no_run
+    /// # fn example(invitation: laravel_organization::Invitation) {
+    /// let shareable = invitation.is_link();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn is_link(&self) -> bool {
+        self.email.is_none()
+    }
+
+    /// The page that accepts it, from `ORGANIZATION_INVITATION_URL`.
+    ///
+    /// ```no_run
+    /// # fn example(invitation: laravel_organization::Invitation) {
+    /// let url = invitation.url(); // "https://example.com/invitations/Xq3..."
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn url(&self) -> String {
+        let path = laravel::config()
+            .section::<OrganizationConfig>()
+            .invitation_url
+            .replace("{token}", &self.token);
+        laravel::url::to(&path)
+    }
+
+    /// Makes `user` a member with the invitation's role. An email invitation must be for the
+    /// user's address, and is used up; a link stays open for others.
+    ///
+    /// ```no_run
+    /// # use laravel_organization::{HasOrganizations, Invitation};
+    /// # async fn example<U: HasOrganizations>(invitation: Invitation, dana: U) -> laravel::Result<()> {
+    /// let member = invitation.accept(&dana).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`InvitationExpired`](Error::InvitationExpired),
+    /// [`InvitationClosed`](Error::InvitationClosed),
+    /// [`WrongRecipient`](Error::WrongRecipient), [`AlreadyAMember`](Error::AlreadyAMember) and
+    /// [`SeatLimitReached`](Error::SeatLimitReached).
+    pub async fn accept(&self, user: &impl HasOrganizations) -> laravel::Result<Member> {
+        self.check_open()?;
+        if let Some(email) = &self.email {
+            let theirs = user
+                .invitation_email()
+                .ok_or(Error::NoEmail(std::any::type_name_of_val(user)))?;
+            if !theirs.trim().eq_ignore_ascii_case(email) {
+                return Err(Error::WrongRecipient {
+                    email: email.clone(),
+                }
+                .into());
+            }
+        }
+        let organization = Organization::find_or_fail(self.organization_id).await?;
+        if organization.trashed() {
+            return Err(Error::InvitationClosed("revoked").into());
+        }
+        if user.is_member_of(&organization).await? {
+            return Err(Error::AlreadyAMember {
+                organization: organization.name,
+            }
+            .into());
+        }
+        service_provider::check_seats(&organization, 1).await?;
+
+        let mut invitation = self.clone();
+        let row = laravel::db::transaction(async |_| {
+            let row = membership::join(&organization, user.__id(), self.role).await?;
+            if invitation.is_link() {
+                update!(invitation { uses += 1 }).await?;
+            } else {
+                update!(invitation {
+                    accepted_at: laravel::now()
+                })
+                .await?;
+            }
+            Ok(row)
+        })
+        .await?;
+
+        MemberJoined {
+            organization,
+            user_id: user.__id(),
+            role: self.role,
+            invitation: Some(invitation),
+        }
+        .dispatch()
+        .await?;
+        Ok(Member {
+            user_id: user.__id(),
+            role: self.role,
+            inherited: false,
+            joined_at: row.created_at,
+        })
+    }
+
+    /// Turns down an email invitation.
+    ///
+    /// ```no_run
+    /// # async fn example(mut invitation: laravel_organization::Invitation) -> laravel::Result<()> {
+    /// invitation.decline().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`LinkCannotBeDeclined`](Error::LinkCannotBeDeclined), and the errors of an invitation
+    /// that's closed.
+    pub async fn decline(&mut self) -> laravel::Result<()> {
+        if self.is_link() {
+            return Err(Error::LinkCannotBeDeclined.into());
+        }
+        self.check_open()?;
+        update!(self {
+            declined_at: laravel::now()
+        })
+        .await?;
+        InvitationDeclined {
+            invitation: self.clone(),
+        }
+        .dispatch()
+        .await
+    }
+
+    /// Withdraws the invitation, so nobody can accept it.
+    ///
+    /// ```no_run
+    /// # async fn example(mut invitation: laravel_organization::Invitation) -> laravel::Result<()> {
+    /// invitation.revoke().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`InvitationClosed`](Error::InvitationClosed) when it was accepted, declined or revoked
+    /// already.
+    pub async fn revoke(&mut self) -> laravel::Result<()> {
+        if let Some(closed) = self.closed() {
+            return Err(Error::InvitationClosed(closed).into());
+        }
+        update!(self {
+            revoked_at: laravel::now()
+        })
+        .await?;
+        InvitationRevoked {
+            invitation: self.clone(),
+        }
+        .dispatch()
+        .await
+    }
+
+    /// How the invitation was closed, if it was.
+    fn closed(&self) -> Option<&'static str> {
+        if self.revoked_at.is_some() {
+            Some("revoked")
+        } else if self.accepted_at.is_some() {
+            Some("accepted")
+        } else if self.declined_at.is_some() {
+            Some("declined")
+        } else {
+            None
+        }
+    }
+
+    fn check_open(&self) -> Result<(), Error> {
+        if let Some(closed) = self.closed() {
+            return Err(Error::InvitationClosed(closed));
+        }
+        if self
+            .expires_at
+            .is_some_and(|expires_at| expires_at <= laravel::now().timestamp())
+        {
+            return Err(Error::InvitationExpired);
+        }
+        Ok(())
+    }
+}
+
+/// What both kinds of invitation are made with.
+struct Options {
+    organization: Organization,
+    role: Role,
+    expires_in: Option<Span>,
+    invited_by: Option<i64>,
+}
+
+impl Options {
+    fn new(organization: Organization) -> Self {
+        Self {
+            organization,
+            role: Role::Member,
+            expires_in: None,
+            invited_by: None,
+        }
+    }
+
+    async fn create(self, email: Option<String>) -> laravel::Result<Invitation> {
+        let role = Role::from_name(self.role.name())?;
+        if role == Role::Owner {
+            return Err(Error::OwnerIsTransferred.into());
+        }
+        let now = laravel::now();
+        let expires_at = match self.expires_in {
+            Some(span) => now.checked_add(span)?,
+            None => now.checked_add(
+                *laravel::config()
+                    .section::<OrganizationConfig>()
+                    .invitation_lifetime,
+            )?,
+        };
+        let invitation = create!(Invitation {
+            organization_id: self.organization.id,
+            email,
+            role,
+            token: laravel::str::random(40),
+            invited_by: self.invited_by,
+            expires_at: expires_at.timestamp(),
+        })
+        .await?;
+        MemberInvited {
+            organization: self.organization,
+            invitation: invitation.clone(),
+        }
+        .dispatch()
+        .await?;
+        Ok(invitation)
+    }
+}
+
+/// An email invitation that [`Organization::invite`] started. It gives `Role::Member` and lasts
+/// `ORGANIZATION_INVITATION_LIFETIME` unless you say otherwise:
+///
+/// ```no_run
+/// use laravel::time::ToSpan;
+/// use laravel_organization::Role;
+///
+/// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+/// acme.invite("dana@example.com")
+///     .as_role(Role::Admin)
+///     .expires_in(3.days())
+///     .send()
+///     .await?;
+/// # Ok(()) }
+/// ```
+#[must_use = "an invitation does nothing until you `send` it"]
+pub struct PendingInvitation {
+    email: String,
+    options: Options,
+}
+
+/// An invitation link that [`Organization::invite_link`] started. It gives `Role::Member` and
+/// lasts `ORGANIZATION_INVITATION_LIFETIME` unless you say otherwise:
+///
+/// ```no_run
+/// use laravel_organization::Role;
+///
+/// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+/// let link = acme.invite_link().as_role(Role::Member).create().await?;
+/// # Ok(()) }
+/// ```
+#[must_use = "an invitation link does nothing until you `create` it"]
+pub struct PendingInviteLink {
+    options: Options,
+}
+
+macro_rules! options {
+    ($type:ty, $start:literal) => {
+        impl $type {
+            /// The role the invitation gives: `Role::Member` unless you say otherwise.
+            ///
+            /// ```no_run
+            /// # async fn example(acme: laravel_organization::Organization) {
+            #[doc = concat!("let pending = acme.", $start, ".as_role(laravel_organization::Role::Admin);")]
+            /// # }
+            /// ```
+            pub fn as_role(mut self, role: impl Into<Role>) -> Self {
+                self.options.role = role.into();
+                self
+            }
+
+            /// How long the invitation lasts, as `7.days()`.
+            ///
+            /// ```no_run
+            /// use laravel::time::ToSpan;
+            /// # async fn example(acme: laravel_organization::Organization) {
+            #[doc = concat!("let pending = acme.", $start, ".expires_in(7.days());")]
+            /// # }
+            /// ```
+            pub fn expires_in(mut self, span: Span) -> Self {
+                self.options.expires_in = Some(span);
+                self
+            }
+
+            /// Who invites, which the invitation keeps as `invited_by`.
+            ///
+            /// ```no_run
+            /// # use laravel_organization::HasOrganizations;
+            /// # async fn example<U: HasOrganizations>(acme: laravel_organization::Organization, taylor: U) {
+            #[doc = concat!("let pending = acme.", $start, ".invited_by(&taylor);")]
+            /// # }
+            /// ```
+            pub fn invited_by(mut self, user: &impl HasOrganizations) -> Self {
+                self.options.invited_by = Some(user.__id());
+                self
+            }
+        }
+    };
+}
+
+options!(PendingInvitation, r#"invite("dana@example.com")"#);
+options!(PendingInviteLink, "invite_link()");
+
+impl PendingInvitation {
+    pub(crate) fn new(organization: Organization, email: String) -> Self {
+        Self {
+            email: email.trim().to_lowercase(),
+            options: Options::new(organization),
+        }
+    }
+
+    /// Stores the invitation and emails its link, with the `organization::mail.invitation` view.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let invitation = acme.invite("dana@example.com").send().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`AlreadyAMember`](Error::AlreadyAMember) and [`AlreadyInvited`](Error::AlreadyInvited)
+    /// for an address that's in already, and [`SeatLimitReached`](Error::SeatLimitReached) when
+    /// the members and pending invitations fill the plan's seats.
+    pub async fn send(self) -> laravel::Result<Invitation> {
+        let organization = &self.options.organization;
+        if let Some(user) = service_provider::user_by_email(&self.email).await?
+            && membership::role_of(organization, user).await?.is_some()
+        {
+            return Err(Error::AlreadyAMember {
+                organization: organization.name.clone(),
+            }
+            .into());
+        }
+        let pending = organization
+            .invitations()
+            .filter(Invitation::is_pending() & Invitation::email.is_not_null())
+            .get()
+            .await?;
+        if pending
+            .iter()
+            .any(|invitation| invitation.email.as_deref() == Some(&self.email))
+        {
+            return Err(Error::AlreadyInvited {
+                email: self.email,
+                organization: organization.name.clone(),
+            }
+            .into());
+        }
+        service_provider::check_seats(organization, pending.len() as u64 + 1).await?;
+
+        let name = organization.name.clone();
+        let invitation = self.options.create(Some(self.email.clone())).await?;
+        if let Err(error) = mail::to(self.email.as_str())
+            .send(InvitationMail::new(name, &invitation))
+            .await
+        {
+            // So that sending again doesn't find it pending...
+            invitation.clone().delete_quietly().await?;
+            return Err(error);
+        }
+        Ok(invitation)
+    }
+}
+
+impl PendingInviteLink {
+    pub(crate) fn new(organization: Organization) -> Self {
+        Self {
+            options: Options::new(organization),
+        }
+    }
+
+    /// Stores the link. Share its [`url`](Invitation::url).
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let link = acme.invite_link().create().await?;
+    /// println!("{}", link.url());
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails when the invitation can't be stored.
+    pub async fn create(self) -> laravel::Result<Invitation> {
+        self.options.create(None).await
+    }
+}
+
+/// The email an invitation sends, with the `organization::mail.invitation` view. Override the
+/// view at `resources/views/vendor/organization/mail/invitation.html`.
+///
+/// ```no_run
+/// use laravel::mail;
+/// use laravel_organization::InvitationMail;
+///
+/// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+/// let fake = mail::fake();
+/// acme.invite("dana@example.com").send().await?;
+/// fake.assert_sent_where::<InvitationMail>(|sent| sent.mailable().organization == "Acme");
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Debug, Mailable)]
+#[mail(
+    subject = "You're invited to join {organization}",
+    view = "organization::mail.invitation"
+)]
+pub struct InvitationMail {
+    /// The organization's name.
+    pub organization: String,
+    /// The address it's for.
+    pub email: String,
+    /// The role it gives.
+    pub role: String,
+    /// The page that accepts it.
+    pub url: String,
+    /// When it expires, as `2026-12-16`.
+    pub expires_on: Option<String>,
+}
+
+impl InvitationMail {
+    fn new(organization: String, invitation: &Invitation) -> Self {
+        Self {
+            organization,
+            email: invitation.email.clone().unwrap_or_default(),
+            role: invitation.role.to_string(),
+            url: invitation.url(),
+            expires_on: invitation
+                .expires_at
+                .map(|expires_at| expires_at.to_string()[..10].to_owned()),
+        }
+    }
+}

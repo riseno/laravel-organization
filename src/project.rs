@@ -1,0 +1,203 @@
+use laravel::model::{BelongsTo, Changes, Draft, Hooks, model, update};
+use laravel::time::Timestamp;
+use serde::Deserialize;
+
+use crate::membership::Membership;
+use crate::organization::unique_slug;
+use crate::{
+    Organization, ProjectRestored, ProjectTrashed, Tenant, belongs_to_organization, current, hooks,
+};
+
+/// The second level of the tenancy: a project of an organization, whose members it inherits.
+///
+/// Create one through its organization. The slug comes from the name, unique within the
+/// organization, and the owner is the organization's unless the create names one:
+///
+/// ```no_run
+/// use laravel::model::create;
+/// use laravel_organization::Organization;
+///
+/// # async fn example(acme: Organization) -> laravel::Result<()> {
+/// let website = create!(acme.projects() { name: "Website" }).await?;
+/// assert_eq!(website.slug, "website");
+/// # Ok(()) }
+/// ```
+///
+/// A project belongs to its organization as a scoped model does: `Project::scoped()` reads the
+/// current organization's projects, and `Project::all()` fails with
+/// [`UnscopedQuery`](crate::Error::UnscopedQuery).
+#[belongs_to_organization]
+#[model(route_key = "slug", hooks)]
+#[derive(Deserialize)]
+pub struct Project {
+    /// The project's key.
+    pub id: i64,
+    /// The organization it belongs to.
+    pub organization_id: i64,
+    /// The owner's user key, an owner in the project and the levels below it.
+    pub owner_id: i64,
+    /// The project's name.
+    pub name: String,
+    /// Unique within the organization, for URLs and the `X-Project` header.
+    pub slug: String,
+    /// The project's own settings, a JSON object.
+    #[default]
+    pub settings: serde_json::Value,
+    /// When it was [trashed](Self::trash).
+    pub deleted_at: Option<Timestamp>,
+    /// When it was created.
+    pub created_at: Timestamp,
+    /// When it last changed.
+    pub updated_at: Timestamp,
+
+    /// Its organization: `project.organization()` queries it.
+    #[belongs_to]
+    pub organization: BelongsTo<Organization>,
+}
+
+impl Hooks for Project {
+    async fn creating(project: &mut Draft<Self>) -> laravel::Result<()> {
+        hooks::creating(project)?;
+        let organization_id = *project
+            .get(Self::organization_id)
+            .expect("`hooks::creating` fills in the organization");
+
+        if project.get(Self::owner_id).is_none() {
+            let owner = Organization::find_or_fail(organization_id).await?.owner_id;
+            project.set(Self::owner_id, owner);
+        }
+        if project.get(Self::slug).is_none() {
+            let name = project.get(Self::name).cloned().unwrap_or_default();
+            let slug = unique_slug(&name, |slug| {
+                Self::query()
+                    .filter(Self::organization_id.eq(organization_id) & Self::slug.eq(slug))
+            })
+            .await?;
+            project.set(Self::slug, slug);
+        }
+        Ok(())
+    }
+
+    async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
+        hooks::updating(self, changes)
+    }
+
+    async fn deleting(&self) -> laravel::Result<()> {
+        hooks::deleting(self)?;
+        Membership::query()
+            .filter(Membership::level.eq(Self::LEVEL) & Membership::tenant_id.eq(self.id))
+            .delete()
+            .await?;
+        Ok(())
+    }
+}
+
+impl Project {
+    /// The project the request is for, which [`IdentifyOrganization`](crate::IdentifyOrganization)
+    /// found from the route's `{project}` or the `X-Project` header, or that
+    /// [`execute`](Self::execute) made current.
+    ///
+    /// ```no_run
+    /// let website = laravel_organization::Project::current();
+    /// ```
+    #[must_use]
+    pub fn current() -> Option<Self> {
+        current::project()
+    }
+
+    /// Runs `work` with this project and its organization current, then puts back the ones
+    /// before, as [`Organization::execute`] does.
+    ///
+    /// ```no_run
+    /// use laravel_organization::prelude::*;
+    /// # use laravel::model::model;
+    /// # #[belongs_to_project]
+    /// # #[model]
+    /// # pub struct Task { pub id: i64, pub project_id: i64 }
+    ///
+    /// # async fn example(website: Project) -> laravel::Result<()> {
+    /// let tasks = website.execute(|| Task::scoped().get()).await??;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails when the project's organization can't be loaded.
+    pub async fn execute<F: IntoFuture>(
+        &self,
+        work: impl FnOnce() -> F,
+    ) -> laravel::Result<F::Output> {
+        let organization = Organization::find_or_fail(self.organization_id).await?;
+        let _restore = current::Restore::capture();
+        organization.make_current();
+        current::set_project(Some(self));
+        Ok(crate::isolation::within(&organization, work().into_future()).await)
+    }
+
+    /// Whether the project is trashed.
+    ///
+    /// ```no_run
+    /// # fn example(website: laravel_organization::Project) {
+    /// assert!(!website.trashed());
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn trashed(&self) -> bool {
+        self.deleted_at.is_some()
+    }
+
+    /// Soft deletes the project: it keeps its rows, but no request resolves to it until it's
+    /// [restored](Self::restore).
+    ///
+    /// ```no_run
+    /// # async fn example(mut website: laravel_organization::Project) -> laravel::Result<()> {
+    /// website.trash().await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn trash(&mut self) -> laravel::Result<()> {
+        update!(self {
+            deleted_at: laravel::now()
+        })
+        .await?;
+        ProjectTrashed {
+            project: self.clone(),
+        }
+        .dispatch()
+        .await
+    }
+
+    /// Brings back a [trashed](Self::trash) project.
+    ///
+    /// ```no_run
+    /// # async fn example(mut website: laravel_organization::Project) -> laravel::Result<()> {
+    /// website.restore().await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn restore(&mut self) -> laravel::Result<()> {
+        update!(self {
+            deleted_at: None::<Timestamp>
+        })
+        .await?;
+        ProjectRestored {
+            project: self.clone(),
+        }
+        .dispatch()
+        .await
+    }
+}
+
+impl Tenant for Project {
+    const LEVEL: &'static str = "project";
+
+    fn organization_id(&self) -> i64 {
+        self.organization_id
+    }
+
+    fn owner_id(&self) -> i64 {
+        self.owner_id
+    }
+
+    fn parents(&self) -> Vec<(&'static str, i64)> {
+        vec![(Organization::LEVEL, self.organization_id)]
+    }
+}

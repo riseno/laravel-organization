@@ -1,0 +1,207 @@
+use laravel::http::{Middleware, Next, Request, Response};
+use laravel::session::Session;
+
+use crate::service_provider::tenancy;
+use crate::{Error, Organization, OrganizationConfig, Project, Resolver, current, membership};
+
+/// The session key that keeps the organization the user switched to.
+pub(crate) const SESSION_KEY: &str = "organization_id";
+
+/// Finds the organization a request is for, checks that the signed-in user is a member, and makes
+/// it current. It also finds the project the route's `{project}` or the `X-Project` header names.
+///
+/// The [resolvers](OrganizationConfig::resolvers) are tried in order, and the first that names an
+/// organization decides: a custom domain, a subdomain, the route's `{organization}`, the
+/// `X-Organization` header, then the session. Put it after `Authenticate`:
+///
+/// ```no_run
+/// use laravel::auth::Authenticate;
+/// use laravel::routing::Router;
+/// use laravel_organization::IdentifyOrganization;
+///
+/// # async fn dashboard() {}
+/// # async fn invoices() {}
+/// pub fn routes(route: &mut Router) {
+///     route.middleware((Authenticate, IdentifyOrganization)).group(|route| {
+///         route.get("/dashboard", dashboard);
+///         route.get("/{organization}/invoices", invoices);
+///     });
+/// }
+/// ```
+///
+/// Views get the organization and project as `organization` and `project`, and so do Inertia
+/// pages, as shared props, with the `inertia` feature.
+///
+/// # Errors
+///
+/// [`OrganizationNotFound`](Error::OrganizationNotFound) or
+/// [`ProjectNotFound`](Error::ProjectNotFound), a `404`, for a name that matches nothing,
+/// [`Unauthenticated`](Error::Unauthenticated) for a guest, and
+/// [`NotAMember`](Error::NotAMember) for a user who isn't a member.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IdentifyOrganization;
+
+impl Middleware for IdentifyOrganization {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let tenancy = tenancy().await?;
+        let config = laravel::config().section::<OrganizationConfig>().clone();
+        let user = (tenancy.users.current)(&request)
+            .await?
+            .ok_or(Error::Unauthenticated)?;
+
+        let organization = find(&request, &config, user).await?;
+        if membership::role_of(&organization, user).await?.is_none() {
+            return Err(Error::NotAMember {
+                organization: organization.name,
+            }
+            .into());
+        }
+        let slug = request
+            .route("project")
+            .or_else(|| request.header(config.project_header.as_str()))
+            .map(str::to_owned);
+        let project = match slug {
+            Some(slug) => Some(
+                organization
+                    .projects()
+                    .filter(Project::slug.eq(slug.as_str()) & Project::deleted_at.is_null())
+                    .first()
+                    .await?
+                    .ok_or(Error::ProjectNotFound(slug))?,
+            ),
+            None => None,
+        };
+
+        current::set_organization(Some(&organization));
+        current::set_project(project.as_ref());
+        laravel::view::share("organization", &organization);
+        laravel::view::share("project", &project);
+        #[cfg(feature = "inertia")]
+        share_props(&organization, project.as_ref());
+
+        Ok(crate::isolation::within(&organization, next.run(request)).await)
+    }
+}
+
+/// Shares the organization and project with the page, on routes with Inertia's middleware.
+#[cfg(feature = "inertia")]
+fn share_props(organization: &Organization, project: Option<&Project>) {
+    let props = [
+        ("organization", serde_json::to_value(organization)),
+        ("project", serde_json::to_value(project)),
+    ];
+    for (key, value) in props {
+        if let Ok(value) = value {
+            let _ = laravel::inertia::share(key, value);
+        }
+    }
+}
+
+/// The organization the first resolver that names one names.
+async fn find(
+    request: &Request,
+    config: &OrganizationConfig,
+    user: i64,
+) -> laravel::Result<Organization> {
+    let host = request.host();
+    let domain = config.domain.clone().unwrap_or_else(app_host);
+    for resolver in &config.resolvers {
+        let slug = match resolver {
+            Resolver::Domain => {
+                if host == domain || host.ends_with(&format!(".{domain}")) {
+                    continue;
+                }
+                match active()
+                    .filter(Organization::domain.eq(host.as_str()))
+                    .first()
+                    .await?
+                {
+                    Some(organization) => return Ok(organization),
+                    None => continue,
+                }
+            }
+            Resolver::Subdomain => match host.strip_suffix(&format!(".{domain}")) {
+                Some(label) if !label.contains('.') && label != "www" => label.to_owned(),
+                _ => continue,
+            },
+            Resolver::Path => match request.route("organization") {
+                Some(slug) => slug.to_owned(),
+                None => continue,
+            },
+            Resolver::Header => match request.header(config.header.as_str()) {
+                Some(slug) => slug.to_owned(),
+                None => continue,
+            },
+            Resolver::Session => match from_session(request, user).await? {
+                Some(organization) => return Ok(organization),
+                None => continue,
+            },
+        };
+        return active()
+            .filter(Organization::slug.eq(slug.as_str()))
+            .first()
+            .await?
+            .ok_or_else(|| Error::OrganizationNotFound(slug).into());
+    }
+    Err(Error::NoOrganizationNamed.into())
+}
+
+/// The organization in the session, if the user is still a member, else their personal one, else
+/// the first they joined, which the session keeps from then on.
+async fn from_session(request: &Request, user: i64) -> laravel::Result<Option<Organization>> {
+    let Ok(session) = request.session() else {
+        return Ok(None);
+    };
+    let organizations = membership::organizations_of(user).await?;
+    let chosen = session
+        .get::<i64>(SESSION_KEY)
+        .and_then(|id| {
+            organizations
+                .iter()
+                .find(|organization| organization.id == id)
+        })
+        .or_else(|| {
+            organizations
+                .iter()
+                .find(|organization| organization.personal && organization.owner_id == user)
+        })
+        .or_else(|| organizations.first())
+        .cloned();
+    if let Some(organization) = &chosen {
+        session.put(SESSION_KEY, organization.id);
+    }
+    Ok(chosen)
+}
+
+fn active() -> laravel::db::Builder<Organization> {
+    Organization::query().filter(Organization::deleted_at.is_null())
+}
+
+/// `APP_URL`'s host, without its port.
+fn app_host() -> String {
+    let url = laravel::config().app.url.clone();
+    let host = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+    let host = host.split(['/', ':']).next().unwrap_or_default();
+    host.to_owned()
+}
+
+tokio::task_local! {
+    static SESSION: Session;
+}
+
+/// Keeps the request's session within reach of code without the request, such as `switch_to`.
+/// The provider puts it in the `web` group.
+pub(crate) struct RememberSession;
+
+impl Middleware for RememberSession {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        Ok(match request.session().cloned() {
+            Ok(session) => SESSION.scope(session, next.run(request)).await,
+            Err(_) => next.run(request).await,
+        })
+    }
+}
+
+pub(crate) fn session() -> Option<Session> {
+    SESSION.try_with(Session::clone).ok()
+}

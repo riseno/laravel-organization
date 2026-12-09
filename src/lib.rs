@@ -1,0 +1,192 @@
+//! SaaS accounts and tenancy for Laravel Rust: organizations, their projects, members with
+//! roles, invitations, the current tenant, and models scoped to it.
+//!
+//! Register [`OrganizationServiceProvider`] with your user type, implement [`HasOrganizations`]
+//! for it, and run `migrate`. An [`Organization`] has an owner, members with a [`Role`], and
+//! [`Project`]s, which inherit its members' roles unless a project overrides one. Members join
+//! through [`Organization::invite`], an [`invite_link`](Organization::invite_link), or
+//! [`add_member`](Tenant::add_member).
+//!
+//! [`IdentifyOrganization`] makes the request's organization current, from its domain, subdomain,
+//! path, header or session, and [`Organization::current`] returns it. Models marked
+//! [`#[belongs_to_organization]`](belongs_to_organization) or
+//! [`#[belongs_to_project]`](belongs_to_project) read the current tenant's rows through
+//! [`scoped`](BelongsToTenant::scoped), and their creates fill it in. A query that forgets the
+//! scope, such as `Invoice::all()`, fails with [`Error::UnscopedQuery`] rather than return
+//! another organization's rows, and no tenant at all fails with
+//! [`Error::NoCurrentOrganization`].
+//!
+//! ```no_run
+//! use laravel::model::{create, model};
+//! use laravel_organization::prelude::*;
+//!
+//! #[belongs_to_organization]
+//! #[model]
+//! pub struct Invoice {
+//!     pub id: i64,
+//!     pub organization_id: i64,
+//!     pub number: String,
+//! }
+//!
+//! # async fn example(owner_id: i64) -> laravel::Result<()> {
+//! let acme = create!(Organization { name: "Acme", owner_id }).await?;
+//!
+//! acme.execute(|| async {
+//!     create!(Invoice { number: "1001" }).await?;
+//!     let invoices = Invoice::scoped().get().await?;
+//!     assert_eq!(invoices.len(), 1);
+//!     Ok::<_, laravel::Error>(())
+//! })
+//! .await?;
+//! # Ok(()) }
+//! ```
+//!
+//! # Features
+//!
+//! | Feature | Enables |
+//! | --- | --- |
+//! | `database` (default) | Everything: organizations live in the database. The application enables a driver, such as `laravel-rust`'s `database-postgres` |
+//! | `inertia` | The current organization and project as Inertia shared props |
+
+#![warn(missing_docs)]
+
+extern crate self as laravel_organization;
+
+#[cfg(not(feature = "database"))]
+compile_error!(
+    "laravel-organization keeps organizations in the database: keep its default `database` feature"
+);
+
+mod config;
+mod console;
+mod current;
+mod error;
+mod events;
+pub mod hooks;
+mod invitation;
+mod isolation;
+mod membership;
+mod middleware;
+mod organization;
+mod plan;
+mod policy;
+mod project;
+mod role;
+mod scope;
+mod service_provider;
+mod tenant;
+mod user;
+
+pub use async_trait::async_trait;
+pub use config::{OrganizationConfig, Resolver};
+pub use current::{Current, without_organization_scope};
+pub use error::Error;
+pub use events::{
+    InvitationDeclined, InvitationRevoked, MemberInvited, MemberJoined, MemberRemoved,
+    OrganizationCreated, OrganizationRestored, OrganizationSwitched, OrganizationTrashed,
+    OwnershipTransferred, ProjectCreated, ProjectRestored, ProjectTrashed, RoleChanged,
+};
+pub use invitation::{Invitation, InvitationMail, PendingInvitation, PendingInviteLink};
+pub use isolation::{Isolation, SharedDatabase};
+pub use membership::Member;
+pub use middleware::IdentifyOrganization;
+pub use organization::Organization;
+pub use plan::{PlanProvider, Unlimited};
+pub use policy::{OrganizationPolicy, ProjectPolicy};
+pub use project::Project;
+pub use role::Role;
+pub use scope::{BelongsToProject, BelongsToTenant, Scoped};
+pub use service_provider::OrganizationServiceProvider;
+pub use tenant::Tenant;
+pub use user::HasOrganizations;
+
+/// Scopes a model to the current organization. Put it above `#[model]`; the model needs a
+/// `pub organization_id: i64` field.
+///
+/// ```no_run
+/// use laravel::model::{create, model};
+/// use laravel_organization::prelude::*;
+///
+/// #[belongs_to_organization]
+/// #[model]
+/// pub struct Invoice {
+///     pub id: i64,
+///     pub organization_id: i64,
+///     pub number: String,
+/// }
+///
+/// # async fn example() -> laravel::Result<()> {
+/// create!(Invoice { number: "1001" }).await?; // in the current organization
+/// let invoices = Invoice::scoped().get().await?; // only its rows
+/// # Ok(()) }
+/// ```
+///
+/// It implements [`BelongsToTenant`], gives the model [`hooks`] that fill in and check the
+/// organization on every write, and registers its table with the guard that fails unscoped
+/// queries. A model with hooks of its own, `#[model(hooks)]`, calls [`hooks`] from them.
+///
+/// It goes above `#[model]`, which it gives the hooks to:
+///
+/// ```compile_fail
+/// use laravel::model::model;
+///
+/// #[model]
+/// #[laravel_organization::belongs_to_organization] // put it above `#[model]`
+/// pub struct Invoice {
+///     pub id: i64,
+///     pub organization_id: i64,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use laravel::model::model;
+///
+/// #[laravel_organization::belongs_to_organization] // needs a `pub organization_id: i64` field
+/// #[model]
+/// pub struct Invoice {
+///     pub id: i64,
+/// }
+/// ```
+pub use laravel_organization_macros::belongs_to_organization;
+
+/// Scopes a model to the current project, as [`belongs_to_organization`] does to the current
+/// organization. The model needs a `pub project_id: i64` field.
+///
+/// ```no_run
+/// use laravel::model::model;
+/// use laravel_organization::prelude::*;
+///
+/// #[belongs_to_project]
+/// #[model]
+/// pub struct Task {
+///     pub id: i64,
+///     pub project_id: i64,
+///     pub title: String,
+/// }
+///
+/// # async fn example() -> laravel::Result<()> {
+/// let tasks = Task::scoped().get().await?; // the current project's
+/// let all = Task::without_project_scope().get().await?; // every project's in the organization
+/// # Ok(()) }
+/// ```
+pub use laravel_organization_macros::belongs_to_project;
+
+/// The traits and types most code uses, so their methods are in scope:
+///
+/// ```
+/// use laravel_organization::prelude::*;
+/// ```
+pub mod prelude {
+    pub use crate::{
+        BelongsToProject, BelongsToTenant, Current, HasOrganizations, IdentifyOrganization,
+        Invitation, Organization, OrganizationPolicy, Project, ProjectPolicy, Role, Scoped, Tenant,
+        belongs_to_organization, belongs_to_project, without_organization_scope,
+    };
+}
+
+#[doc(hidden)]
+pub mod __private {
+    pub use inventory;
+
+    pub use crate::scope::{Level, ScopedTable, TenantColumn};
+}

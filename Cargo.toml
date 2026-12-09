@@ -1,0 +1,49 @@
+[package]
+name = "laravel-organization"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "SaaS accounts and tenancy for Laravel Rust: organizations, projects, members, roles, invitations, the current tenant, and models scoped to it."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/riseno/laravel-organization"
+keywords = ["laravel", "saas", "tenancy", "organizations", "teams"]
+categories = ["web-programming"]
+publish = false
+exclude = [".env", "*.sqlite*"]
+
+[workspace]
+members = ["macros"]
+
+[package.metadata.docs.rs]
+features = ["inertia", "laravel/database-sqlite"]
+
+[features]
+default = ["database"]
+database = ["laravel/database"]
+inertia = ["laravel/inertia"]
+
+[dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false }
+laravel-organization-macros = { path = "macros", version = "=0.1.0" }
+# `PlanProvider` and `Isolation` are trait objects, which `async fn` in traits can't be yet.
+async-trait = "0.1"
+# The rest are already in laravel-rust's dependency tree. `inventory` collects the scoped models,
+# and `tokio`'s task-local marks the code inside `without_organization_scope`.
+futures-util = "0.3"
+inventory = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["rt"] }
+tracing = "0.1"
+
+[dev-dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite", "minijinja"] }
+tokio = { version = "1", features = ["macros", "rt"] }
+
+# Sign-up, organizations, an invitation link and a scoped model, which the README's "Trying it
+# out" runs and `tests/demo.rs` walks through.
+[[example]]
+name = "organization-demo"
+path = "examples/organization-demo/main.rs"

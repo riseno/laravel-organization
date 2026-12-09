@@ -1,0 +1,303 @@
+use laravel::model::{Draft, HasMany, Hooks, model, update};
+use laravel::str::Str;
+use laravel::time::Timestamp;
+use serde::Deserialize;
+
+use crate::invitation::{PendingInvitation, PendingInviteLink};
+use crate::membership::Membership;
+use crate::{
+    Error, HasOrganizations, Invitation, OrganizationRestored, OrganizationTrashed,
+    OwnershipTransferred, Project, Role, Tenant, current, role,
+};
+
+/// The top level of the tenancy: a company or team that owns projects and has members.
+///
+/// Create one as any model, with its owner. The slug comes from the name, made unique:
+///
+/// ```no_run
+/// use laravel::model::create;
+/// use laravel_organization::Organization;
+///
+/// # async fn example(user_id: i64) -> laravel::Result<()> {
+/// let acme = create!(Organization { name: "Acme", owner_id: user_id }).await?;
+/// assert_eq!(acme.slug, "acme");
+/// # Ok(()) }
+/// ```
+///
+/// Route model binding finds it by slug, as in `/{organization}/settings`. Members, roles and
+/// invitations come from [`Tenant`] and the methods below.
+#[model(route_key = "slug", hooks)]
+#[derive(Deserialize)]
+pub struct Organization {
+    /// The organization's key.
+    pub id: i64,
+    /// The owner's user key. Change it with [`transfer_ownership`](Self::transfer_ownership).
+    pub owner_id: i64,
+    /// The organization's name.
+    pub name: String,
+    /// Unique across organizations, for URLs, subdomains and the `X-Organization` header.
+    pub slug: String,
+    /// The organization made for its owner at sign-up.
+    #[default]
+    pub personal: bool,
+    /// A custom domain that names the organization, as `app.acme.com`.
+    pub domain: Option<String>,
+    /// The organization's own settings, a JSON object.
+    #[default]
+    pub settings: serde_json::Value,
+    /// When it was [trashed](Self::trash).
+    pub deleted_at: Option<Timestamp>,
+    /// When it was created.
+    pub created_at: Timestamp,
+    /// When it last changed.
+    pub updated_at: Timestamp,
+
+    /// Its projects: `organization.projects()` queries them.
+    #[has_many]
+    pub projects: HasMany<Project>,
+    /// Its invitations: `organization.invitations()` queries them.
+    #[has_many]
+    pub invitations: HasMany<Invitation>,
+}
+
+impl Hooks for Organization {
+    async fn creating(organization: &mut Draft<Self>) -> laravel::Result<()> {
+        if organization.get(Self::slug).is_none() {
+            let name = organization.get(Self::name).cloned().unwrap_or_default();
+            let slug = unique_slug(&name, |slug| Self::query().filter(Self::slug.eq(slug))).await?;
+            organization.set(Self::slug, slug);
+        }
+        Ok(())
+    }
+}
+
+impl Organization {
+    /// The organization the request or job is for, which
+    /// [`IdentifyOrganization`](crate::IdentifyOrganization),
+    /// [`switch_to`](HasOrganizations::switch_to) or [`execute`](Self::execute) made current.
+    ///
+    /// ```no_run
+    /// use laravel_organization::Organization;
+    ///
+    /// if let Some(organization) = Organization::current() {
+    ///     println!("Working in {}", organization.name);
+    /// }
+    /// ```
+    #[must_use]
+    pub fn current() -> Option<Self> {
+        current::organization()
+    }
+
+    /// Makes this the current organization for the rest of the request, command or job. Queued
+    /// jobs dispatched afterwards run in it too.
+    ///
+    /// ```no_run
+    /// # fn example(acme: laravel_organization::Organization) {
+    /// acme.make_current();
+    /// # }
+    /// ```
+    pub fn make_current(&self) {
+        current::set_organization(Some(self));
+    }
+
+    /// Leaves no organization current.
+    ///
+    /// ```no_run
+    /// laravel_organization::Organization::forget_current();
+    /// ```
+    pub fn forget_current() {
+        current::set_organization(None);
+    }
+
+    /// Runs `work` with this as the current organization, then puts back the one before, as a
+    /// console command or a test does. `work` builds its queries once the organization is
+    /// current:
+    ///
+    /// ```no_run
+    /// use laravel_organization::prelude::*;
+    /// # use laravel::model::model;
+    /// # #[belongs_to_organization]
+    /// # #[model]
+    /// # pub struct Invoice { pub id: i64, pub organization_id: i64 }
+    ///
+    /// # async fn example(acme: Organization) -> laravel::Result<()> {
+    /// let invoices = acme.execute(|| Invoice::scoped().get()).await?;
+    /// acme.execute(|| async {
+    ///     // ...
+    /// })
+    /// .await;
+    /// # Ok(()) }
+    /// ```
+    pub async fn execute<F: IntoFuture>(&self, work: impl FnOnce() -> F) -> F::Output {
+        let _restore = current::Restore::capture();
+        self.make_current();
+        crate::isolation::within(self, work().into_future()).await
+    }
+
+    /// Whether the organization is trashed.
+    ///
+    /// ```no_run
+    /// # fn example(acme: laravel_organization::Organization) {
+    /// assert!(!acme.trashed());
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn trashed(&self) -> bool {
+        self.deleted_at.is_some()
+    }
+
+    /// Soft deletes the organization: it keeps its rows, but no request resolves to it until
+    /// it's [restored](Self::restore). `delete` removes it and everything it has for good.
+    ///
+    /// ```no_run
+    /// # async fn example(mut acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// acme.trash().await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn trash(&mut self) -> laravel::Result<()> {
+        update!(self {
+            deleted_at: laravel::now()
+        })
+        .await?;
+        OrganizationTrashed {
+            organization: self.clone(),
+        }
+        .dispatch()
+        .await
+    }
+
+    /// Brings back a [trashed](Self::trash) organization.
+    ///
+    /// ```no_run
+    /// # async fn example(mut acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// acme.restore().await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn restore(&mut self) -> laravel::Result<()> {
+        update!(self {
+            deleted_at: None::<Timestamp>
+        })
+        .await?;
+        OrganizationRestored {
+            organization: self.clone(),
+        }
+        .dispatch()
+        .await
+    }
+
+    /// Makes `user`, a member, the owner. The previous owner stays as the highest role below
+    /// owner, `admin` by default.
+    ///
+    /// ```no_run
+    /// # use laravel_organization::{HasOrganizations, Organization};
+    /// # async fn example<U: HasOrganizations>(mut acme: Organization, dana: U) -> laravel::Result<()> {
+    /// acme.transfer_ownership(&dana).await?;
+    /// assert!(dana.owns(&acme));
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotAMember`] when `user` isn't a member.
+    pub async fn transfer_ownership(
+        &mut self,
+        user: &impl HasOrganizations,
+    ) -> laravel::Result<()> {
+        let (from, to) = (self.owner_id, user.__id());
+        if from == to {
+            return Ok(());
+        }
+        let mut row = Membership::of(self.id, to, Self::LEVEL, self.id)
+            .await?
+            .ok_or_else(|| Error::NotAMember {
+                organization: self.name.clone(),
+            })?;
+        let below_owner = role::configured()
+            .into_iter()
+            .find(|role| *role != Role::Owner)
+            .unwrap_or(Role::Admin);
+
+        let organization = self;
+        laravel::db::transaction(async |_| {
+            update!(organization { owner_id: to }).await?;
+            update!(row {
+                user_id: from,
+                role: below_owner
+            })
+            .await?;
+            Ok(())
+        })
+        .await?;
+        OwnershipTransferred {
+            organization: organization.clone(),
+            from,
+            to,
+        }
+        .dispatch()
+        .await
+    }
+
+    /// Starts an email invitation to `email`. [`send`](PendingInvitation::send) stores it and
+    /// emails the link:
+    ///
+    /// ```no_run
+    /// use laravel_organization::Role;
+    ///
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// acme.invite("dana@example.com").as_role(Role::Admin).send().await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn invite(&self, email: impl Into<String>) -> PendingInvitation {
+        PendingInvitation::new(self.clone(), email.into())
+    }
+
+    /// Starts an invitation link that anyone holding it may accept until it expires or is
+    /// revoked. [`create`](PendingInviteLink::create) stores it:
+    ///
+    /// ```no_run
+    /// use laravel::time::ToSpan;
+    /// use laravel_organization::Role;
+    ///
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let link = acme.invite_link().as_role(Role::Member).expires_in(7.days()).create().await?;
+    /// let url = link.url();
+    /// # Ok(()) }
+    /// ```
+    pub fn invite_link(&self) -> PendingInviteLink {
+        PendingInviteLink::new(self.clone())
+    }
+}
+
+impl Tenant for Organization {
+    const LEVEL: &'static str = "organization";
+
+    fn organization_id(&self) -> i64 {
+        self.id
+    }
+
+    fn owner_id(&self) -> i64 {
+        self.owner_id
+    }
+
+    fn parents(&self) -> Vec<(&'static str, i64)> {
+        Vec::new()
+    }
+}
+
+/// `name` as a slug that no row `taken` finds has, with `-2`, `-3`... added while one does.
+pub(crate) async fn unique_slug<M: laravel::model::Model>(
+    name: &str,
+    taken: impl Fn(&str) -> laravel::db::Builder<M>,
+) -> laravel::Result<String> {
+    let base = match name.slug() {
+        slug if slug.is_empty() => "organization".to_owned(),
+        slug => slug,
+    };
+    let mut slug = base.clone();
+    let mut number = 1;
+    while taken(&slug).exists().await? {
+        number += 1;
+        slug = format!("{base}-{number}");
+    }
+    Ok(slug)
+}

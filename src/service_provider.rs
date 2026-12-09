@@ -1,0 +1,279 @@
+use std::marker::PhantomData;
+use std::sync::Arc;
+
+use futures_util::future::BoxFuture;
+use laravel::auth::Authenticatable;
+use laravel::config::{Config, Env};
+use laravel::container::{Container, Inject, Registrar};
+use laravel::db::{self, col};
+use laravel::event::Event;
+use laravel::foundation::ServiceProvider;
+use laravel::http::Request;
+use laravel::model::{Created, Deleted, create};
+
+use crate::console::{CreateOrganization, ListOrganizations};
+use crate::membership::Membership;
+use crate::middleware::RememberSession;
+use crate::plan::PlanProvider;
+use crate::user::text_column;
+use crate::{
+    Error, HasOrganizations, Isolation, Organization, OrganizationConfig, OrganizationCreated,
+    Project, ProjectCreated, Role, SharedDatabase, Tenant, Unlimited, role, scope,
+};
+
+laravel::db::migrations!(fn migrations = "database/migrations");
+
+/// Registers organizations with the application's user type: the migrations, the session that
+/// [`switch_to`](HasOrganizations::switch_to) keeps, the invitation email's view, the events, the
+/// `organization:*` commands, and the guard that fails unscoped queries of scoped models.
+///
+/// ```no_run
+/// use laravel::Application;
+/// use laravel_organization::OrganizationServiceProvider;
+/// # use laravel::model::model;
+/// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+/// # impl laravel_organization::HasOrganizations for User {}
+///
+/// Application::configure().with_providers(|providers| {
+///     providers.add(OrganizationServiceProvider::<User>::new());
+/// });
+/// ```
+pub struct OrganizationServiceProvider<U> {
+    roles: Option<Vec<Role>>,
+    plans: Arc<dyn PlanProvider>,
+    isolation: Arc<dyn Isolation>,
+    users: PhantomData<fn() -> U>,
+}
+
+impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
+    /// The provider with the default roles, no seat limit, and a shared database.
+    ///
+    /// ```no_run
+    /// # use laravel::model::model;
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # impl laravel_organization::HasOrganizations for User {}
+    /// let provider = laravel_organization::OrganizationServiceProvider::<User>::new();
+    /// ```
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            roles: None,
+            plans: Arc::new(Unlimited),
+            isolation: Arc::new(SharedDatabase),
+            users: PhantomData,
+        }
+    }
+
+    /// The application's roles, highest first. `Role::Owner` must be one of them, and the
+    /// highest after it is what a previous owner becomes.
+    ///
+    /// ```no_run
+    /// use laravel_organization::{OrganizationServiceProvider, Role};
+    /// # use laravel::model::model;
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # impl laravel_organization::HasOrganizations for User {}
+    ///
+    /// const BILLING: Role = Role::custom("billing");
+    ///
+    /// let provider = OrganizationServiceProvider::<User>::new()
+    ///     .roles([Role::Owner, Role::Admin, BILLING, Role::Member]);
+    /// ```
+    #[must_use]
+    pub fn roles(mut self, roles: impl IntoIterator<Item = impl Into<Role>>) -> Self {
+        self.roles = Some(roles.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Where each organization's seat limit comes from: no limit by default.
+    ///
+    /// ```no_run
+    /// # use laravel::model::model;
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # impl laravel_organization::HasOrganizations for User {}
+    /// let provider = laravel_organization::OrganizationServiceProvider::<User>::new()
+    ///     .plans(laravel_organization::Unlimited);
+    /// ```
+    #[must_use]
+    pub fn plans(mut self, plans: impl PlanProvider) -> Self {
+        self.plans = Arc::new(plans);
+        self
+    }
+
+    /// How organizations' data is kept apart: [`SharedDatabase`] by default, the only mode so far.
+    ///
+    /// ```no_run
+    /// # use laravel::model::model;
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # impl laravel_organization::HasOrganizations for User {}
+    /// let provider = laravel_organization::OrganizationServiceProvider::<User>::new()
+    ///     .isolation(laravel_organization::SharedDatabase);
+    /// ```
+    #[must_use]
+    pub fn isolation(mut self, isolation: impl Isolation) -> Self {
+        self.isolation = Arc::new(isolation);
+        self
+    }
+}
+
+impl<U: HasOrganizations + Authenticatable> Default for OrganizationServiceProvider<U> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServiceProvider<U> {
+    fn config(&self, config: &mut Config, env: &Env) {
+        config.discover(env!("CARGO_CRATE_NAME"), env);
+        if let Some(roles) = &self.roles {
+            config
+                .section_mut::<OrganizationConfig>()
+                .roles
+                .clone_from(roles);
+        }
+    }
+
+    fn register(&self, app: &mut Registrar) {
+        let personal = app.config().section::<OrganizationConfig>().personal;
+        app.instance(Tenancy {
+            users: Users::of::<U>(),
+            plans: Arc::clone(&self.plans),
+            isolation: Arc::clone(&self.isolation),
+        });
+        app.migrations().add(migrations());
+        app.middleware().web(|web| {
+            web.append(RememberSession);
+        });
+        app.views()
+            .namespace("organization", laravel::embed!("resources/views"));
+        app.commands()
+            .add::<CreateOrganization>()
+            .add::<ListOrganizations>();
+
+        let events = app.events();
+        events.listen(async |event: Event<Created<Organization>>| {
+            OrganizationCreated {
+                organization: event.model.clone(),
+            }
+            .dispatch()
+            .await
+        });
+        events.listen(async |event: Event<Created<Project>>| {
+            ProjectCreated {
+                project: event.model.clone(),
+            }
+            .dispatch()
+            .await
+        });
+        events.listen(async |event: Event<Deleted<U>>| {
+            Membership::query()
+                .filter(Membership::user_id.eq(event.model.__id()))
+                .delete()
+                .await
+                .map(drop)
+        });
+        if personal {
+            events.listen(async |event: Event<Created<U>>| create_personal(&event.model).await);
+        }
+    }
+
+    async fn boot(&self, _app: &Container) -> laravel::Result<()> {
+        role::check(&laravel::config().section::<OrganizationConfig>().roles)
+            .map_err(|message| laravel::abort_with(500, message))?;
+        if self.isolation.scopes_rows() {
+            db::manager().before_executing(scope::guard);
+        }
+        Ok(())
+    }
+}
+
+/// The personal organization a new user gets with `ORGANIZATION_PERSONAL=true`, named after
+/// their first name, or their address.
+async fn create_personal<U: HasOrganizations>(user: &U) -> laravel::Result<()> {
+    let first = text_column(user, "name")
+        .and_then(|name| name.split_whitespace().next().map(str::to_owned))
+        .or_else(|| {
+            text_column(user, "email").and_then(|email| email.split('@').next().map(str::to_owned))
+        })
+        .unwrap_or_else(|| "My".to_owned());
+    create!(Organization {
+        name: format!("{first}'s Organization"),
+        owner_id: user.__id(),
+        personal: true,
+    })
+    .await
+    .map(drop)
+}
+
+/// What the package needs from the application: its user type, plans and isolation.
+pub(crate) struct Tenancy {
+    pub(crate) users: Users,
+    pub(crate) plans: Arc<dyn PlanProvider>,
+    pub(crate) isolation: Arc<dyn Isolation>,
+}
+
+pub(crate) async fn tenancy() -> laravel::Result<Inject<Tenancy>> {
+    laravel::resolve::<Tenancy>().await
+}
+
+/// The application's user type, without its type.
+pub(crate) struct Users {
+    /// The signed-in user's key.
+    pub(crate) current: for<'a> fn(&'a Request) -> BoxFuture<'a, laravel::Result<Option<i64>>>,
+    /// The key of the user with this address.
+    pub(crate) find_by_email: fn(String) -> BoxFuture<'static, laravel::Result<Option<i64>>>,
+    /// The address of the user with this key.
+    pub(crate) email_of: fn(i64) -> BoxFuture<'static, laravel::Result<Option<String>>>,
+}
+
+impl Users {
+    fn of<U: HasOrganizations + Authenticatable>() -> Self {
+        Self {
+            current: |request| {
+                Box::pin(async move { Ok(request.user::<U>().await?.map(|user| user.__id())) })
+            },
+            find_by_email: |email| {
+                Box::pin(async move {
+                    db::table(U::META.table)
+                        .filter(col("email").eq(email))
+                        .value(U::META.key.name())
+                        .await
+                })
+            },
+            email_of: |id| {
+                Box::pin(async move {
+                    db::table(U::META.table)
+                        .filter(col(U::META.key.name()).eq(id))
+                        .value("email")
+                        .await
+                })
+            },
+        }
+    }
+}
+
+pub(crate) async fn user_by_email(email: &str) -> laravel::Result<Option<i64>> {
+    (tenancy().await?.users.find_by_email)(email.trim().to_lowercase()).await
+}
+
+/// Refuses `joining` more members than the organization's plan allows.
+pub(crate) async fn check_seats(organization: &Organization, joining: u64) -> laravel::Result<()> {
+    let Some(seats) = tenancy().await?.plans.seats(organization).await? else {
+        return Ok(());
+    };
+    let members = Membership::query()
+        .filter(
+            Membership::organization_id.eq(organization.id)
+                & Membership::level.eq(Organization::LEVEL),
+        )
+        .count()
+        .await?
+        + 1;
+    if members + joining > seats {
+        return Err(Error::SeatLimitReached {
+            organization: organization.name.clone(),
+            seats,
+        }
+        .into());
+    }
+    Ok(())
+}
