@@ -8,7 +8,7 @@ use tracing::Instrument;
 use crate::invitation::{PendingInvitation, PendingInviteLink};
 use crate::membership::Membership;
 use crate::{
-    Error, HasOrganizations, Invitation, OrganizationRestored, OrganizationTrashed,
+    Audit, Error, HasOrganizations, Invitation, OrganizationRestored, OrganizationTrashed,
     OwnershipTransferred, Plan, Project, Role, Tenant, current, role, service_provider,
 };
 
@@ -80,6 +80,9 @@ pub struct Organization {
     /// Its invitations: `organization.invitations()` queries them.
     #[has_many]
     pub invitations: HasMany<Invitation>,
+    /// Its audit log: `organization.audit()` queries it.
+    #[has_many]
+    pub audit: HasMany<Audit>,
 }
 
 impl Hooks for Organization {

@@ -51,6 +51,7 @@ impl Middleware for IdentifyOrganization {
             .await?
             .ok_or(Error::Unauthenticated)?;
 
+        crate::audit::remember_request(Some(user), request.ip().to_string());
         let organization = find(&request, &config, user).await?;
         if membership::role_of(&organization, user).await?.is_none() {
             return Err(Error::NotAMember {
@@ -201,16 +202,28 @@ tokio::task_local! {
     static SESSION: Session;
 }
 
-/// Keeps the request's session within reach of code without the request, such as `switch_to`.
-/// The provider puts it in the `web` group.
+/// Keeps the request's session within reach of code without the request, such as `switch_to`,
+/// and its IP for the audit log, and shares the impersonation in progress with views. The
+/// provider puts it in the `web` group.
 pub(crate) struct RememberSession;
 
 impl Middleware for RememberSession {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        Ok(match request.session().cloned() {
-            Ok(session) => SESSION.scope(session, next.run(request)).await,
-            Err(_) => next.run(request).await,
-        })
+        crate::audit::remember_request(None, request.ip().to_string());
+        let Ok(session) = request.session().cloned() else {
+            return Ok(next.run(request).await);
+        };
+        Ok(SESSION
+            .scope(session, async {
+                let impersonation = crate::impersonation();
+                laravel::view::share("impersonation", &impersonation);
+                #[cfg(feature = "inertia")]
+                if let Ok(impersonation) = serde_json::to_value(&impersonation) {
+                    let _ = laravel::inertia::share("impersonation", impersonation);
+                }
+                next.run(request).await
+            })
+            .await)
     }
 }
 

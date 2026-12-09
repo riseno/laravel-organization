@@ -326,6 +326,48 @@ pub struct OwnershipTransferred {
     pub to: i64,
 }
 
+/// An admin started [impersonating](crate::Impersonate::impersonate) a member.
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::ImpersonationStarted;
+///
+/// #[listener]
+/// pub async fn on_impersonation_started(event: Event<ImpersonationStarted>) {
+///     tracing::info!(?event, "ImpersonationStarted");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct ImpersonationStarted {
+    /// The organization it's in.
+    pub organization: Organization,
+    /// The admin's user key.
+    pub impersonator_id: i64,
+    /// The member's user key.
+    pub user_id: i64,
+}
+
+/// An admin [left](crate::Impersonate::leave_impersonation) an impersonation.
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::ImpersonationStopped;
+///
+/// #[listener]
+/// pub async fn on_impersonation_stopped(event: Event<ImpersonationStopped>) {
+///     tracing::info!(?event, "ImpersonationStopped");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct ImpersonationStopped {
+    /// The organization it was in.
+    pub organization: Organization,
+    /// The admin's user key.
+    pub impersonator_id: i64,
+    /// The member's user key.
+    pub user_id: i64,
+}
+
 /// A user [switched](crate::HasOrganizations::switch_to) to another organization.
 ///
 /// ```no_run

@@ -3,17 +3,17 @@
 
 #![allow(dead_code, reason = "each test file uses some of these")]
 
-use laravel::auth::{Authenticatable, Authenticate, Authenticated, RememberToken};
+use laravel::auth::{Auth, Authenticatable, Authenticate, Authenticated, RememberToken};
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
 use laravel::http::Request;
 use laravel::model::{self, HasMany, create, model, update};
-use laravel::routing::Router;
+use laravel::routing::{Params, Router};
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel::validation::{Rule, Rules, Valid, ValidatesRequest};
-use laravel_organization::OrganizationServiceProvider;
 use laravel_organization::prelude::*;
+use laravel_organization::{OrganizationServiceProvider, leave_impersonation};
 use serde_json::{Value, json};
 
 laravel::db::migrations!(fn migrations = "tests/migrations");
@@ -187,12 +187,47 @@ fn routes(route: &mut Router) {
             route.get("/current", current_organization);
             route.get("/view", whoami_view);
             route.get("/log-context", log_context);
+            route.post("/impersonate/{member}", impersonate);
+            route.post("/members/{member}/remove", remove_member);
             #[cfg(feature = "inertia")]
             route.get("/page", page);
         });
-    route
-        .post("/organizations/{organization}/switch", switch)
-        .middleware(Authenticate);
+    route.middleware(Authenticate).group(|route| {
+        route.post("/organizations/{organization}/switch", switch);
+        route.get("/me", me);
+        route.get("/banner", banner);
+        route.post("/impersonation/leave", leave_impersonation::<User>);
+    });
+}
+
+/// Signs in as a member of the current organization.
+pub async fn impersonate(
+    auth: Auth<User>,
+    Current(organization): Current<Organization>,
+    Params(member): Params<i64>,
+) -> laravel::Result<&'static str> {
+    let member = User::find_or_fail(member).await?;
+    auth.impersonate(&organization, &member).await?;
+    Ok("impersonating")
+}
+
+pub async fn remove_member(
+    Current(organization): Current<Organization>,
+    Params(member): Params<i64>,
+) -> laravel::Result<&'static str> {
+    let member = User::find_or_fail(member).await?;
+    organization.remove_member(&member).await?;
+    Ok("removed")
+}
+
+/// The signed-in user's name.
+pub async fn me(user: Authenticated<User>) -> String {
+    user.name.clone()
+}
+
+/// A page with the impersonation banner.
+pub async fn banner() -> laravel::view::View {
+    laravel::view::view("test::banner", laravel::view::data! {})
 }
 
 /// The current organization's and project's slugs.

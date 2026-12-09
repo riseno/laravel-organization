@@ -75,6 +75,12 @@ channel.organizations();                             // routes/channels.rs: orga
 acme.broadcast("exports").send("export.progress", json!({ "percent": 75 })).await?;
 // log lines carry organization_id and project_id
 
+// Impersonation and the audit log
+auth.impersonate(&acme, &dana).await?;                   // as OrganizationPolicy::impersonate allows
+auth.leave_impersonation().await?;                       // or route.post("/impersonation/leave", leave_impersonation::<User>)
+{% include "organization::impersonation" %}              // the banner, while it lasts
+acme.audit().get().await?;                           // impersonations, role changes, transfers, removals
+
 // Policies, events, commands
 user.authorize(OrganizationPolicy::invite, &acme).await?;
 // OrganizationCreated, ProjectCreated, MemberInvited, MemberJoined, RoleChanged, OwnershipTransferred, ...
@@ -90,6 +96,7 @@ user.authorize(OrganizationPolicy::invite, &acme).await?;
 - [The current organization](#the-current-organization)
 - [Scoped models](#scoped-models): [validation](#validation), [how the scope is enforced](#how-the-scope-is-enforced)
 - [Beyond the database](#beyond-the-database): the cache, files, broadcasts and logs
+- [Impersonation and the audit log](#impersonation-and-the-audit-log)
 - [Policies](#policies), [events](#events), [commands](#commands), [configuration](#configuration)
 - [Testing](#testing)
 - [Trying it out](#trying-it-out)
@@ -499,7 +506,7 @@ While an organization is current, every log line carries `organization_id`, and 
 
 ## Policies
 
-`OrganizationPolicy` and `ProjectPolicy` check abilities by the default roles: members may `view`, admins may `update`, `invite`, `manage_members` and `create_project`, and the owner may `delete` and `transfer_ownership`. In a project, the role is the project's:
+`OrganizationPolicy` and `ProjectPolicy` check abilities by the default roles: members may `view`, admins may `update`, `invite`, `manage_members` and `create_project`, admins and the owner may `impersonate` a member below them, and the owner may `delete` and `transfer_ownership`. In a project, the role is the project's:
 
 ```rust
 user.authorize(OrganizationPolicy::invite, &acme).await?;
@@ -518,6 +525,44 @@ impl InvoicePolicy {
 }
 ```
 
+## Impersonation and the audit log
+
+An admin may sign in as a member to see what they see, then go back. `Impersonate`, in the prelude, adds it to the framework's `Auth`, on `web` routes:
+
+```rust
+// POST /members/{member}/impersonate, behind IdentifyOrganization
+pub async fn impersonate(
+    auth: Auth<User>,
+    Current(organization): Current<Organization>,
+    Params(member): Params<i64>,
+) -> laravel::Result<Redirect> {
+    let member = User::find_or_fail(member).await?;
+    auth.impersonate(&organization, &member).await?;
+    Ok(Redirect::to("/dashboard"))
+}
+
+// routes/web.rs: the banner's form posts here, and it signs the admin back in
+route.post("/impersonation/leave", leave_impersonation::<User>);
+```
+
+`impersonate` checks `OrganizationPolicy::impersonate` itself, so a route can't forget to: an admin, or the owner, may impersonate a member whose role is below theirs, never the owner, themselves, or someone outside the organization. The organization becomes the session's. One impersonation at a time: starting another fails with `AlreadyImpersonating`.
+
+While it lasts, views get `impersonation`, and Inertia pages too with the `inertia` feature, and `laravel_organization::impersonation()` returns it: who the admin is, whom they're signed in as, and where. Put the banner in your layout, or your own at `resources/views/vendor/organization/impersonation.html`:
+
+```html
+{% include "organization::impersonation" %}
+```
+
+The `organization_audit` table keeps the organization's sensitive actions: `impersonation.started` and `impersonation.stopped`, `role.changed`, `ownership.transferred` and `member.removed`, each with the actor, the target, the time and the IP. The actor is the user `IdentifyOrganization` signed in, or the impersonator for an impersonation, and an action taken while impersonating names the admin in `details.impersonated_by`:
+
+```rust
+for entry in acme.audit().order_by(Audit::id).get().await? {
+    println!("{} by {:?} on {:?} from {:?} at {}", entry.action, entry.actor_id, entry.target_id, entry.ip, entry.created_at);
+}
+```
+
+`Audit` is a scoped model, so `Audit::scoped()` reads the current organization's, and the export and the purge take its rows.
+
 ## Events
 
 | Event | When |
@@ -534,6 +579,7 @@ impl InvoicePolicy {
 | `OrganizationSuspended`, `OrganizationUnsuspended` | `suspend()` and `unsuspend()` |
 | `OrganizationPurged` | `purge()`, by hand or by `organization:purge` |
 | `OrganizationExported` | `export()`, with the `disk` and `path` it was written to |
+| `ImpersonationStarted`, `ImpersonationStopped` | `auth.impersonate()` and `auth.leave_impersonation()` |
 
 `OrganizationCreated` and `ProjectCreated` follow `laravel::model::Created<..>`, so `event::fake()` records that instead; fake them with `event::fake().only::<OrganizationCreated>()`.
 
@@ -601,7 +647,6 @@ curl -b taylor -X POST localhost:8000/invite-links                        # a li
 
 These come in the next version:
 
-- Impersonation, with an audit log.
 - Verifying custom domains through DNS, and joining an organization by email domain.
 - PostgreSQL row-level security.
 - A database for each organization, through `Isolation`; `SharedDatabase` is the only mode.

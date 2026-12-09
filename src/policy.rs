@@ -17,6 +17,7 @@ use crate::{HasOrganizations, Organization, Project, Role};
 /// | `view` | Members |
 /// | `update`, `invite`, `manage_members`, `create_project` | Admins and the owner |
 /// | `delete`, `transfer_ownership` | The owner |
+/// | `impersonate`, with the member | Admins and the owner, of members below them |
 ///
 /// With roles of your own, write a policy that checks them with
 /// [`has_role_in`](HasOrganizations::has_role_in).
@@ -134,6 +135,34 @@ impl OrganizationPolicy {
         organization: &Organization,
     ) -> laravel::Result<bool> {
         Ok(user.owns(organization))
+    }
+
+    /// Admins and the owner may [impersonate](crate::Impersonate::impersonate) a member whose
+    /// role is below theirs: never the owner, nor themselves, nor someone outside the
+    /// organization.
+    ///
+    /// ```no_run
+    /// # use laravel::auth::Authorizable;
+    /// # use laravel_organization::{HasOrganizations, Organization, OrganizationPolicy};
+    /// # async fn example<U: HasOrganizations + Authorizable>(user: U, acme: Organization, dana: U) -> laravel::Result<()> {
+    /// let allowed = user.can(OrganizationPolicy::impersonate, (&acme, &dana)).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn impersonate<U: HasOrganizations>(
+        user: &U,
+        organization: &Organization,
+        member: &U,
+    ) -> laravel::Result<bool> {
+        if user.__id() == member.__id() || member.owns(organization) {
+            return Ok(false);
+        }
+        let (Some(actor), Some(target)) = (
+            user.role_in(organization).await?,
+            member.role_in(organization).await?,
+        ) else {
+            return Ok(false);
+        };
+        Ok(actor.is_at_least(Role::Admin) && actor.is_at_least(target) && actor != target)
     }
 }
 

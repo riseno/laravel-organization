@@ -280,3 +280,28 @@ The cache and storage wrappers fail closed: `cache()` and `storage()` with no or
 fail with `NoCurrentOrganization`. Defaults stay on for code that means to share (the package's
 own locks, for one), so scoping is a call, not a global switch that would split a lock taken from
 two organizations. Paths can't leave the prefix: the framework refuses `..` segments.
+
+## Impersonation and the audit log
+
+```rust
+use laravel_organization::Impersonate;                  // in the prelude; on the framework's `Auth<U>`
+
+auth.impersonate(&acme, &dana).await?;     // OrganizationPolicy::impersonate decides; audited
+auth.leave_impersonation().await?;         // back to the admin; audited
+laravel_organization::impersonation();     // Option<Impersonation>: who, as whom, where
+route.post("/impersonation/leave", leave_impersonation::<User>);   // the banner's form posts here
+
+{% include "organization::impersonation" %}   // the banner, in a layout; views get `impersonation`
+
+// Every sensitive action, newest last: impersonation started and stopped, role changes,
+// ownership transfers, removals
+acme.audit().get().await?;                 // Vec<Audit>: action, actor_id, target_id, details, ip, created_at
+Audit::scoped().filter(Audit::action.eq("role.changed")).get().await?;
+```
+
+`OrganizationPolicy::impersonate(user, (&organization, &member))`: an admin, or the owner, may
+impersonate a member whose role is below theirs, never the owner or themselves, and only inside
+that organization. `impersonate` checks it itself, so a route can't forget to. The actor is the
+user `IdentifyOrganization` signed in, and the IP the request's; an action taken while
+impersonating records the impersonator in `details.impersonated_by`. `Audit` is a scoped model,
+so the export and the purge take its rows with the rest.

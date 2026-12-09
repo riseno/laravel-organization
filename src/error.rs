@@ -225,6 +225,25 @@ pub enum Error {
         /// Why it doesn't decode.
         reason: String,
     },
+    /// The signed-in user may not impersonate this member.
+    #[error(
+        "You may not impersonate this member of {organization}: an admin or the owner may impersonate a member whose role is below theirs, never the owner or themselves."
+    )]
+    #[status(403)]
+    CannotImpersonate {
+        /// The organization's name.
+        organization: String,
+    },
+    /// An impersonation is in progress already.
+    #[error(
+        "You're impersonating someone already. Leave that first with `auth.leave_impersonation()`."
+    )]
+    #[status(409)]
+    AlreadyImpersonating,
+    /// There's no impersonation to leave.
+    #[error("Nobody is being impersonated in this session.")]
+    #[status(409)]
+    NotImpersonating,
     /// `switch_to` ran outside a route with a session.
     #[error(
         "`switch_to` keeps the organization in the session, which only routes in the `web` group have. API clients send the `X-Organization` header instead."

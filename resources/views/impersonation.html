@@ -1,0 +1,11 @@
+{#- The impersonation banner. Include it in a layout: {% include "organization::impersonation" %}
+    Override it at resources/views/vendor/organization/impersonation.html. -#}
+{% if impersonation %}
+<div class="impersonation-banner" role="status">
+    You're signed in as {{ impersonation.user }} in {{ impersonation.organization }}.
+    <form method="post" action="/impersonation/leave">
+        {{ csrf_field() }}
+        <button type="submit">Back to your account</button>
+    </form>
+</div>
+{% endif %}

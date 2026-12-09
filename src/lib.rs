@@ -57,6 +57,7 @@ compile_error!(
     "laravel-organization keeps organizations in the database: keep its default `database` feature"
 );
 
+mod audit;
 mod broadcast;
 mod cache;
 mod config;
@@ -65,6 +66,7 @@ mod current;
 mod error;
 mod events;
 pub mod hooks;
+mod impersonation;
 mod invitation;
 mod isolation;
 mod lifecycle;
@@ -84,17 +86,20 @@ mod user;
 mod validation;
 
 pub use async_trait::async_trait;
+pub use audit::Audit;
 pub use broadcast::OrganizationChannels;
 pub use cache::{OrganizationCache, cache};
 pub use config::{OrganizationConfig, Resolver};
 pub use current::{Current, without_organization_scope};
 pub use error::Error;
 pub use events::{
-    InvitationDeclined, InvitationRevoked, MemberInvited, MemberJoined, MemberRemoved,
-    OrganizationCreated, OrganizationExported, OrganizationPurged, OrganizationRestored,
-    OrganizationSuspended, OrganizationSwitched, OrganizationTrashed, OrganizationUnsuspended,
-    OwnershipTransferred, ProjectCreated, ProjectRestored, ProjectTrashed, RoleChanged,
+    ImpersonationStarted, ImpersonationStopped, InvitationDeclined, InvitationRevoked,
+    MemberInvited, MemberJoined, MemberRemoved, OrganizationCreated, OrganizationExported,
+    OrganizationPurged, OrganizationRestored, OrganizationSuspended, OrganizationSwitched,
+    OrganizationTrashed, OrganizationUnsuspended, OwnershipTransferred, ProjectCreated,
+    ProjectRestored, ProjectTrashed, RoleChanged,
 };
+pub use impersonation::{Impersonate, Impersonation, impersonation, leave_impersonation};
 pub use invitation::{
     Invitation, InvitationMail, NewInvitation, PendingInvitation, PendingInviteLink,
 };
@@ -194,9 +199,9 @@ pub use laravel_organization_macros::belongs_to_project;
 pub mod prelude {
     pub use crate::{
         BelongsToProject, BelongsToTenant, Current, HasOrganizations, HasSettings,
-        IdentifyOrganization, Invitation, Organization, OrganizationChannels, OrganizationPolicy,
-        OrganizationRules, Project, ProjectPolicy, Role, Scoped, Tenant, belongs_to_organization,
-        belongs_to_project, without_organization_scope,
+        IdentifyOrganization, Impersonate, Invitation, Organization, OrganizationChannels,
+        OrganizationPolicy, OrganizationRules, Project, ProjectPolicy, Role, Scoped, Tenant,
+        belongs_to_organization, belongs_to_project, without_organization_scope,
     };
 }
 

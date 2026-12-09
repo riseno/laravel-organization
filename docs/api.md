@@ -137,11 +137,23 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `OrganizationChannels` | `channel.organizations()` | On `Channels`: members may subscribe to `organizations.{slug}` and `organizations.{slug}.{name}` |
 | Log context | `organization_id`, `project_id` | Added while an organization or project is current; an `organization` span wraps requests and `execute` |
 
+## Impersonation and the audit log
+
+| Item | Signature | Does |
+| --- | --- | --- |
+| `Impersonate` | `auth.impersonate(&organization, &member)` | On `Auth<U>`: sign in as the member, if `OrganizationPolicy::impersonate` allows |
+| | `auth.leave_impersonation()` | Sign the admin back in |
+| `leave_impersonation::<U>` | handler | Leaves and redirects to `/`; route it at `POST /impersonation/leave` |
+| `impersonation()` | `-> Option<Impersonation>` | The session's impersonation |
+| `Impersonation` | `impersonator_id, user_id, user, organization_id, organization` | Views and Inertia pages get it as `impersonation` |
+| `organization::impersonation` | view | The banner, with a form that leaves |
+| `Audit` | `#[model]`, scoped: `id, organization_id, action, actor_id, target_id, details, ip, created_at` | The `organization_audit` table; `organization.audit()` queries it |
+
 ## Policies
 
 | Item | Abilities |
 | --- | --- |
-| `OrganizationPolicy` | `view` (members), `update`, `invite`, `manage_members`, `create_project` (admins), `delete`, `transfer_ownership` (owner) |
+| `OrganizationPolicy` | `view` (members), `update`, `invite`, `manage_members`, `create_project` (admins), `impersonate` with `(&organization, &member)` (admins, of members below them), `delete`, `transfer_ownership` (owner) |
 | `ProjectPolicy` | `view` (members), `update`, `delete`, `manage_members` (admins, by the role in the project) |
 
 Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`.
@@ -162,6 +174,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `OrganizationSwitched` | `organization, user_id` |
 | `OrganizationSuspended`, `OrganizationUnsuspended`, `OrganizationPurged` | `organization` |
 | `OrganizationExported` | `organization, disk, path` |
+| `ImpersonationStarted`, `ImpersonationStopped` | `organization, impersonator_id, user_id` |
 
 ## Commands
 
@@ -200,3 +213,5 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `NoEmail(type)` | 500 | The user type has no `email` for an email invitation |
 | `NoSession` | 500 | `switch_to` on a route without a session |
 | `InvalidSetting { key, reason }` | 500 | A setting that doesn't decode as the type asked for |
+| `CannotImpersonate { organization }` | 403 | The policy doesn't let the user impersonate the member |
+| `AlreadyImpersonating`, `NotImpersonating` | 409 | Impersonating twice, or leaving without one |

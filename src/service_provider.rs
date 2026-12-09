@@ -11,6 +11,7 @@ use laravel::event::Event;
 use laravel::foundation::ServiceProvider;
 use laravel::http::Request;
 use laravel::model::{Created, Deleted, create};
+use serde_json::json;
 
 use crate::console::{CreateOrganization, ListOrganizations, PurgeOrganizations};
 use crate::membership::Membership;
@@ -18,8 +19,9 @@ use crate::middleware::RememberSession;
 use crate::plan::PlanProvider;
 use crate::user::text_column;
 use crate::{
-    Error, HasOrganizations, Isolation, Organization, OrganizationConfig, OrganizationCreated,
-    Project, ProjectCreated, Role, SharedDatabase, Tenant, Unlimited, role, scope,
+    Error, HasOrganizations, ImpersonationStarted, ImpersonationStopped, Isolation, MemberRemoved,
+    Organization, OrganizationConfig, OrganizationCreated, OwnershipTransferred, Project,
+    ProjectCreated, Role, RoleChanged, SharedDatabase, Tenant, Unlimited, audit, role, scope,
 };
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -177,6 +179,65 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
                 project: event.model.clone(),
             }
             .dispatch()
+            .await
+        });
+        events.listen(async |event: Event<RoleChanged>| {
+            let details = json!({
+                "level": event.level,
+                "tenant_id": event.tenant_id,
+                "from": event.from,
+                "to": event.to,
+            });
+            audit::record(
+                event.organization.id,
+                "role.changed",
+                None,
+                Some(event.user_id),
+                details,
+            )
+            .await
+        });
+        events.listen(async |event: Event<OwnershipTransferred>| {
+            let details = json!({ "from": event.from, "to": event.to });
+            audit::record(
+                event.organization.id,
+                "ownership.transferred",
+                None,
+                Some(event.to),
+                details,
+            )
+            .await
+        });
+        events.listen(async |event: Event<MemberRemoved>| {
+            audit::record(
+                event.organization.id,
+                "member.removed",
+                None,
+                Some(event.user_id),
+                json!({}),
+            )
+            .await
+        });
+        events.listen(async |event: Event<ImpersonationStarted>| {
+            let actor = Some(event.impersonator_id);
+            audit::record(
+                event.organization.id,
+                "impersonation.started",
+                actor,
+                Some(event.user_id),
+                json!({}),
+            )
+            .await
+        });
+        events.listen(async |event: Event<ImpersonationStopped>| {
+            let actor = Some(event.impersonator_id);
+            audit::record(
+                event.organization.id,
+                "impersonation.stopped",
+                actor,
+                Some(event.user_id),
+                json!({}),
+            )
             .await
         });
         events.listen(async |event: Event<Deleted<U>>| {
