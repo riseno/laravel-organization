@@ -48,6 +48,7 @@ pub struct OrganizationServiceProvider<U> {
     plans: Arc<dyn PlanProvider>,
     isolation: Arc<dyn Isolation>,
     dns: Arc<dyn Dns>,
+    rls: bool,
     users: PhantomData<fn() -> U>,
 }
 
@@ -67,6 +68,7 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
             plans: Arc::new(Unlimited),
             isolation: Arc::new(SharedDatabase),
             dns: Arc::new(SystemDns),
+            rls: false,
             users: PhantomData,
         }
     }
@@ -142,6 +144,26 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
         self.dns = Arc::new(dns);
         self
     }
+
+    /// Runs each request behind [`IdentifyOrganization`](crate::IdentifyOrganization) in a
+    /// transaction that sets the organization for PostgreSQL's row-level security, which
+    /// [`rls::enable`](crate::rls::enable) gives a table. On MySQL and SQLite it does nothing.
+    ///
+    /// ```no_run
+    /// # use laravel::model::model;
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # impl laravel_organization::HasOrganizations for User {}
+    /// let provider = laravel_organization::OrganizationServiceProvider::<User>::new().row_level_security();
+    /// ```
+    ///
+    /// The request holds its connection until it's done, and a task it spawns with
+    /// `laravel::task::spawn` can't query, as in any transaction; a statement that fails on
+    /// PostgreSQL ends the transaction for the rest of the request.
+    #[must_use]
+    pub fn row_level_security(mut self) -> Self {
+        self.rls = true;
+        self
+    }
 }
 
 impl<U: HasOrganizations + Authenticatable> Default for OrganizationServiceProvider<U> {
@@ -169,6 +191,7 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
             plans: Arc::clone(&self.plans),
             isolation: Arc::clone(&self.isolation),
             dns: Arc::clone(&self.dns),
+            rls: self.rls,
         });
         app.migrations().add(migrations());
         if projects {
@@ -325,6 +348,8 @@ pub(crate) struct Tenancy {
     pub(crate) plans: Arc<dyn PlanProvider>,
     pub(crate) isolation: Arc<dyn Isolation>,
     pub(crate) dns: Arc<dyn Dns>,
+    /// Whether requests set the organization for row-level security.
+    pub(crate) rls: bool,
 }
 
 pub(crate) async fn tenancy() -> laravel::Result<Inject<Tenancy>> {

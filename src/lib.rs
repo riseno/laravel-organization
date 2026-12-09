@@ -78,6 +78,7 @@ mod organization;
 mod plan;
 mod policy;
 mod project;
+pub mod rls;
 mod role;
 mod scope;
 mod service_provider;

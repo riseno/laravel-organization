@@ -93,9 +93,11 @@ impl Middleware for IdentifyOrganization {
         share_props(&organization, project.as_ref());
 
         let span = current::span(&organization, project.as_ref());
-        Ok(crate::isolation::within(&organization, next.run(request))
-            .instrument(span)
-            .await)
+        let work = crate::isolation::within(&organization, next.run(request)).instrument(span);
+        if tenancy.rls {
+            return crate::rls::within(organization.id, work).await;
+        }
+        Ok(work.await)
     }
 }
 

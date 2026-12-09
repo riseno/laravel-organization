@@ -68,6 +68,8 @@ pub async fn show(Scoped(invoice): Scoped<Invoice>)  // route binding, in the te
 Invoice::without_organization_scope().get().await?;  // every organization's, on purpose
 Invoice::all().await?;                               // Err(UnscopedQuery): forgot the scope
 Invoice::insert(rows).await?;                        // Err(UnscopedInsert): runs no hooks; create!([..]) does
+laravel_organization::rls::enable(tx, "invoices").await?;   // PostgreSQL's own check, in a migration
+providers.add(OrganizationServiceProvider::<User>::new().row_level_security());
 
 // Validation within the organization
 #[validate(required, unique(Invoice::number, filter = Invoice::tenant_scope()))]
@@ -100,7 +102,7 @@ user.authorize(OrganizationPolicy::invite, &acme).await?;
 - [Members and roles](#members-and-roles)
 - [Invitations](#invitations): [joining by email domain](#joining-by-email-domain), [plans](#plans)
 - [The current organization](#the-current-organization): [custom domains](#custom-domains)
-- [Scoped models](#scoped-models): [validation](#validation), [how the scope is enforced](#how-the-scope-is-enforced)
+- [Scoped models](#scoped-models): [validation](#validation), [how the scope is enforced](#how-the-scope-is-enforced), [row-level security](#row-level-security)
 - [Beyond the database](#beyond-the-database): the cache, files, broadcasts and logs
 - [Impersonation and the audit log](#impersonation-and-the-audit-log)
 - [Policies](#policies), [events](#events), [commands](#commands), [configuration](#configuration)
@@ -512,7 +514,30 @@ The limits, which `tests/scoping.rs` and `tests/limits.rs` pin down:
 
 **The upstream hook that would make it automatic**: in `laravel-rust-database`, have `model::__query::<M>()`, which every model query starts from (`query()`, `all()`, `find()`, relations, route binding, the queue's reload), apply a scope trait that `#[model]` implements as a no-op, the way it implements `Hooks`: `trait Scopes { fn scope(query: Builder<Self>) -> Builder<Self> { query } }`, opted into with `#[model(scopes)]`, with `Builder::without_scopes()` to opt out. For inserts, a `Hooks::inserting(rows: &mut [Values])` that `Model::insert` and `upsert` call would let the package fill in the tenant there too. `#[belongs_to_organization]` would implement it, `Invoice::all()` would be scoped like Eloquent's global scopes, and the guard could stay as a check rather than the enforcement.
 
-PostgreSQL row-level security, the database's own enforcement, comes in a later version.
+### Row-level security
+
+On PostgreSQL, the database can keep the organizations apart too, behind the guard. Turn it on for a scoped model's table in a migration, and for requests in `src/app.rs`:
+
+```rust
+// database/migrations/2026_12_12_000000_secure_invoices.rs
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    laravel_organization::rls::enable(tx, "invoices").await
+}
+
+// src/app.rs
+providers.add(OrganizationServiceProvider::<User>::new().row_level_security());
+```
+
+`rls::enable` enables and forces row-level security on the table, with a policy that keeps the rows of the organization the setting `laravel_organization.organization_id` names: a project model's are its organization's projects'. With `row_level_security()`, `IdentifyOrganization` runs each request in a transaction whose first statement sets it with `set_config(.., true)`, the same as `SET LOCAL`, so even a query with the guard off, inside `without_organization_scope`, gets only the request's organization's rows, and a write of another's is refused. `rls::disable` turns it off again. Both do nothing on MySQL and SQLite, so one migration serves every database.
+
+The limits:
+
+- The policy lets every row through when no organization is set, so commands, jobs, migrations and the purge work as before: it guards requests, and the guard stays the first line everywhere.
+- A request holds its connection until it's done, a task it spawns with `laravel::task::spawn` can't query, as in any transaction, and a statement that fails ends the transaction for the rest of the request.
+- Forcing the policy applies it to the table's owner, usually the application's role, but superusers and roles with `BYPASSRLS` still see every row.
+- Leave it off `organization_domains`: verifying a domain checks every organization's.
+
+**The upstream hook that would make it per query**: the framework runs SQL on a pooled connection only when it opens one (`init_sql`), and `before_executing` is synchronous, so a package can't set the tenant on the connection a query checks out; a transaction is the one place it can pin one. In `laravel-rust-database`, a checkout hook, `db::manager().on_checkout(|connection| async { .. })` with a matching `on_checkin`, or session variables the pool applies from the context, as `Connection::session_settings(|| vec![("laravel_organization.organization_id", id)])` with `SET` on checkout and `RESET` on return, would let each query run with its tenant, without a transaction around the request.
 
 ## Beyond the database
 
@@ -699,7 +724,6 @@ curl -b taylor -X POST localhost:8000/invite-links                        # a li
 
 These come in the next version:
 
-- PostgreSQL row-level security.
 - A database for each organization, through `Isolation`; `SharedDatabase` is the only mode.
 
 ## License

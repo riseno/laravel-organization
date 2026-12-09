@@ -192,6 +192,8 @@ fn routes(route: &mut Router) {
             route.get("/current", current_organization);
             route.get("/view", whoami_view);
             route.get("/log-context", log_context);
+            route.get("/rls/setting", rls_setting);
+            route.get("/rls/invoices", rls_invoices);
             route.post("/impersonate/{member}", impersonate);
             route.post("/members/{member}/remove", remove_member);
             #[cfg(feature = "inertia")]
@@ -241,6 +243,33 @@ pub async fn whoami() -> Json<Value> {
         "organization": Organization::current().map(|organization| organization.slug),
         "project": Project::current().map(|project| project.slug),
     }))
+}
+
+/// The organization the request set for row-level security, on PostgreSQL.
+pub async fn rls_setting() -> laravel::Result<Json<Value>> {
+    let rows = laravel::db::query!(
+        "select current_setting('laravel_organization.organization_id', true) as setting"
+    )
+    .select()
+    .await?;
+    let setting: Option<String> = rows[0].try_get("setting")?;
+    Ok(Json(json!({ "setting": setting })))
+}
+
+/// Every invoice PostgreSQL shows a role that row-level security applies to, with the guard
+/// off: what's left to keep the organizations apart is the policy.
+pub async fn rls_invoices() -> laravel::Result<Json<Vec<String>>> {
+    laravel::db::query!("set role laravel_organization_rls")
+        .statement()
+        .await?;
+    let numbers = without_organization_scope(
+        Invoice::query()
+            .order_by(Invoice::id)
+            .pluck(Invoice::number),
+    )
+    .await;
+    laravel::db::query!("reset role").statement().await?;
+    Ok(Json(numbers?))
 }
 
 /// The organization the request's log lines carry.

@@ -350,3 +350,23 @@ reads the `email_verified_at` column of the framework's `MustVerifyEmail` by def
 joins a user when their verified address appears: created verified, or verified later, which the
 framework's `Updated<User>` of `email_verified_at` tells. A full plan skips the join, as a full plan
 refuses `join` with `SeatLimitReached`.
+
+## PostgreSQL row-level security
+
+```rust
+// A migration: ENABLE and FORCE row-level security on a scoped model's table, with a policy on
+// its tenant column; nothing on MySQL and SQLite, so one migration serves every database
+laravel_organization::rls::enable(tx, "invoices").await?;
+laravel_organization::rls::disable(tx, "invoices").await?;
+
+// src/app.rs: run each request behind IdentifyOrganization in a transaction that sets
+// `laravel_organization.organization_id` with set_config(.., true), the same as SET LOCAL
+OrganizationServiceProvider::<User>::new().row_level_security()
+```
+
+The framework has no hook that runs SQL when a pooled connection is checked out or before a
+query: `before_executing` is synchronous, and `init_sql` runs once per physical connection. A
+transaction is the one place a package can pin a connection and scope a setting to it, and
+`SET LOCAL` ends with the transaction, so a connection returns to the pool without a tenant. The
+policy lets every row through when no tenant is set, so commands, jobs, migrations and the purge
+work as before, and the guard stays the first line. Upstream hook proposal in the README.

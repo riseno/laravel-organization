@@ -293,6 +293,14 @@ pub enum Error {
         /// The organization's name.
         organization: String,
     },
+    /// Row-level security is for scoped models' tables.
+    #[error(
+        "No `#[belongs_to_organization]` or `#[belongs_to_project]` model has the table `{table}`, so row-level security has no tenant column to keep it to."
+    )]
+    NotScoped {
+        /// The table.
+        table: String,
+    },
     /// `switch_to` ran outside a route with a session.
     #[error(
         "`switch_to` keeps the organization in the session, which only routes in the `web` group have. API clients send the `X-Organization` header instead."

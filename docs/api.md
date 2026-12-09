@@ -13,6 +13,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.plans(impl PlanProvider)` | Seats and limits: a list, `[Plan, ..]`, or a provider of your own; `Unlimited` by default |
 | | `.isolation(impl Isolation)` | How tenants are kept apart; `SharedDatabase` by default |
 | | `.dns(impl Dns)` | Where custom domains' TXT records are looked up; `SystemDns` by default |
+| | `.row_level_security()` | Run requests in a transaction that sets the organization for PostgreSQL's row-level security |
 | `HasOrganizations` | `impl HasOrganizations for User {}` | The user as a member; needs `Model<Key = i64>` |
 | `OrganizationConfig` | section | `resolvers`, `header`, `project_header`, `domain`, `projects`, `personal`, `invitation_lifetime`, `invitation_url`, `purge_after_days`, `roles` |
 | `Resolver` | `Domain`, `Subdomain`, `Path`, `Header`, `Session` | `Resolver::ALL` is the default order; `.name()`; parses from its name |
@@ -140,6 +141,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `#[validate(unique(M::column, filter = M::tenant_scope()))]` | The same, in an attribute; `exists` too |
 | `Isolation` | `connection(&Organization) -> Option<String>`, `scopes_rows() -> bool` | How tenants are kept apart |
 | `SharedDatabase` | `Isolation` | One database, rows scoped by their tenant column; the only mode so far |
+| `rls::enable(tx, table)`, `rls::disable(tx, table)` | migration helpers | Row-level security on a scoped model's table, by `laravel_organization.organization_id`; nothing on MySQL and SQLite |
 
 ## Beyond the database
 
@@ -243,4 +245,5 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `DomainNotVerified { domain }` | 409 | `auto_join` of a domain that isn't verified |
 | `EmailNotVerified` | 403 | `join` with an unverified address |
 | `CannotJoin { organization }` | 403 | The organization doesn't take the address's domain |
+| `NotScoped { table }` | 500 | `rls::enable` of a table no scoped model has |
 | `AlreadyImpersonating`, `NotImpersonating` | 409 | Impersonating twice, or leaving without one |
