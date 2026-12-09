@@ -13,15 +13,16 @@ use laravel::http::Request;
 use laravel::model::{Created, Deleted, create};
 use serde_json::json;
 
-use crate::console::{CreateOrganization, ListOrganizations, PurgeOrganizations};
+use crate::console::{CreateOrganization, ListOrganizations, PurgeOrganizations, VerifyDomains};
 use crate::membership::Membership;
 use crate::middleware::RememberSession;
 use crate::plan::PlanProvider;
 use crate::user::text_column;
 use crate::{
-    Error, HasOrganizations, ImpersonationStarted, ImpersonationStopped, Isolation, MemberRemoved,
-    Organization, OrganizationConfig, OrganizationCreated, OwnershipTransferred, Project,
-    ProjectCreated, Role, RoleChanged, SharedDatabase, Tenant, Unlimited, audit, role, scope,
+    Dns, Error, HasOrganizations, ImpersonationStarted, ImpersonationStopped, Isolation,
+    MemberRemoved, Organization, OrganizationConfig, OrganizationCreated, OwnershipTransferred,
+    Project, ProjectCreated, Role, RoleChanged, SharedDatabase, SystemDns, Tenant, Unlimited,
+    audit, role, scope,
 };
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -46,6 +47,7 @@ pub struct OrganizationServiceProvider<U> {
     roles: Option<Vec<Role>>,
     plans: Arc<dyn PlanProvider>,
     isolation: Arc<dyn Isolation>,
+    dns: Arc<dyn Dns>,
     users: PhantomData<fn() -> U>,
 }
 
@@ -64,6 +66,7 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
             roles: None,
             plans: Arc::new(Unlimited),
             isolation: Arc::new(SharedDatabase),
+            dns: Arc::new(SystemDns),
             users: PhantomData,
         }
     }
@@ -123,6 +126,24 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
     }
 }
 
+impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
+    /// Where custom domains' TXT records are looked up: the system's resolver by default, and a
+    /// [`FakeDns`](crate::FakeDns) in tests.
+    ///
+    /// ```no_run
+    /// # use laravel::model::model;
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # impl laravel_organization::HasOrganizations for User {}
+    /// let provider = laravel_organization::OrganizationServiceProvider::<User>::new()
+    ///     .dns(laravel_organization::FakeDns::default());
+    /// ```
+    #[must_use]
+    pub fn dns(mut self, dns: impl Dns) -> Self {
+        self.dns = Arc::new(dns);
+        self
+    }
+}
+
 impl<U: HasOrganizations + Authenticatable> Default for OrganizationServiceProvider<U> {
     fn default() -> Self {
         Self::new()
@@ -147,6 +168,7 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
             users: Users::of::<U>(),
             plans: Arc::clone(&self.plans),
             isolation: Arc::clone(&self.isolation),
+            dns: Arc::clone(&self.dns),
         });
         app.migrations().add(migrations());
         if projects {
@@ -160,9 +182,15 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
         app.commands()
             .add::<CreateOrganization>()
             .add::<ListOrganizations>()
-            .add::<PurgeOrganizations>();
-        app.schedule()
+            .add::<PurgeOrganizations>()
+            .add::<VerifyDomains>();
+        let schedule = app.schedule();
+        schedule
             .command("organization:purge")
+            .daily()
+            .on_one_runner();
+        schedule
+            .command("organization:verify-domains")
             .daily()
             .on_one_runner();
 
@@ -285,6 +313,7 @@ pub(crate) struct Tenancy {
     pub(crate) users: Users,
     pub(crate) plans: Arc<dyn PlanProvider>,
     pub(crate) isolation: Arc<dyn Isolation>,
+    pub(crate) dns: Arc<dyn Dns>,
 }
 
 pub(crate) async fn tenancy() -> laravel::Result<Inject<Tenancy>> {

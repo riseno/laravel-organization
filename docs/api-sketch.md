@@ -305,3 +305,29 @@ that organization. `impersonate` checks it itself, so a route can't forget to. T
 user `IdentifyOrganization` signed in, and the IP the request's; an action taken while
 impersonating records the impersonator in `details.impersonated_by`. `Audit` is a scoped model,
 so the export and the purge take its rows with the rest.
+
+## Custom domains
+
+```rust
+let domain = acme.domains().add("app.acme.com").await?;    // Domain, unverified
+let record = domain.txt_record();                           // publish: record.name TXT record.value
+//   _laravel-organization.app.acme.com  TXT  "laravel-organization-verification=4f9c.."
+domain.verify().await?;                                      // bool: the TXT record is there
+acme.domains().verify("app.acme.com").await?;                // the same, by name
+acme.domains().all().await?;                                 // Vec<Domain>, `verified()` on each
+acme.domains().remove("app.acme.com").await?;
+
+OrganizationServiceProvider::<User>::new().dns(MyDns);       // a `Dns` of your own; `SystemDns` by default
+```
+
+```shell
+laravel organization:verify-domains     # scheduled daily: checks every domain again
+```
+
+Only a verified domain resolves in the `domain` resolver; the `organizations.domain` column of
+pass 1 goes, its values kept as unverified domains, since nothing checked them. A domain may be
+added by several organizations, so a squatter can't block its owner, but only one may have it
+verified: verifying one another holds fails with `DomainTaken` until that one's record is gone.
+The daily check unverifies a domain whose record is gone, and keeps it as it is when the lookup
+itself fails. Events: `DomainVerified`, `DomainUnverified`. `Dns` is one method,
+`async fn txt(&self, name: &str) -> Result<Vec<String>>`, backed by hickory-resolver.

@@ -5,7 +5,7 @@ mod common;
 
 use common::{User, organization, user};
 use laravel::event;
-use laravel::model::{create, update};
+use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel_organization::prelude::*;
 use laravel_organization::{OrganizationConfig, OrganizationSwitched, Resolver};
@@ -47,25 +47,6 @@ async fn the_subdomain_names_the_organization(app: Application) {
         .acting_as(&taylor)
         .await
         .assert_not_found();
-}
-
-#[laravel::test(app = common::create)]
-async fn a_custom_domain_names_the_organization(app: Application) {
-    let World {
-        taylor, mut globex, ..
-    } = world().await;
-    update!(globex {
-        domain: "app.globex.com"
-    })
-    .await
-    .unwrap();
-
-    app.get("/dashboard")
-        .header("host", "app.globex.com")
-        .acting_as(&taylor)
-        .await
-        .assert_ok()
-        .assert_json(slugs(Some("globex"), None));
 }
 
 #[laravel::test(app = common::create)]

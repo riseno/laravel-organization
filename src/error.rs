@@ -244,6 +244,33 @@ pub enum Error {
     #[error("Nobody is being impersonated in this session.")]
     #[status(409)]
     NotImpersonating,
+    /// Not a domain name, such as a URL.
+    #[error("`{domain}` isn't a domain name: give the host alone, as `app.acme.com`.")]
+    #[status(422)]
+    InvalidDomain {
+        /// What was given.
+        domain: String,
+    },
+    /// The organization hasn't added the domain.
+    #[error(
+        "{organization} has no domain `{domain}`. Add it with `organization.domains().add(..)`."
+    )]
+    #[status(404)]
+    DomainNotFound {
+        /// The domain.
+        domain: String,
+        /// The organization's name.
+        organization: String,
+    },
+    /// Another organization has the domain verified.
+    #[error(
+        "`{domain}` is verified for another organization. It frees up once that one's TXT record is gone, at the next `organization:verify-domains`."
+    )]
+    #[status(409)]
+    DomainTaken {
+        /// The domain.
+        domain: String,
+    },
     /// `switch_to` ran outside a route with a session.
     #[error(
         "`switch_to` keeps the organization in the session, which only routes in the `web` group have. API clients send the `X-Organization` header instead."

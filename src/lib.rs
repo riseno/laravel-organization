@@ -63,6 +63,7 @@ mod cache;
 mod config;
 mod console;
 mod current;
+mod domains;
 mod error;
 mod events;
 pub mod hooks;
@@ -91,13 +92,14 @@ pub use broadcast::OrganizationChannels;
 pub use cache::{OrganizationCache, cache};
 pub use config::{OrganizationConfig, Resolver};
 pub use current::{Current, without_organization_scope};
+pub use domains::{Dns, Domain, Domains, FakeDns, SystemDns, TxtRecord};
 pub use error::Error;
 pub use events::{
-    ImpersonationStarted, ImpersonationStopped, InvitationDeclined, InvitationRevoked,
-    MemberInvited, MemberJoined, MemberRemoved, OrganizationCreated, OrganizationExported,
-    OrganizationPurged, OrganizationRestored, OrganizationSuspended, OrganizationSwitched,
-    OrganizationTrashed, OrganizationUnsuspended, OwnershipTransferred, ProjectCreated,
-    ProjectRestored, ProjectTrashed, RoleChanged,
+    DomainUnverified, DomainVerified, ImpersonationStarted, ImpersonationStopped,
+    InvitationDeclined, InvitationRevoked, MemberInvited, MemberJoined, MemberRemoved,
+    OrganizationCreated, OrganizationExported, OrganizationPurged, OrganizationRestored,
+    OrganizationSuspended, OrganizationSwitched, OrganizationTrashed, OrganizationUnsuspended,
+    OwnershipTransferred, ProjectCreated, ProjectRestored, ProjectTrashed, RoleChanged,
 };
 pub use impersonation::{Impersonate, Impersonation, impersonation, leave_impersonation};
 pub use invitation::{

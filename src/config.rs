@@ -66,7 +66,8 @@ pub struct OrganizationConfig {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resolver {
-    /// The request's host is an organization's custom domain, its `domain` column.
+    /// The request's host is one of an organization's [verified](crate::Domain::verify) custom
+    /// domains.
     Domain,
     /// The request's host is a subdomain of `ORGANIZATION_DOMAIN`, the organization's slug.
     Subdomain,

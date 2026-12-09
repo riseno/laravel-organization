@@ -2,7 +2,7 @@
 
 use laravel::event::Event;
 
-use crate::{Invitation, Organization, Project, Role};
+use crate::{Domain, Invitation, Organization, Project, Role};
 
 /// An organization was created, by any create of the model: `create!(Organization { .. })`, its
 /// builder, or a personal organization at sign-up.
@@ -366,6 +366,44 @@ pub struct ImpersonationStopped {
     pub impersonator_id: i64,
     /// The member's user key.
     pub user_id: i64,
+}
+
+/// A custom domain's TXT record was found, so the domain names its organization.
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::DomainVerified;
+///
+/// #[listener]
+/// pub async fn on_domain_verified(event: Event<DomainVerified>) {
+///     tracing::info!(?event, "DomainVerified");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct DomainVerified {
+    /// The organization it names.
+    pub organization: Organization,
+    /// The domain.
+    pub domain: Domain,
+}
+
+/// A verified domain's TXT record is gone, so it names its organization no more.
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::DomainUnverified;
+///
+/// #[listener]
+/// pub async fn on_domain_unverified(event: Event<DomainUnverified>) {
+///     tracing::info!(?event, "DomainUnverified");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct DomainUnverified {
+    /// The organization it named.
+    pub organization: Organization,
+    /// The domain.
+    pub domain: Domain,
 }
 
 /// A user [switched](crate::HasOrganizations::switch_to) to another organization.

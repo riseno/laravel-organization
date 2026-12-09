@@ -40,6 +40,10 @@ Organization::current();                             // Option<Organization>
 pub async fn show(Current(org): Current<Organization>) { /* .. */ }
 acme.execute(|| Invoice::scoped().get()).await?;     // in a command, job or test
 
+// Custom domains, verified by a TXT record
+let domain = acme.domains().add("app.acme.com").await?;   // publish domain.txt_record()
+acme.domains().verify("app.acme.com").await?;        // then the `domain` resolver names Acme
+
 // Lifecycle
 acme.suspend().await?;  acme.unsuspend().await?;      // suspended: IdentifyOrganization's 403 page
 acme.trash().await?;                                 // purged by the daily organization:purge after 30 days
@@ -93,7 +97,7 @@ user.authorize(OrganizationPolicy::invite, &acme).await?;
 - [Organizations and projects](#organizations-and-projects): [settings and feature flags](#settings-and-feature-flags), [suspending, purging and exporting](#suspending-purging-and-exporting)
 - [Members and roles](#members-and-roles)
 - [Invitations](#invitations), [plans](#plans)
-- [The current organization](#the-current-organization)
+- [The current organization](#the-current-organization): [custom domains](#custom-domains)
 - [Scoped models](#scoped-models): [validation](#validation), [how the scope is enforced](#how-the-scope-is-enforced)
 - [Beyond the database](#beyond-the-database): the cache, files, broadcasts and logs
 - [Impersonation and the audit log](#impersonation-and-the-audit-log)
@@ -351,7 +355,7 @@ It tries each resolver in `ORGANIZATION_RESOLVERS` order, and the first that nam
 
 | Resolver | Names the organization by |
 | --- | --- |
-| `domain` | The host, as an organization's `domain`, such as `app.acme.com` |
+| `domain` | The host, as one of an organization's [verified custom domains](#custom-domains), such as `app.acme.com` |
 | `subdomain` | The host's subdomain of `ORGANIZATION_DOMAIN` (`APP_URL`'s host by default), as the slug in `acme.example.com` |
 | `path` | The route's `{organization}` parameter, as the slug |
 | `header` | The `X-Organization` header, as the slug, for API clients |
@@ -371,6 +375,35 @@ acme.execute(|| async { /* .. */ }).await; // as Acme, then back
 Views get `organization` and `project`. With the `inertia` feature, so do Inertia pages, as shared props. A job dispatched inside an organization or project runs inside it: they travel in the job's context.
 
 A task spawned with `laravel::task::spawn` shares its context, so it runs in the current organization; one spawned inside `execute` sees `execute`'s organization while `execute` runs, so await it there. `without_organization_scope` doesn't carry into spawned tasks, nor into futures running beside it.
+
+### Custom domains
+
+An organization adds its own domain, publishes the TXT record it gets back at its DNS host, then verifies it. Only a verified domain names the organization in the `domain` resolver:
+
+```rust
+let mut domain = acme.domains().add("app.acme.com").await?;
+let record = domain.txt_record();
+// _laravel-organization.app.acme.com TXT "laravel-organization-verification=4f9c.."
+
+domain.verify().await?;                          // true once the record is there
+acme.domains().verify("app.acme.com").await?;    // the same, by name
+acme.domains().all().await?;                     // each with `verified()`
+acme.domains().remove("app.acme.com").await?;
+```
+
+The provider schedules `organization:verify-domains` daily, which checks every domain again: one whose record is gone is unverified, and one whose lookup fails stays as it was. Several organizations may add the same domain, so nobody can squat one and block its owner, but only one may have it verified: verifying a domain another organization holds fails with `DomainTaken` until that one's record is gone. `DomainVerified` and `DomainUnverified` follow each change.
+
+The lookup goes through the `Dns` trait, the system's resolver by default through hickory-resolver. Tests use `FakeDns`, which answers only with what they publish:
+
+```rust
+let dns = FakeDns::default();
+OrganizationServiceProvider::<User>::new().dns(dns.clone());
+
+dns.publish(domain.txt_record());
+assert!(domain.verify().await?);
+```
+
+Pass 1's `organizations.domain` column is gone: its values became domains to verify, since nothing had checked them.
 
 ## Scoped models
 
@@ -580,6 +613,7 @@ for entry in acme.audit().order_by(Audit::id).get().await? {
 | `OrganizationPurged` | `purge()`, by hand or by `organization:purge` |
 | `OrganizationExported` | `export()`, with the `disk` and `path` it was written to |
 | `ImpersonationStarted`, `ImpersonationStopped` | `auth.impersonate()` and `auth.leave_impersonation()` |
+| `DomainVerified`, `DomainUnverified` | A custom domain's TXT record is found, or is gone |
 
 `OrganizationCreated` and `ProjectCreated` follow `laravel::model::Created<..>`, so `event::fake()` records that instead; fake them with `event::fake().only::<OrganizationCreated>()`.
 
@@ -589,6 +623,7 @@ for entry in acme.audit().order_by(Audit::id).get().await? {
 laravel organization:create "Acme" --owner dana@example.com [--slug acme] [--personal]
 laravel organization:list [--trashed]
 laravel organization:purge             # scheduled daily: purges those trashed past ORGANIZATION_PURGE_AFTER_DAYS
+laravel organization:verify-domains    # scheduled daily: checks every custom domain's TXT record again
 ```
 
 ## Configuration
@@ -647,7 +682,7 @@ curl -b taylor -X POST localhost:8000/invite-links                        # a li
 
 These come in the next version:
 
-- Verifying custom domains through DNS, and joining an organization by email domain.
+- Joining an organization by email domain.
 - PostgreSQL row-level security.
 - A database for each organization, through `Isolation`; `SharedDatabase` is the only mode.
 

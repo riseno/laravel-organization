@@ -3,7 +3,10 @@ use laravel::session::Session;
 use tracing::Instrument;
 
 use crate::service_provider::tenancy;
-use crate::{Error, Organization, OrganizationConfig, Project, Resolver, current, membership};
+use crate::{
+    Domain, Error, Organization, OrganizationConfig, Project, Resolver, current, membership,
+    without_organization_scope,
+};
 
 /// The session key that keeps the organization the user switched to.
 pub(crate) const SESSION_KEY: &str = "organization_id";
@@ -124,8 +127,19 @@ async fn find(
                 if host == domain || host.ends_with(&format!(".{domain}")) {
                     continue;
                 }
+                let verified = without_organization_scope(
+                    Domain::query()
+                        .filter(
+                            Domain::domain.eq(host.as_str()) & Domain::verified_at.is_not_null(),
+                        )
+                        .first(),
+                )
+                .await?;
+                let Some(verified) = verified else {
+                    continue;
+                };
                 match active()
-                    .filter(Organization::domain.eq(host.as_str()))
+                    .filter(Organization::id.eq(verified.organization_id))
                     .first()
                     .await?
                 {

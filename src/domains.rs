@@ -1,0 +1,488 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use hickory_resolver::TokioResolver;
+use hickory_resolver::proto::rr::RData;
+use laravel::model::{create, model, update};
+use laravel::time::Timestamp;
+
+use crate::{
+    DomainUnverified, DomainVerified, Error, Organization, belongs_to_organization,
+    service_provider, without_organization_scope,
+};
+
+/// The name the TXT record goes under, before the domain.
+const RECORD: &str = "_laravel-organization";
+
+/// The text the TXT record holds, before the token.
+const VALUE: &str = "laravel-organization-verification=";
+
+/// A custom domain of an organization's, as `app.acme.com`, which names it in the `domain`
+/// resolver once its TXT record is verified.
+///
+/// ```no_run
+/// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+/// let mut domain = acme.domains().add("app.acme.com").await?;
+/// let record = domain.txt_record(); // publish `record.name` TXT `record.value`
+/// // Once it's published...
+/// assert!(domain.verify().await?);
+/// # Ok(()) }
+/// ```
+///
+/// It's a scoped model, in `organization_domains`, so an organization's export and purge take
+/// its rows.
+#[belongs_to_organization]
+#[model(table = "organization_domains")]
+#[derive(serde::Deserialize)]
+pub struct Domain {
+    /// The domain's key.
+    pub id: i64,
+    /// The organization it names.
+    pub organization_id: i64,
+    /// The domain, in lower case, as `app.acme.com`.
+    pub domain: String,
+    /// What the TXT record must hold, after `laravel-organization-verification=`.
+    pub token: String,
+    /// When its TXT record was found, or `None` while it's unverified.
+    pub verified_at: Option<Timestamp>,
+    /// When its TXT record was last looked up.
+    pub checked_at: Option<Timestamp>,
+    /// When it was added.
+    pub created_at: Timestamp,
+    /// When it last changed.
+    pub updated_at: Timestamp,
+}
+
+/// The TXT record that verifies a [`Domain`], for the organization to publish at its DNS host.
+///
+/// ```no_run
+/// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+/// let record = acme.domains().add("app.acme.com").await?.txt_record();
+/// println!("{record}"); // _laravel-organization.app.acme.com TXT "laravel-organization-verification=.."
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct TxtRecord {
+    /// The record's name, as `_laravel-organization.app.acme.com`.
+    pub name: String,
+    /// What it holds, as `laravel-organization-verification=4f9c..`.
+    pub value: String,
+}
+
+impl fmt::Display for TxtRecord {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} TXT \"{}\"", self.name, self.value)
+    }
+}
+
+impl Domain {
+    /// The TXT record to publish.
+    ///
+    /// ```no_run
+    /// # fn example(domain: laravel_organization::Domain) {
+    /// let record = domain.txt_record();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn txt_record(&self) -> TxtRecord {
+        TxtRecord {
+            name: format!("{RECORD}.{}", self.domain),
+            value: format!("{VALUE}{}", self.token),
+        }
+    }
+
+    /// Whether its TXT record was found.
+    ///
+    /// ```no_run
+    /// # fn example(domain: laravel_organization::Domain) {
+    /// let resolves = domain.verified();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn verified(&self) -> bool {
+        self.verified_at.is_some()
+    }
+
+    /// Looks the TXT record up, and keeps whether it's there: a domain whose record is found is
+    /// verified, and one whose record is gone isn't any more.
+    ///
+    /// ```no_run
+    /// # async fn example(mut domain: laravel_organization::Domain) -> laravel::Result<()> {
+    /// if domain.verify().await? {
+    ///     // app.acme.com names Acme now...
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DomainTaken`] when another organization has the domain verified, and the
+    /// lookup's own failure, which leaves the domain as it was.
+    pub async fn verify(&mut self) -> laravel::Result<bool> {
+        let record = self.txt_record();
+        let tenancy = service_provider::tenancy().await?;
+        let found = tenancy
+            .dns
+            .txt(&record.name)
+            .await?
+            .iter()
+            .any(|value| value.trim() == record.value);
+        let was = self.verified();
+        let domain = self;
+        without_organization_scope(async {
+            if found && !was {
+                let taken = Domain::query()
+                    .filter(
+                        Domain::domain.eq(domain.domain.as_str())
+                            & Domain::organization_id.ne(domain.organization_id)
+                            & Domain::verified_at.is_not_null(),
+                    )
+                    .exists()
+                    .await?;
+                if taken {
+                    return Err(Error::DomainTaken {
+                        domain: domain.domain.clone(),
+                    }
+                    .into());
+                }
+            }
+            let now = laravel::now().timestamp();
+            let verified_at = if found {
+                domain.verified_at.or(Some(now))
+            } else {
+                None
+            };
+            update!(domain {
+                verified_at: verified_at,
+                checked_at: now
+            })
+            .await
+        })
+        .await?;
+
+        if found != was {
+            let organization = Organization::find_or_fail(domain.organization_id).await?;
+            if found {
+                DomainVerified {
+                    organization,
+                    domain: domain.clone(),
+                }
+                .dispatch()
+                .await?;
+            } else {
+                DomainUnverified {
+                    organization,
+                    domain: domain.clone(),
+                }
+                .dispatch()
+                .await?;
+            }
+        }
+        Ok(found)
+    }
+}
+
+impl Organization {
+    /// The organization's custom domains.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let domain = acme.domains().add("app.acme.com").await?;
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn domains(&self) -> Domains<'_> {
+        Domains(self)
+    }
+}
+
+/// An organization's custom domains, which [`Organization::domains`] returns.
+///
+/// ```no_run
+/// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+/// for domain in acme.domains().all().await? {
+///     println!("{} {}", domain.domain, if domain.verified() { "verified" } else { "pending" });
+/// }
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct Domains<'a>(&'a Organization);
+
+impl Domains<'_> {
+    /// Adds `domain`, unverified, with a token for its TXT record. Adding one the organization
+    /// has returns it.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let record = acme.domains().add("app.acme.com").await?.txt_record();
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidDomain`] for something that isn't a domain name, such as a URL.
+    pub async fn add(&self, domain: &str) -> laravel::Result<Domain> {
+        let domain = normalize(domain)?;
+        if let Some(existing) = self.find(&domain).await? {
+            return Ok(existing);
+        }
+        without_organization_scope(create!(Domain {
+            organization_id: self.0.id,
+            domain,
+            token: laravel::str::random(32).to_lowercase(),
+        }))
+        .await
+    }
+
+    /// The organization's domain named `domain`, verified or not.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let domain = acme.domains().find("app.acme.com").await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidDomain`] for something that isn't a domain name.
+    pub async fn find(&self, domain: &str) -> laravel::Result<Option<Domain>> {
+        let domain = normalize(domain)?;
+        Domain::query()
+            .filter(Domain::organization_id.eq(self.0.id) & Domain::domain.eq(domain))
+            .first()
+            .await
+    }
+
+    /// Every domain of the organization's, oldest first.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let verified = acme.domains().all().await?.into_iter().filter(|domain| domain.verified());
+    /// # Ok(()) }
+    /// ```
+    pub async fn all(&self) -> laravel::Result<Vec<Domain>> {
+        Domain::query()
+            .filter(Domain::organization_id.eq(self.0.id))
+            .order_by(Domain::id)
+            .get()
+            .await
+    }
+
+    /// [Verifies](Domain::verify) the organization's domain named `domain`.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let verified = acme.domains().verify("app.acme.com").await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DomainNotFound`] when the organization hasn't added it, and
+    /// [`Domain::verify`]'s.
+    pub async fn verify(&self, domain: &str) -> laravel::Result<bool> {
+        self.find_or_fail(domain).await?.verify().await
+    }
+
+    /// Removes the organization's domain named `domain`, which then names it no more.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// acme.domains().remove("app.acme.com").await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DomainNotFound`] when the organization hasn't added it.
+    pub async fn remove(&self, domain: &str) -> laravel::Result<()> {
+        let domain = self.find_or_fail(domain).await?;
+        without_organization_scope(domain.delete()).await
+    }
+
+    async fn find_or_fail(&self, domain: &str) -> laravel::Result<Domain> {
+        self.find(domain).await?.ok_or_else(|| {
+            Error::DomainNotFound {
+                domain: domain.to_owned(),
+                organization: self.0.name.clone(),
+            }
+            .into()
+        })
+    }
+}
+
+/// `domain` in lower case without a trailing dot, if it's a domain name.
+fn normalize(domain: &str) -> Result<String, Error> {
+    let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let labels_ok = normalized.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    });
+    if !labels_ok || !normalized.contains('.') || normalized.len() > 253 {
+        return Err(Error::InvalidDomain {
+            domain: domain.to_owned(),
+        });
+    }
+    Ok(normalized)
+}
+
+/// Looks up TXT records, for [`Domain::verify`]. [`SystemDns`] asks the system's resolver;
+/// [`FakeDns`] answers from what a test publishes.
+///
+/// ```no_run
+/// use laravel_organization::{Dns, async_trait};
+///
+/// struct Cloudflare;
+///
+/// #[async_trait]
+/// impl Dns for Cloudflare {
+///     async fn txt(&self, name: &str) -> laravel::Result<Vec<String>> {
+///         // Ask Cloudflare's DNS over HTTPS...
+///         # let _ = name;
+///         Ok(Vec::new())
+///     }
+/// }
+/// ```
+///
+/// Register it with [`OrganizationServiceProvider::dns`](crate::OrganizationServiceProvider::dns).
+#[async_trait::async_trait]
+pub trait Dns: Send + Sync + 'static {
+    /// The values of the TXT records named `name`, each record's strings joined; none when there
+    /// are none.
+    async fn txt(&self, name: &str) -> laravel::Result<Vec<String>>;
+}
+
+/// The default [`Dns`]: the system's resolver configuration, through hickory-resolver.
+///
+/// ```
+/// let dns = laravel_organization::SystemDns;
+/// ```
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemDns;
+
+#[async_trait::async_trait]
+impl Dns for SystemDns {
+    // ponytail: a resolver for each lookup, so no cache between them; keep one if lookups get
+    // frequent.
+    async fn txt(&self, name: &str) -> laravel::Result<Vec<String>> {
+        let resolver = TokioResolver::builder_tokio()?.build()?;
+        match resolver.txt_lookup(format!("{name}.")).await {
+            Ok(lookup) => Ok(lookup
+                .answers()
+                .iter()
+                .filter_map(|record| match &record.data {
+                    RData::TXT(txt) => Some(
+                        txt.txt_data
+                            .iter()
+                            .map(|text| String::from_utf8_lossy(text))
+                            .collect(),
+                    ),
+                    _ => None,
+                })
+                .collect()),
+            Err(error) if error.is_no_records_found() => Ok(Vec::new()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+/// A [`Dns`] for tests, which answers with the records [`publish`](Self::publish) gave it and
+/// nothing else, so no test asks the network:
+///
+/// ```no_run
+/// use laravel_organization::{FakeDns, OrganizationServiceProvider};
+/// # use laravel::model::model;
+/// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+/// # impl laravel_organization::HasOrganizations for User {}
+///
+/// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+/// let dns = FakeDns::default();
+/// let provider = OrganizationServiceProvider::<User>::new().dns(dns.clone());
+///
+/// let mut domain = acme.domains().add("app.acme.com").await?;
+/// dns.publish(domain.txt_record());
+/// assert!(domain.verify().await?);
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct FakeDns(Arc<Mutex<HashMap<String, Vec<String>>>>);
+
+impl FakeDns {
+    /// Publishes `record`, next to the records published under its name.
+    ///
+    /// ```
+    /// use laravel_organization::{FakeDns, TxtRecord};
+    ///
+    /// FakeDns::default().publish(TxtRecord { name: "_laravel-organization.app.acme.com".into(), value: "x".into() });
+    /// ```
+    pub fn publish(&self, record: TxtRecord) {
+        self.records()
+            .entry(record.name)
+            .or_default()
+            .push(record.value);
+    }
+
+    /// Removes every record named `name`.
+    ///
+    /// ```
+    /// laravel_organization::FakeDns::default().unpublish("_laravel-organization.app.acme.com");
+    /// ```
+    pub fn unpublish(&self, name: &str) {
+        self.records().remove(name);
+    }
+
+    fn records(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<String>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl Dns for FakeDns {
+    async fn txt(&self, name: &str) -> laravel::Result<Vec<String>> {
+        Ok(self.records().get(name).cloned().unwrap_or_default())
+    }
+}
+
+/// Checks every domain's TXT record again, for `organization:verify-domains`, and returns how
+/// many are verified and how many lookups failed.
+pub(crate) async fn verify_all() -> laravel::Result<(usize, usize)> {
+    let domains = without_organization_scope(Domain::query().order_by(Domain::id).get()).await?;
+    let (mut verified, mut failed) = (0, 0);
+    for mut domain in domains {
+        match domain.verify().await {
+            Ok(true) => verified += 1,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(domain = domain.domain, %error, "a domain couldn't be checked");
+                failed += 1;
+            }
+        }
+    }
+    Ok((verified, failed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_domain_is_a_host_name_in_lower_case() {
+        assert_eq!(normalize(" App.Acme.COM. ").unwrap(), "app.acme.com");
+        for bad in [
+            "https://acme.com",
+            "acme",
+            "acme..com",
+            "-acme.com",
+            "acme.com/x",
+            "",
+        ] {
+            assert!(normalize(bad).is_err(), "{bad}");
+        }
+    }
+}

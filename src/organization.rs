@@ -60,8 +60,6 @@ pub struct Organization {
     /// The organization made for its owner at sign-up.
     #[default]
     pub personal: bool,
-    /// A custom domain that names the organization, as `app.acme.com`.
-    pub domain: Option<String>,
     /// The organization's own settings, a JSON object.
     #[default]
     pub settings: serde_json::Value,

@@ -12,6 +12,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.roles([Role, ..])` | The roles, highest first; must include `Role::Owner` |
 | | `.plans(impl PlanProvider)` | Seats and limits: a list, `[Plan, ..]`, or a provider of your own; `Unlimited` by default |
 | | `.isolation(impl Isolation)` | How tenants are kept apart; `SharedDatabase` by default |
+| | `.dns(impl Dns)` | Where custom domains' TXT records are looked up; `SystemDns` by default |
 | `HasOrganizations` | `impl HasOrganizations for User {}` | The user as a member; needs `Model<Key = i64>` |
 | `OrganizationConfig` | section | `resolvers`, `header`, `project_header`, `domain`, `projects`, `personal`, `invitation_lifetime`, `invitation_url`, `purge_after_days`, `roles` |
 | `Resolver` | `Domain`, `Subdomain`, `Path`, `Header`, `Session` | `Resolver::ALL` is the default order; `.name()`; parses from its name |
@@ -20,7 +21,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 
 | Item | Signature | Does |
 | --- | --- | --- |
-| `Organization` | `#[model]`: `id, owner_id, name, slug, personal, domain, settings, deleted_at, suspended_at, created_at, updated_at` | Created with `create!(Organization { name, owner_id })`; slug from the name, unique; route key `slug` |
+| `Organization` | `#[model]`: `id, owner_id, name, slug, personal, settings, deleted_at, suspended_at, created_at, updated_at` | Created with `create!(Organization { name, owner_id })`; slug from the name, unique; route key `slug` |
 | | `.projects()`, `.invitations()` | Relation queries |
 | | `Organization::current() -> Option<Organization>` | The current organization |
 | | `.make_current()`, `Organization::forget_current()` | Set or clear it |
@@ -93,6 +94,21 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `Organization` | `.plan() -> Plan` | The organization's plan, from the provider |
 | `PlanProvider` | `async fn plan(&self, &Organization) -> Result<Plan>` | Where plans come from; `[Plan; N]` and `Vec<Plan>` pick by the `plan` setting, else the first |
 | `Unlimited` | `PlanProvider` | `Plan::unlimited()` for every organization |
+
+## Custom domains
+
+| Item | Signature | Does |
+| --- | --- | --- |
+| `Organization` | `.domains() -> Domains` | Its custom domains |
+| `Domains` | `.add(domain) -> Domain` | Add one, unverified; adding one it has returns it |
+| | `.find(domain) -> Option<Domain>`, `.all() -> Vec<Domain>` | Look them up |
+| | `.verify(domain) -> bool`, `.remove(domain)` | Verify or remove one by name |
+| `Domain` | `#[model]`, scoped: `id, organization_id, domain, token, verified_at, checked_at, created_at, updated_at` | The `organization_domains` table |
+| | `.txt_record() -> TxtRecord`, `.verified() -> bool`, `.verify() -> bool` | The record to publish; look it up and keep the result |
+| `TxtRecord` | `name, value`; `Display` | `_laravel-organization.{domain}` TXT `laravel-organization-verification={token}` |
+| `Dns` | `async fn txt(&self, name) -> Result<Vec<String>>` | TXT lookups |
+| `SystemDns` | `Dns` | The system's resolver, through hickory-resolver |
+| `FakeDns` | `Dns`; `.publish(record)`, `.unpublish(name)` | For tests: answers with what was published |
 
 ## The current tenant
 
@@ -175,6 +191,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `OrganizationSuspended`, `OrganizationUnsuspended`, `OrganizationPurged` | `organization` |
 | `OrganizationExported` | `organization, disk, path` |
 | `ImpersonationStarted`, `ImpersonationStopped` | `organization, impersonator_id, user_id` |
+| `DomainVerified`, `DomainUnverified` | `organization, domain` |
 
 ## Commands
 
@@ -183,6 +200,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `organization:create <name> --owner <email> [--slug <slug>] [--personal]` | Create an organization |
 | `organization:list [--trashed]` | List organizations with owner, member count and status |
 | `organization:purge` | Purge organizations trashed longer ago than `ORGANIZATION_PURGE_AFTER_DAYS`; scheduled daily |
+| `organization:verify-domains` | Check every custom domain's TXT record again; scheduled daily |
 
 ## Error
 
@@ -214,4 +232,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `NoSession` | 500 | `switch_to` on a route without a session |
 | `InvalidSetting { key, reason }` | 500 | A setting that doesn't decode as the type asked for |
 | `CannotImpersonate { organization }` | 403 | The policy doesn't let the user impersonate the member |
+| `InvalidDomain { domain }` | 422 | Not a host name, such as a URL |
+| `DomainNotFound { domain, organization }` | 404 | The organization hasn't added the domain |
+| `DomainTaken { domain }` | 409 | Another organization has the domain verified |
 | `AlreadyImpersonating`, `NotImpersonating` | 409 | Impersonating twice, or leaving without one |

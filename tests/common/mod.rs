@@ -13,7 +13,7 @@ use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel::validation::{Rule, Rules, Valid, ValidatesRequest};
 use laravel_organization::prelude::*;
-use laravel_organization::{OrganizationServiceProvider, leave_impersonation};
+use laravel_organization::{FakeDns, OrganizationServiceProvider, leave_impersonation};
 use serde_json::{Value, json};
 
 laravel::db::migrations!(fn migrations = "tests/migrations");
@@ -124,7 +124,11 @@ pub fn organizations_only() -> ApplicationBuilder {
     base(OrganizationServiceProvider::<User>::new()).with_env("ORGANIZATION_PROJECTS", "false")
 }
 
+/// The DNS every test app looks TXT records up in: what the tests publish, never the network.
+pub static DNS: std::sync::LazyLock<FakeDns> = std::sync::LazyLock::new(FakeDns::default);
+
 fn base(provider: OrganizationServiceProvider<User>) -> ApplicationBuilder {
+    let provider = provider.dns(DNS.clone());
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
