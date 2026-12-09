@@ -125,6 +125,29 @@ pub enum Error {
         /// How many members the plan allows.
         seats: u64,
     },
+    /// The organization's plan allows no more of a limit, such as `projects`.
+    #[error(
+        "The {plan} plan allows {allowed} {limit}. Remove one, or move the organization to a plan with a higher `{limit}` limit: `Plan::new(..).max(\"{limit}\", ..)` in your `PlanProvider`."
+    )]
+    #[status(403)]
+    PlanLimitReached {
+        /// The plan's name.
+        plan: String,
+        /// The limit, such as `projects`.
+        limit: String,
+        /// How many the plan allows.
+        allowed: u64,
+    },
+    /// An organization's `plan` setting names a plan the list doesn't have.
+    #[error(
+        "No plan is named `{plan}`: the plans are {plans}. Set the organization's `plan` setting to one of them, or add it to `OrganizationServiceProvider::plans`."
+    )]
+    UnknownPlan {
+        /// The name the setting holds.
+        plan: String,
+        /// The plans' names.
+        plans: String,
+    },
     /// The invitation ran out.
     #[error("This invitation expired. Ask for a new one.")]
     #[status(410)]

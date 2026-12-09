@@ -68,9 +68,10 @@ impl Hooks for Project {
             .get(Self::organization_id)
             .expect("`hooks::creating` fills in the organization");
 
+        let organization = Organization::find_or_fail(organization_id).await?;
+        check_limit(&organization).await?;
         if project.get(Self::owner_id).is_none() {
-            let owner = Organization::find_or_fail(organization_id).await?.owner_id;
-            project.set(Self::owner_id, owner);
+            project.set(Self::owner_id, organization.owner_id);
         }
         if project.get(Self::slug).is_none() {
             let name = project.get(Self::name).cloned().unwrap_or_default();
@@ -172,14 +173,21 @@ impl Project {
         .await
     }
 
-    /// Brings back a [trashed](Self::trash) project.
+    /// Brings back a [trashed](Self::trash) project, if the organization's plan has room for it.
     ///
     /// ```no_run
     /// # async fn example(mut website: laravel_organization::Project) -> laravel::Result<()> {
     /// website.restore().await?;
     /// # Ok(()) }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`PlanLimitReached`](crate::Error::PlanLimitReached) when the plan's `projects` are taken.
     pub async fn restore(&mut self) -> laravel::Result<()> {
+        if self.trashed() {
+            check_limit(&Organization::find_or_fail(self.organization_id).await?).await?;
+        }
         update!(self {
             deleted_at: None::<Timestamp>
         })
@@ -197,6 +205,21 @@ impl HasFeatures for Project {
     fn feature_key(&self) -> ScopeKey {
         ScopeKey::new("Project", self.id)
     }
+}
+
+/// Refuses a project more than the organization's plan allows, counting those not trashed.
+// ponytail: checked before the insert, so two creates at once can both take the last one; a
+// per-organization lock around the create if that matters.
+async fn check_limit(organization: &Organization) -> laravel::Result<()> {
+    let plan = organization.plan().await?;
+    if plan.limit("projects").is_none() {
+        return Ok(());
+    }
+    let projects = Project::query()
+        .filter(Project::organization_id.eq(organization.id) & Project::deleted_at.is_null())
+        .count()
+        .await?;
+    plan.authorize("projects", projects + 1)
 }
 
 impl Tenant for Project {

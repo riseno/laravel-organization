@@ -11,7 +11,7 @@ use laravel::time::ToSpan;
 use laravel_organization::prelude::*;
 use laravel_organization::{
     Error, InvitationDeclined, InvitationMail, InvitationRevoked, MemberInvited, MemberJoined,
-    OrganizationServiceProvider, PlanProvider, async_trait,
+    OrganizationServiceProvider, Plan,
 };
 
 #[laravel::test(app = common::create)]
@@ -217,18 +217,9 @@ async fn an_unknown_token_is_a_404(app: Application) {
     assert!(Invitation::find_by_token("nope").await.unwrap().is_none());
 }
 
-/// Three seats in every organization.
-struct ThreeSeats;
-
-#[async_trait]
-impl PlanProvider for ThreeSeats {
-    async fn seats(&self, _organization: &Organization) -> laravel::Result<Option<u64>> {
-        Ok(Some(3))
-    }
-}
-
 fn three_seats() -> Application {
-    common::configure_with(OrganizationServiceProvider::new().plans(ThreeSeats)).create()
+    common::configure_with(OrganizationServiceProvider::new().plans([Plan::new("team").seats(3)]))
+        .create()
 }
 
 #[laravel::test(app = three_seats)]

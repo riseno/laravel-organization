@@ -192,3 +192,32 @@ model holds. A value that doesn't decode as the type asked for fails with `Inval
 naming the key. Flags store under `Organization|{id}` and `Project|{id}` in the application's
 `FEATURE_STORE`, as a team's do in the framework's guide: `ScopeKey` keeps organizations apart, so
 no custom store is needed.
+
+## Plans
+
+```rust
+// Plans in a list: an organization's is the one its `plan` setting names, else the first
+OrganizationServiceProvider::<User>::new().plans([
+    Plan::new("free").seats(3).max("projects", 1),
+    Plan::new("pro").seats(25).max("projects", 20),
+]);
+acme.settings().set("plan", "pro").await?;
+
+// Or a provider of your own, such as one that reads the billing tables
+#[async_trait]
+impl PlanProvider for Billing {
+    async fn plan(&self, organization: &Organization) -> laravel::Result<Plan> { .. }
+}
+
+let plan = acme.plan().await?;
+plan.name;                        // "free"
+plan.limit("projects");           // Some(1); None for no limit
+plan.allows("projects", 2);       // false
+plan.authorize("projects", 2)?;   // Err(PlanLimitReached { plan, limit, allowed }), as a Gate does
+plan.limit("seats");              // what `.seats(3)` set
+```
+
+The package enforces seats where members join (invitations, links, `add_member`) and `projects`
+where projects are created or restored. An application checks its own limits with
+`authorize`, as `acme.plan().await?.authorize("invoices", count + 1)?`.
+`PlanProvider::seats` from pass 1 becomes `plan`; `Unlimited` stays the default.

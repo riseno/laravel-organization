@@ -10,9 +10,7 @@ use laravel::event;
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel_organization::prelude::*;
-use laravel_organization::{
-    Error, MemberJoined, OrganizationServiceProvider, PlanProvider, async_trait,
-};
+use laravel_organization::{Error, MemberJoined, OrganizationServiceProvider, Plan};
 use serde_json::json;
 
 async fn pause() {
@@ -135,18 +133,9 @@ async fn a_task_spawned_inside_execute_runs_in_its_organization() {
     assert!(Organization::current().is_none());
 }
 
-/// The owner and one member.
-struct TwoSeats;
-
-#[async_trait]
-impl PlanProvider for TwoSeats {
-    async fn seats(&self, _organization: &Organization) -> laravel::Result<Option<u64>> {
-        Ok(Some(2))
-    }
-}
-
 fn two_seats() -> Application {
-    common::configure_with(OrganizationServiceProvider::new().plans(TwoSeats)).create()
+    common::configure_with(OrganizationServiceProvider::new().plans([Plan::new("team").seats(2)]))
+        .create()
 }
 
 #[laravel::test(app = two_seats)]

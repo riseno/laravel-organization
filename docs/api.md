@@ -10,7 +10,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | --- | --- | --- |
 | `OrganizationServiceProvider<U>` | `::<User>::new()` | Registers migrations, commands, the invitation view, events, the session the switcher uses, and the guard |
 | | `.roles([Role, ..])` | The roles, highest first; must include `Role::Owner` |
-| | `.plans(impl PlanProvider)` | Seat limits; `Unlimited` by default |
+| | `.plans(impl PlanProvider)` | Seats and limits: a list, `[Plan, ..]`, or a provider of your own; `Unlimited` by default |
 | | `.isolation(impl Isolation)` | How tenants are kept apart; `SharedDatabase` by default |
 | `HasOrganizations` | `impl HasOrganizations for User {}` | The user as a member; needs `Model<Key = i64>` |
 | `OrganizationConfig` | section | `resolvers`, `header`, `project_header`, `domain`, `projects`, `personal`, `invitation_lifetime`, `invitation_url`, `roles` |
@@ -77,8 +77,18 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.decline()`, `.revoke()` | Close it |
 | | `.is_link() -> bool` | Link or email |
 | `InvitationMail` | `#[derive(Mailable)]`: `organization, email, role, url, expires_on` | The email; view `organization::mail.invitation` |
-| `PlanProvider` | `async fn seats(&self, &Organization) -> Result<Option<u64>>` | Seats including the owner; `None` for no limit |
-| `Unlimited` | `PlanProvider` | Any number of members |
+
+## Plans
+
+| Item | Signature | Does |
+| --- | --- | --- |
+| `Plan` | `Plan::new(name)`, `Plan::unlimited()`, `pub name` | A plan with no limits yet |
+| | `.seats(n)`, `.max(limit, n)` | At most `n` members (counting the owner), or `n` of `limit` |
+| | `.limit(limit) -> Option<u64>` | How many the plan allows; `None` for no limit |
+| | `.allows(limit, count) -> bool`, `.authorize(limit, count)` | Check a count, or fail with `PlanLimitReached` |
+| `Organization` | `.plan() -> Plan` | The organization's plan, from the provider |
+| `PlanProvider` | `async fn plan(&self, &Organization) -> Result<Plan>` | Where plans come from; `[Plan; N]` and `Vec<Plan>` pick by the `plan` setting, else the first |
+| `Unlimited` | `PlanProvider` | `Plan::unlimited()` for every organization |
 
 ## The current tenant
 
@@ -151,6 +161,8 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `NotAMember { organization }` | 403 | Not a member |
 | `AlreadyAMember { organization }`, `AlreadyInvited { email, organization }` | 409 | Duplicate membership or invitation |
 | `SeatLimitReached { organization, seats }` | 403 | The plan is full |
+| `PlanLimitReached { plan, limit, allowed }` | 403 | A create past a plan's limit, such as `projects` |
+| `UnknownPlan { plan, plans }` | 500 | The `plan` setting names a plan the list doesn't have |
 | `InvitationExpired`, `InvitationClosed(how)` | 410 | Expired, or accepted, declined or revoked |
 | `WrongRecipient { email }` | 403 | An email invitation for another address |
 | `LinkCannotBeDeclined` | 409 | `decline()` on a link |

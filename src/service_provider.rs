@@ -86,14 +86,18 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
         self
     }
 
-    /// Where each organization's seat limit comes from: no limit by default.
+    /// Where each organization's [`Plan`](crate::Plan), its seats and limits, comes from: a
+    /// list of plans, or a [`PlanProvider`] of your own. No limits by default.
     ///
     /// ```no_run
+    /// use laravel_organization::Plan;
     /// # use laravel::model::model;
     /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
     /// # impl laravel_organization::HasOrganizations for User {}
-    /// let provider = laravel_organization::OrganizationServiceProvider::<User>::new()
-    ///     .plans(laravel_organization::Unlimited);
+    /// let provider = laravel_organization::OrganizationServiceProvider::<User>::new().plans([
+    ///     Plan::new("free").seats(3).max("projects", 1),
+    ///     Plan::new("pro").seats(25),
+    /// ]);
     /// ```
     #[must_use]
     pub fn plans(mut self, plans: impl PlanProvider) -> Self {
@@ -280,7 +284,7 @@ where
 
 /// Refuses `joining` more members than the organization's plan allows.
 pub(crate) async fn check_seats(organization: &Organization, joining: u64) -> laravel::Result<()> {
-    let Some(seats) = tenancy().await?.plans.seats(organization).await? else {
+    let Some(seats) = organization.plan().await?.limit("seats") else {
         return Ok(());
     };
     let members = Membership::query()

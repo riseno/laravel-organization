@@ -23,6 +23,11 @@ user.has_role_in(&website, Role::Admin).await?;      // that role or higher, inh
 acme.transfer_ownership(&dana).await?;
 acme.remove_member(&sam).await?;
 
+// Plans: seats and limits
+providers.add(OrganizationServiceProvider::<User>::new().plans([Plan::new("free").seats(3).max("projects", 1)]));
+acme.plan().await?.allows("projects", 2);            // false; .limit("projects") is Some(1)
+acme.plan().await?.authorize("invoices", n)?;        // Err(PlanLimitReached), as a Gate does
+
 // Invitations
 acme.invite("lee@example.com").as_role(Role::Admin).send().await?;
 let link = acme.invite_link().expires_in(7.days()).create().await?;   // link.url()
@@ -69,7 +74,7 @@ user.authorize(OrganizationPolicy::invite, &acme).await?;
 - [Installation](#installation)
 - [Organizations and projects](#organizations-and-projects): [settings and feature flags](#settings-and-feature-flags)
 - [Members and roles](#members-and-roles)
-- [Invitations](#invitations)
+- [Invitations](#invitations), [plans](#plans)
 - [The current organization](#the-current-organization)
 - [Scoped models](#scoped-models): [validation](#validation), [how the scope is enforced](#how-the-scope-is-enforced)
 - [Policies](#policies), [events](#events), [commands](#commands), [configuration](#configuration)
@@ -248,20 +253,46 @@ pub async fn accept(user: Authenticated<User>, Params(token): Params<String>) ->
 
 `accept` checks that the invitation is open and unexpired, that an email invitation is for the user's `email`, that they aren't a member already, and the seats, then adds them with the invitation's role. Joins to one organization take turns under a cache lock, so two people can't both take its last seat and a link accepted twice at once joins once; across servers that needs a shared cache store, such as `database` or `redis`. `decline()` turns down an email invitation, `revoke()` withdraws either kind, and `organization.invitations().filter(Invitation::is_pending())` lists the open ones. Inviting a member, or an address with a pending invitation, is refused.
 
-Seats come from a `PlanProvider`, which allows any number until plans arrive in a later version. Sending, accepting and `add_member` check it:
+Sending, accepting and `add_member` check the seats of the organization's [plan](#plans).
+
+## Plans
+
+A plan has seats, counting the owner, and limits of any name. List the plans; an organization's is the one its `plan` setting names, else the first:
 
 ```rust
-struct Plans;
+OrganizationServiceProvider::<User>::new().plans([
+    Plan::new("free").seats(3).max("projects", 1),
+    Plan::new("pro").seats(25).max("projects", 20),
+])
+
+acme.settings().set("plan", "pro").await?;
+```
+
+The package checks `seats` when a member joins, by invitation, link or `add_member`, and `projects` when a project is created or restored, counting those not trashed. Past a limit, it fails with `PlanLimitReached` (`SeatLimitReached` for seats), a `403` that names the plan and the limit. Check your own limits the same way, as a `Gate` does:
+
+```rust
+let plan = acme.plan().await?;
+plan.limit("projects");                       // Some(1); None for no limit
+plan.allows("projects", 2);                   // false
+plan.authorize("invoices", count + 1)?;       // Err(PlanLimitReached) past `max("invoices", ..)`
+```
+
+Plans that live elsewhere, such as in your billing tables, come from a `PlanProvider` of your own:
+
+```rust
+struct Billing;
 
 #[laravel_organization::async_trait]
-impl PlanProvider for Plans {
-    async fn seats(&self, organization: &Organization) -> laravel::Result<Option<u64>> {
-        Ok(Some(if organization.personal { 1 } else { 10 }))
+impl PlanProvider for Billing {
+    async fn plan(&self, organization: &Organization) -> laravel::Result<Plan> {
+        Ok(if organization.personal { Plan::new("personal").seats(1) } else { Plan::new("team").seats(10) })
     }
 }
 
-OrganizationServiceProvider::<User>::new().plans(Plans)
+OrganizationServiceProvider::<User>::new().plans(Billing)
 ```
+
+With no plans, every organization is on `Plan::unlimited()`.
 
 ## The current organization
 
@@ -491,7 +522,6 @@ curl -b taylor -X POST localhost:8000/invite-links                        # a li
 These come in the next version:
 
 - Scoping the cache, storage, broadcasts and logs to the organization.
-- Plans and their limits, through `PlanProvider`.
 - Suspending organizations, deleting them after a grace period, and exporting them.
 - Impersonation, with an audit log.
 - Verifying custom domains through DNS, and joining an organization by email domain.

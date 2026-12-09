@@ -95,7 +95,7 @@ pub use isolation::{Isolation, SharedDatabase};
 pub use membership::Member;
 pub use middleware::IdentifyOrganization;
 pub use organization::Organization;
-pub use plan::{PlanProvider, Unlimited};
+pub use plan::{Plan, PlanProvider, Unlimited};
 pub use policy::{OrganizationPolicy, ProjectPolicy};
 pub use project::Project;
 pub use role::Role;

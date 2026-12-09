@@ -8,7 +8,7 @@ use crate::invitation::{PendingInvitation, PendingInviteLink};
 use crate::membership::Membership;
 use crate::{
     Error, HasOrganizations, Invitation, OrganizationRestored, OrganizationTrashed,
-    OwnershipTransferred, Project, Role, Tenant, current, role,
+    OwnershipTransferred, Plan, Project, Role, Tenant, current, role, service_provider,
 };
 
 /// The top level of the tenancy: a company or team that owns projects and has members.
@@ -154,6 +154,25 @@ impl Organization {
         let _restore = current::Restore::capture();
         self.make_current();
         crate::isolation::within(self, work().into_future()).await
+    }
+
+    /// The organization's [`Plan`], from the application's
+    /// [`PlanProvider`](crate::PlanProvider).
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let plan = acme.plan().await?;
+    /// if plan.allows("projects", 5) {
+    ///     // ...
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The provider's errors, such as [`Error::UnknownPlan`].
+    pub async fn plan(&self) -> laravel::Result<Plan> {
+        service_provider::tenancy().await?.plans.plan(self).await
     }
 
     /// Whether the organization is trashed.
