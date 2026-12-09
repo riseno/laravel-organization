@@ -56,6 +56,8 @@ pub fn creating<M: BelongsToTenant>(draft: &mut Draft<M>) -> laravel::Result<()>
         // A create that names its tenant outside of any, as a console command does...
         _ => {}
     }
+    // MySQL has no `returning`, so it reads the new row back by its key...
+    current::check_write(M::META.table);
     Ok(())
 }
 

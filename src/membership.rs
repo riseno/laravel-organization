@@ -160,14 +160,17 @@ pub(crate) async fn add<T: Tenant>(
     if T::LEVEL != Organization::LEVEL {
         return set_override(tenant, &organization, user_id, role).await;
     }
-    if role_of(&organization, user_id).await?.is_some() {
-        return Err(Error::AlreadyAMember {
-            organization: organization.name,
+    let row = service_provider::one_join_at_a_time(&organization, || async {
+        if role_of(&organization, user_id).await?.is_some() {
+            return Err(Error::AlreadyAMember {
+                organization: organization.name.clone(),
+            }
+            .into());
         }
-        .into());
-    }
-    service_provider::check_seats(&organization, 1).await?;
-    let row = join(&organization, user_id, role).await?;
+        service_provider::check_seats(&organization, 1).await?;
+        join(&organization, user_id, role).await
+    })
+    .await?;
     MemberJoined {
         organization,
         user_id,

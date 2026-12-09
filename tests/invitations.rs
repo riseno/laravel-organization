@@ -3,6 +3,7 @@
 mod common;
 
 use common::{error, organization, user};
+use laravel::db;
 use laravel::event;
 use laravel::mail;
 use laravel::testing::prelude::*;
@@ -32,7 +33,7 @@ async fn an_email_invitation_is_sent_and_accepted() {
     assert!(
         invitation
             .url()
-            .ends_with(&format!("/invitations/{}", invitation.token))
+            .ends_with(&format!("/invitations/{}", invitation.plain_text_token))
     );
     mail.assert_sent_where::<InvitationMail>(|sent| {
         sent.has_to("dana@example.com")
@@ -43,14 +44,14 @@ async fn an_email_invitation_is_sent_and_accepted() {
     });
 
     let dana = user("Dana").await;
-    let found = Invitation::find_by_token_or_fail(&invitation.token)
+    let found = Invitation::find_by_token_or_fail(&invitation.plain_text_token)
         .await
         .unwrap();
     let member = found.accept(&dana).await.unwrap();
     assert_eq!(member.role, Role::Admin);
     assert_eq!(dana.role_in(&acme).await.unwrap(), Some(Role::Admin));
 
-    let again = Invitation::find_by_token_or_fail(&invitation.token)
+    let again = Invitation::find_by_token_or_fail(&invitation.plain_text_token)
         .await
         .unwrap();
     assert!(again.accepted_at.is_some());
@@ -96,7 +97,7 @@ async fn a_link_lets_several_people_join_until_it_expires(app: Application) {
     link.accept(&dana).await.unwrap();
     link.accept(&sam).await.unwrap();
     assert_eq!(acme.members().await.unwrap().len(), 3);
-    let used = Invitation::find_by_token(&link.token)
+    let used = Invitation::find_by_token(&link.plain_text_token)
         .await
         .unwrap()
         .unwrap();
@@ -283,4 +284,70 @@ async fn accepting_dispatches_member_joined_with_the_invitation() {
                 .as_ref()
                 .is_some_and(|invitation| invitation.id == link.id)
     });
+}
+
+/// Every text value of the tables an invitation could reach, to search for a secret.
+async fn everything_stored() -> Vec<String> {
+    let mut values = Vec::new();
+    for table in [
+        "organizations",
+        "memberships",
+        "invitations",
+        "users",
+        "jobs",
+        "failed_jobs",
+    ] {
+        let rows = db::default_connection()
+            .unwrap()
+            .query(db::AssertSqlSafe(format!("SELECT * FROM {table}")))
+            .select()
+            .await
+            .unwrap();
+        for row in rows {
+            for index in 0..row.len() {
+                if let Ok(Some(text)) = row.try_get::<Option<String>>(index) {
+                    values.push(text);
+                }
+            }
+        }
+    }
+    values
+}
+
+#[laravel::test(app = common::create)]
+async fn the_plain_token_is_nowhere_in_the_database() {
+    let _mail = mail::fake();
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let invitation = acme.invite("dana@example.com").send().await.unwrap();
+    let link = acme.invite_link().create().await.unwrap();
+
+    let stored = everything_stored().await;
+    let hashes = stored
+        .iter()
+        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(
+        hashes.count(),
+        2,
+        "each invitation keeps its token's SHA-256"
+    );
+    for token in [&invitation.plain_text_token, &link.plain_text_token] {
+        assert_eq!(token.len(), 40);
+        assert!(
+            !stored.iter().any(|value| value.contains(token.as_str())),
+            "the token is stored"
+        );
+    }
+    // ...and the hash finds the invitation.
+    let found = Invitation::find_by_token(&link.plain_text_token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.id, link.id);
+    assert!(
+        Invitation::find_by_token(&link.plain_text_token[1..])
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

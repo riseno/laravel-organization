@@ -13,7 +13,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.plans(impl PlanProvider)` | Seat limits; `Unlimited` by default |
 | | `.isolation(impl Isolation)` | How tenants are kept apart; `SharedDatabase` by default |
 | `HasOrganizations` | `impl HasOrganizations for User {}` | The user as a member; needs `Model<Key = i64>` |
-| `OrganizationConfig` | section | `resolvers`, `header`, `project_header`, `domain`, `personal`, `invitation_lifetime`, `invitation_url`, `roles` |
+| `OrganizationConfig` | section | `resolvers`, `header`, `project_header`, `domain`, `projects`, `personal`, `invitation_lifetime`, `invitation_url`, `roles` |
 | `Resolver` | `Domain`, `Subdomain`, `Path`, `Header`, `Session` | `Resolver::ALL` is the default order; `.name()`; parses from its name |
 
 ## Tenants
@@ -34,7 +34,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.execute(\|\| work).await -> Result<output>` | Run `work` with this project and its organization current |
 | | `.trash()`, `.restore()`, `.trashed()` | Soft deletes |
 | | `.organization()` | Relation query |
-| `Tenant` | trait: `LEVEL`, `organization_id()`, `owner_id()`, `parents()` | A level with members; implemented by `Organization`, `Project`, and an app's own level |
+| `Tenant` | trait: `LEVEL`, `organization_id()`, `owner_id()`, `parents()` | A level with members; implemented by `Organization`, `Project`, and an app's own level, such as an `Environment` marked `#[belongs_to_project]` and bound with `Scoped<Environment>` |
 | | `.members() -> Vec<Member>` | Everyone with a role here, owner first |
 | | `.add_member(&user, role) -> Member` | Organization: join (checks seats). Below: set an override |
 | | `.update_role(&user, role) -> Member` | Change the role here |
@@ -60,14 +60,15 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | Item | Signature | Does |
 | --- | --- | --- |
 | `PendingInvitation` | `.as_role(role)`, `.expires_in(span)`, `.invited_by(&user)` | Options; `Role::Member` and `ORGANIZATION_INVITATION_LIFETIME` by default |
-| | `.send() -> Invitation` | Store and email it; refuses members, pending duplicates and a full plan |
+| | `.send() -> NewInvitation` | Store and email it; refuses members, pending duplicates and a full plan |
 | `PendingInviteLink` | `.as_role(role)`, `.expires_in(span)`, `.invited_by(&user)` | Options |
-| | `.create() -> Invitation` | Store the link |
-| `Invitation` | `#[model]`: `id, organization_id, email, role, token, invited_by, uses, expires_at, accepted_at, declined_at, revoked_at, created_at, updated_at` | `email` is `None` for a link |
-| | `Invitation::find_by_token(token) -> Option<Invitation>` | Look it up |
+| | `.create() -> NewInvitation` | Store the link |
+| `NewInvitation` | `invitation, plain_text_token`; derefs to `Invitation` | The invitation just made, with its token, which only it has |
+| | `.url() -> String` | The accept page, from `ORGANIZATION_INVITATION_URL` |
+| `Invitation` | `#[model]`: `id, organization_id, email, role, invited_by, uses, expires_at, accepted_at, declined_at, revoked_at, created_at, updated_at` | `email` is `None` for a link; the table keeps the token's SHA-256 |
+| | `Invitation::find_by_token(token) -> Option<Invitation>` | Hash the token and look it up |
 | | `Invitation::find_by_token_or_fail(token) -> Invitation` | Or a `404` |
 | | `Invitation::is_pending() -> Condition` | Open and unexpired, for `.filter(..)` |
-| | `.url() -> String` | The accept page, from `ORGANIZATION_INVITATION_URL` |
 | | `.accept(&user) -> Member` | Join with its role; checks expiry, recipient, membership, seats |
 | | `.decline()`, `.revoke()` | Close it |
 | | `.is_link() -> bool` | Link or email |
@@ -150,5 +151,6 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `OwnerIsTransferred` | 422 | Giving `Role::Owner` as a role |
 | `NotInOrganization { organization }` | 409 | A project role for a non-member |
 | `UnknownRole { role, roles }` | 500 | A role that isn't configured |
+| `ProjectsTurnedOff` | 500 | Creating a project with `ORGANIZATION_PROJECTS=false` |
 | `NoEmail(type)` | 500 | The user type has no `email` for an email invitation |
 | `NoSession` | 500 | `switch_to` on a route without a session |

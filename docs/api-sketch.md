@@ -58,7 +58,7 @@ through `From<AppRole> for Role`.
 ```rust
 org.invite("dana@example.com").as_role(Role::Admin).send().await?;            // emails a link
 let link = org.invite_link().as_role(Role::Member).expires_in(7.days()).create().await?;
-link.url()?;                                                                   // share it
+link.url();                                                                    // share it: the table keeps only the token's hash
 
 let invitation = Invitation::find_by_token_or_fail(&token).await?;
 invitation.accept(&user).await?;                   // Member; checks expiry, recipient, seats

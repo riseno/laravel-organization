@@ -1,7 +1,11 @@
+use std::ops::{Deref, DerefMut};
+
 use laravel::db::Condition;
 use laravel::mail::{self, Mailable};
 use laravel::model::{BelongsTo, create, model, update};
 use laravel::time::{Span, Timestamp};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use crate::membership::{self, Member};
 use crate::{
@@ -11,8 +15,9 @@ use crate::{
 
 /// An invitation to an organization: by email for one address, or a link for whoever holds it.
 ///
-/// [`Organization::invite`] and [`Organization::invite_link`] make one. The page at its
-/// [`url`](Self::url) finds it by token and accepts it:
+/// [`Organization::invite`] and [`Organization::invite_link`] make one, and return it as a
+/// [`NewInvitation`] with its token: the database keeps only the token's hash. The page at its
+/// [`url`](NewInvitation::url) finds it by token and accepts it:
 ///
 /// ```no_run
 /// use laravel::auth::Authenticated;
@@ -41,9 +46,9 @@ pub struct Invitation {
     pub email: Option<String>,
     /// The role the invitation gives.
     pub role: Role,
-    /// The secret in the invitation's URL.
+    /// The SHA-256 of the token in the invitation's URL.
     #[serde(skip)]
-    pub token: String,
+    pub(crate) token_hash: String,
     /// Who sent it, when [`invited_by`](PendingInvitation::invited_by) named them.
     pub invited_by: Option<i64>,
     /// How many people joined through it. A link may be used again and again.
@@ -76,7 +81,11 @@ impl Invitation {
     /// # Ok(()) }
     /// ```
     pub async fn find_by_token(token: &str) -> laravel::Result<Option<Self>> {
-        Self::first_where(Self::token.eq(token)).await
+        let hash = hash(token);
+        let found = Self::first_where(Self::token_hash.eq(&hash)).await?;
+        Ok(found.filter(|invitation| {
+            bool::from(invitation.token_hash.as_bytes().ct_eq(hash.as_bytes()))
+        }))
     }
 
     /// The invitation with this token.
@@ -125,22 +134,6 @@ impl Invitation {
         self.email.is_none()
     }
 
-    /// The page that accepts it, from `ORGANIZATION_INVITATION_URL`.
-    ///
-    /// ```no_run
-    /// # fn example(invitation: laravel_organization::Invitation) {
-    /// let url = invitation.url(); // "https://example.com/invitations/Xq3..."
-    /// # }
-    /// ```
-    #[must_use]
-    pub fn url(&self) -> String {
-        let path = laravel::config()
-            .section::<OrganizationConfig>()
-            .invitation_url
-            .replace("{token}", &self.token);
-        laravel::url::to(&path)
-    }
-
     /// Makes `user` a member with the invitation's role. An email invitation must be for the
     /// user's address, and is used up; a link stays open for others.
     ///
@@ -174,26 +167,31 @@ impl Invitation {
         if organization.trashed() {
             return Err(Error::InvitationClosed("revoked").into());
         }
-        if user.is_member_of(&organization).await? {
-            return Err(Error::AlreadyAMember {
-                organization: organization.name,
+        let (row, invitation) = service_provider::one_join_at_a_time(&organization, || async {
+            // Read again under the lock: another accept of an email invitation may have used it...
+            let mut invitation = Self::find_or_fail(self.id).await?;
+            invitation.check_open()?;
+            if user.is_member_of(&organization).await? {
+                return Err(Error::AlreadyAMember {
+                    organization: organization.name.clone(),
+                }
+                .into());
             }
-            .into());
-        }
-        service_provider::check_seats(&organization, 1).await?;
-
-        let mut invitation = self.clone();
-        let row = laravel::db::transaction(async |_| {
-            let row = membership::join(&organization, user.__id(), self.role).await?;
-            if invitation.is_link() {
-                update!(invitation { uses += 1 }).await?;
-            } else {
-                update!(invitation {
-                    accepted_at: laravel::now()
-                })
-                .await?;
-            }
-            Ok(row)
+            service_provider::check_seats(&organization, 1).await?;
+            let row = laravel::db::transaction(async |_| {
+                let row = membership::join(&organization, user.__id(), self.role).await?;
+                if invitation.is_link() {
+                    update!(invitation { uses += 1 }).await?;
+                } else {
+                    update!(invitation {
+                        accepted_at: laravel::now()
+                    })
+                    .await?;
+                }
+                Ok(row)
+            })
+            .await?;
+            Ok((row, invitation))
         })
         .await?;
 
@@ -313,7 +311,7 @@ impl Options {
         }
     }
 
-    async fn create(self, email: Option<String>) -> laravel::Result<Invitation> {
+    async fn create(self, email: Option<String>) -> laravel::Result<NewInvitation> {
         let role = Role::from_name(self.role.name())?;
         if role == Role::Owner {
             return Err(Error::OwnerIsTransferred.into());
@@ -327,11 +325,12 @@ impl Options {
                     .invitation_lifetime,
             )?,
         };
+        let plain_text_token = laravel::str::random(40);
         let invitation = create!(Invitation {
             organization_id: self.organization.id,
             email,
             role,
-            token: laravel::str::random(40),
+            token_hash: hash(&plain_text_token),
             invited_by: self.invited_by,
             expires_at: expires_at.timestamp(),
         })
@@ -342,7 +341,66 @@ impl Options {
         }
         .dispatch()
         .await?;
-        Ok(invitation)
+        Ok(NewInvitation {
+            invitation,
+            plain_text_token,
+        })
+    }
+}
+
+/// The SHA-256 of a token, in hex, as the `token_hash` column keeps it.
+fn hash(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+/// An invitation just made, with its token in plain text, as Sanctum's `NewAccessToken` has: the
+/// database keeps only the token's hash, so this is the one time the token and its
+/// [`url`](Self::url) can be had. It dereferences to the [`Invitation`].
+///
+/// ```no_run
+/// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+/// let link = acme.invite_link().create().await?;
+/// println!("Share {}", link.url());
+/// assert!(link.is_link());
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Debug)]
+pub struct NewInvitation {
+    /// The stored invitation.
+    pub invitation: Invitation,
+    /// The token in the invitation's URL.
+    pub plain_text_token: String,
+}
+
+impl NewInvitation {
+    /// The page that accepts it, from `ORGANIZATION_INVITATION_URL`.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let url = acme.invite_link().create().await?.url(); // "https://example.com/invitations/Xq3..."
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn url(&self) -> String {
+        let path = laravel::config()
+            .section::<OrganizationConfig>()
+            .invitation_url
+            .replace("{token}", &self.plain_text_token);
+        laravel::url::to(&path)
+    }
+}
+
+impl Deref for NewInvitation {
+    type Target = Invitation;
+
+    fn deref(&self) -> &Invitation {
+        &self.invitation
+    }
+}
+
+impl DerefMut for NewInvitation {
+    fn deref_mut(&mut self) -> &mut Invitation {
+        &mut self.invitation
     }
 }
 
@@ -438,6 +496,7 @@ impl PendingInvitation {
     }
 
     /// Stores the invitation and emails its link, with the `organization::mail.invitation` view.
+    /// The email is the only place its token goes, besides the [`NewInvitation`] it returns.
     ///
     /// ```no_run
     /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
@@ -450,7 +509,24 @@ impl PendingInvitation {
     /// [`AlreadyAMember`](Error::AlreadyAMember) and [`AlreadyInvited`](Error::AlreadyInvited)
     /// for an address that's in already, and [`SeatLimitReached`](Error::SeatLimitReached) when
     /// the members and pending invitations fill the plan's seats.
-    pub async fn send(self) -> laravel::Result<Invitation> {
+    pub async fn send(self) -> laravel::Result<NewInvitation> {
+        let organization = self.options.organization.clone();
+        let email = self.email.clone();
+        let invitation =
+            service_provider::one_join_at_a_time(&organization, || self.store()).await?;
+        if let Err(error) = mail::to(email.as_str())
+            .send(InvitationMail::new(organization.name.clone(), &invitation))
+            .await
+        {
+            // So that sending again doesn't find it pending...
+            invitation.invitation.clone().delete_quietly().await?;
+            return Err(error);
+        }
+        Ok(invitation)
+    }
+
+    /// Stores the invitation, once the address and the seats are checked.
+    async fn store(self) -> laravel::Result<NewInvitation> {
         let organization = &self.options.organization;
         if let Some(user) = service_provider::user_by_email(&self.email).await?
             && membership::role_of(organization, user).await?.is_some()
@@ -476,18 +552,7 @@ impl PendingInvitation {
             .into());
         }
         service_provider::check_seats(organization, pending.len() as u64 + 1).await?;
-
-        let name = organization.name.clone();
-        let invitation = self.options.create(Some(self.email.clone())).await?;
-        if let Err(error) = mail::to(self.email.as_str())
-            .send(InvitationMail::new(name, &invitation))
-            .await
-        {
-            // So that sending again doesn't find it pending...
-            invitation.clone().delete_quietly().await?;
-            return Err(error);
-        }
-        Ok(invitation)
+        self.options.create(Some(self.email)).await
     }
 }
 
@@ -498,7 +563,7 @@ impl PendingInviteLink {
         }
     }
 
-    /// Stores the link. Share its [`url`](Invitation::url).
+    /// Stores the link. Share its [`url`](NewInvitation::url).
     ///
     /// ```no_run
     /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
@@ -510,7 +575,7 @@ impl PendingInviteLink {
     /// # Errors
     ///
     /// Fails when the invitation can't be stored.
-    pub async fn create(self) -> laravel::Result<Invitation> {
+    pub async fn create(self) -> laravel::Result<NewInvitation> {
         self.options.create(None).await
     }
 }
@@ -547,7 +612,7 @@ pub struct InvitationMail {
 }
 
 impl InvitationMail {
-    fn new(organization: String, invitation: &Invitation) -> Self {
+    fn new(organization: String, invitation: &NewInvitation) -> Self {
         Self {
             organization,
             email: invitation.email.clone().unwrap_or_default(),
@@ -557,5 +622,18 @@ impl InvitationMail {
                 .expires_at
                 .map(|expires_at| expires_at.to_string()[..10].to_owned()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_token_is_kept_as_its_sha256() {
+        assert_eq!(
+            hash("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

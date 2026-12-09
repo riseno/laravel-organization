@@ -11,7 +11,8 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             // `NULL` for a link that anyone holding it may accept.
             table.string("email").nullable();
             table.string("role").length(64);
-            table.string("token").length(64).unique();
+            // The SHA-256 of the token in the invitation's URL, which only its holder has.
+            table.char("token_hash").length(64).unique();
             table.big_integer("invited_by").nullable();
             table.integer("uses").default(0);
             table.timestamp("expires_at").nullable();

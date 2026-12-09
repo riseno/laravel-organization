@@ -14,7 +14,8 @@ use laravel_organization::OrganizationServiceProvider;
 use laravel_organization::prelude::*;
 use serde_json::{Value, json};
 
-laravel::db::migrations!(pub fn migrations = "tests/migrations");
+laravel::db::migrations!(fn migrations = "tests/migrations");
+laravel::db::migrations!(fn project_migrations = "tests/project-migrations");
 
 #[model]
 #[derive(Authenticatable)]
@@ -58,16 +59,62 @@ pub struct Task {
     pub updated_at: Timestamp,
 }
 
+/// An application's own level below projects: its members' roles inherit from the project, and
+/// its rows belong to the current project.
+#[belongs_to_project]
+#[model(route_key = "slug")]
+pub struct Environment {
+    pub id: i64,
+    pub organization_id: i64,
+    pub project_id: i64,
+    pub owner_id: i64,
+    pub name: String,
+    pub slug: String,
+    #[default]
+    pub settings: Value,
+    pub deleted_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl Tenant for Environment {
+    const LEVEL: &'static str = "environment";
+
+    fn organization_id(&self) -> i64 {
+        self.organization_id
+    }
+
+    fn owner_id(&self) -> i64 {
+        self.owner_id
+    }
+
+    fn parents(&self) -> Vec<(&'static str, i64)> {
+        vec![
+            (Project::LEVEL, self.project_id),
+            (Organization::LEVEL, self.organization_id),
+        ]
+    }
+}
+
 pub fn configure() -> ApplicationBuilder {
     configure_with(OrganizationServiceProvider::<User>::new())
 }
 
 pub fn configure_with(provider: OrganizationServiceProvider<User>) -> ApplicationBuilder {
+    base(provider).with_migrations(project_migrations())
+}
+
+/// The app with `ORGANIZATION_PROJECTS=false`, without the tables of project models.
+pub fn organizations_only() -> ApplicationBuilder {
+    base(OrganizationServiceProvider::<User>::new()).with_env("ORGANIZATION_PROJECTS", "false")
+}
+
+fn base(provider: OrganizationServiceProvider<User>) -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
-            ("DATABASE_URL", "sqlite::memory:"),
-            ("APP_URL", "http://example.test"),
+            ("DATABASE_URL", database_url()),
+            ("APP_URL", "http://example.test".into()),
         ])
         .with_providers(move |providers| {
             providers.add(provider);
@@ -91,6 +138,12 @@ pub fn configure_with(provider: OrganizationServiceProvider<User>) -> Applicatio
         .refresh_database()
 }
 
+/// SQLite in memory, or the server `TEST_DATABASE_URL` names, as CI's MySQL and PostgreSQL jobs
+/// do: `mysql://root:password@127.0.0.1/organization`.
+pub fn database_url() -> String {
+    std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| "sqlite::memory:".to_owned())
+}
+
 pub fn create() -> Application {
     configure().create()
 }
@@ -102,7 +155,12 @@ fn routes(route: &mut Router) {
             route.get("/dashboard", whoami);
             route.get("/{organization}/dashboard", whoami);
             route.get("/{organization}/projects/{project}", whoami);
+            route.get(
+                "/{organization}/projects/{project}/environments/{environment}",
+                environment,
+            );
             route.get("/invoices", invoices);
+            route.get("/slow-invoices", slow_invoices);
             route.get("/invoices/{invoice}", invoice);
             route.get("/bound/{invoice}", bound_invoice);
             route.get("/current", current_organization);
@@ -143,6 +201,25 @@ pub async fn invoices() -> laravel::Result<Json<Vec<String>>> {
     Ok(Json(
         invoices.into_iter().map(|invoice| invoice.number).collect(),
     ))
+}
+
+/// The current organization and its invoices, read on either side of a pause, so concurrent
+/// requests interleave.
+pub async fn slow_invoices() -> laravel::Result<Json<Value>> {
+    let before = Organization::current().map(|organization| organization.slug);
+    laravel::task::sleep(std::time::Duration::from_millis(20)).await;
+    let invoices = Invoice::scoped()
+        .order_by(Invoice::id)
+        .pluck(Invoice::number)
+        .await?;
+    let after = Organization::current().map(|organization| organization.slug);
+    Ok(Json(
+        json!({ "before": before, "after": after, "invoices": invoices }),
+    ))
+}
+
+pub async fn environment(Scoped(environment): Scoped<Environment>) -> String {
+    environment.name
 }
 
 pub async fn invoice(Scoped(invoice): Scoped<Invoice>) -> String {

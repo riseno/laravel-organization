@@ -86,7 +86,9 @@ pub use events::{
     OrganizationCreated, OrganizationRestored, OrganizationSwitched, OrganizationTrashed,
     OwnershipTransferred, ProjectCreated, ProjectRestored, ProjectTrashed, RoleChanged,
 };
-pub use invitation::{Invitation, InvitationMail, PendingInvitation, PendingInviteLink};
+pub use invitation::{
+    Invitation, InvitationMail, NewInvitation, PendingInvitation, PendingInviteLink,
+};
 pub use isolation::{Isolation, SharedDatabase};
 pub use membership::Member;
 pub use middleware::IdentifyOrganization;

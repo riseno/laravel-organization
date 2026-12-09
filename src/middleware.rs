@@ -59,6 +59,7 @@ impl Middleware for IdentifyOrganization {
         let slug = request
             .route("project")
             .or_else(|| request.header(config.project_header.as_str()))
+            .filter(|_| config.projects)
             .map(str::to_owned);
         let project = match slug {
             Some(slug) => Some(

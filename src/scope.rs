@@ -173,16 +173,13 @@ pub(crate) fn guard(query: &QueryInfo) -> laravel::Result<()> {
 }
 
 fn check<'a>(sql: &str, tables: impl IntoIterator<Item = &'a ScopedTable>) -> Result<(), Error> {
-    // PostgreSQL quotes names with `"`, MySQL and SQLite with backticks...
-    let sql = sql.replace('"', "`");
-    let statement = sql
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let writes = matches!(statement.as_str(), "update" | "delete");
-    // An insert gets its tenant from the model's `creating` hook...
-    if !writes && !matches!(statement.as_str(), "select" | "with") {
+    let sql = normalize(sql);
+    let statement = sql.split(' ').next().unwrap_or_default();
+    if statement == "insert" {
+        return check_insert(&sql, tables);
+    }
+    let writes = matches!(statement, "update" | "delete");
+    if !writes && !matches!(statement, "select" | "with") {
         return Ok(());
     }
     // A write's tenant column counts only in its condition, not in what it sets...
@@ -193,56 +190,114 @@ fn check<'a>(sql: &str, tables: impl IntoIterator<Item = &'a ScopedTable>) -> Re
     };
 
     for table in tables {
-        if !sql.contains(&format!("`{}`", table.table)) {
+        if occurrences(&sql, table.table).next().is_none() {
             continue;
         }
-        if compares(changes, table, &[" = "]) {
+        if compares(changes, table, &["="]) {
             return Err(Error::CrossTenantWrite {
                 model: table.model,
                 level: table.level.name(),
             });
         }
-        if compares(condition, table, &[" is null"]) {
+        if compares(condition, table, &["is null"]) {
             return Err(table.level.none_current());
         }
-        // A model's own update or delete names only its key, after its hooks checked its tenant...
-        if compares(condition, table, &[" = ", " in ", " in(", " is not null"])
-            || (writes && by_key(condition, table) && current::take_checked_write(table.table))
+        // A model's own update or delete, and MySQL's read of a row it just inserted, name only
+        // the row's key, right after the model's hooks checked its tenant...
+        if compares(condition, table, &["=", "in ", "in(", "is not null"])
+            || (by_key(&sql, table) && current::take_checked_write(table.table))
         {
             continue;
         }
-        return Err(Error::UnscopedQuery {
-            model: table.model,
-            table: table.table,
-            column: table.column,
-            level: table.level.name(),
-        });
+        return Err(unscoped(table));
     }
     Ok(())
+}
+
+/// The SQL in lower case, without quotes around names and with single spaces, so the SQL that
+/// each driver gets and SQL written by hand read the same.
+fn normalize(sql: &str) -> String {
+    sql.replace(['"', '`'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// An insert gets its tenant from the model's `creating` hook. An upsert would also change the
+/// rows it conflicts with, of any tenant.
+fn check_insert<'a>(
+    sql: &str,
+    tables: impl IntoIterator<Item = &'a ScopedTable>,
+) -> Result<(), Error> {
+    let target = sql.strip_prefix("insert into ").unwrap_or_default();
+    let Some(table) = tables.into_iter().find(|table| {
+        target
+            .strip_prefix(table.table)
+            .is_some_and(|rest| !rest.starts_with(is_name))
+    }) else {
+        return Ok(());
+    };
+    if sql.contains(" on conflict ") || sql.contains(" on duplicate key update ") {
+        return Err(unscoped(table));
+    }
+    if sql.contains(" returning ") {
+        // The insert reads the row back itself, so the hooks' check isn't needed after it...
+        current::take_checked_write(table.table);
+    }
+    Ok(())
+}
+
+fn unscoped(table: &ScopedTable) -> Error {
+    Error::UnscopedQuery {
+        model: table.model,
+        table: table.table,
+        column: table.column,
+        level: table.level.name(),
+    }
+}
+
+/// Whether a character can be part of an unquoted name.
+fn is_name(character: char) -> bool {
+    character.is_ascii_alphanumeric() || character == '_'
+}
+
+/// Where `name` appears in `sql` as a whole name, as `(before, after)`.
+fn occurrences<'a>(sql: &'a str, name: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+    sql.match_indices(name).filter_map(move |(at, _)| {
+        let (before, after) = (&sql[..at], &sql[at + name.len()..]);
+        let whole = !before.ends_with(is_name) && !after.starts_with(is_name);
+        whole.then_some((before, after))
+    })
 }
 
 /// Whether `sql` compares the table's tenant column, qualified with the table or not, with one of
 /// `operators`.
 fn compares(sql: &str, table: &ScopedTable, operators: &[&str]) -> bool {
-    let column = format!("`{}`", table.column);
-    let qualifier = format!("`{}`.", table.table);
-    sql.match_indices(&column).any(|(at, _)| {
-        let before = &sql[..at];
-        let after = &sql[at + column.len()..];
-        (!before.ends_with('.') || before.ends_with(&qualifier))
-            && operators.iter().any(|operator| after.starts_with(operator))
+    occurrences(sql, table.column).any(|(before, after)| {
+        let qualified = match before.strip_suffix('.') {
+            Some(qualifier) => occurrences(qualifier, table.table).any(|(_, rest)| rest.is_empty()),
+            None => true,
+        };
+        let after = after.trim_start();
+        qualified && operators.iter().any(|operator| after.starts_with(operator))
     })
 }
 
-/// Whether the write's only condition is the row's key, as a model's own write is.
-fn by_key(condition: &str, table: &ScopedTable) -> bool {
-    condition
-        .strip_prefix(&format!("`{}`.`{}` = ", table.table, table.key))
-        .is_some_and(|placeholder| {
-            placeholder == "?"
-                || placeholder.strip_prefix('$').is_some_and(|number| {
-                    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-                })
+/// Whether the statement's only condition is the row's key, as a model's own update and delete
+/// are, and MySQL's read of a row it just inserted.
+fn by_key(sql: &str, table: &ScopedTable) -> bool {
+    let Some((_, condition)) = sql.split_once(" where ") else {
+        return false;
+    };
+    let Some(placeholder) = condition.strip_prefix(&format!("{}.{} = ", table.table, table.key))
+    else {
+        return false;
+    };
+    let placeholder = placeholder.strip_suffix(" limit 1").unwrap_or(placeholder);
+    placeholder == "?"
+        || placeholder.strip_prefix('$').is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
         })
 }
 
@@ -391,13 +446,98 @@ mod tests {
     }
 
     #[test]
+    fn sql_written_by_hand_reads_the_same() {
+        assert!(check("SELECT * FROM invoices").is_err());
+        assert!(check("select *\n  from invoices\n  where number = ?").is_err());
+        assert!(check("UPDATE invoices SET paid = 1").is_err());
+        assert!(check("DELETE FROM invoices WHERE id = 3").is_err());
+        assert_eq!(
+            check("SELECT * FROM invoices WHERE organization_id=$1"),
+            Ok(())
+        );
+        assert_eq!(
+            check("SELECT * FROM invoices i WHERE i.number = ? AND organization_id IN (1, 2)"),
+            Ok(())
+        );
+        assert!(
+            check("UPDATE invoices SET organization_id = 2 WHERE organization_id = 1").is_err()
+        );
+        assert_eq!(check("SELECT * FROM invoice_lines"), Ok(()));
+        assert!(check("INSERT INTO invoices (id, number) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET number = 'y'").is_err());
+        assert_eq!(
+            check("INSERT INTO invoice_lines (id) VALUES (1) ON CONFLICT (id) DO NOTHING"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn mysqls_read_of_an_inserted_row_needs_the_models_hooks() {
+        // MySQL has no `returning`, so `create!` reads the row back by its key...
+        let read_back = "select `invoices`.`id`, `invoices`.`organization_id` from `invoices` where `invoices`.`id` = ? limit 1";
+        assert!(by_key(&normalize(read_back), &INVOICES));
+        assert!(
+            check(read_back).is_err(),
+            "without the hooks' check, it's a `find`"
+        );
+        assert_eq!(
+            check("insert into `invoices` (`number`, `organization_id`) values (?, ?)"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_upsert_would_change_any_tenants_rows() {
+        for upsert in [
+            "insert into `invoices` (`id`, `number`) values (?, ?) on conflict (`id`) do update set `number` = `excluded`.`number`",
+            "insert into `invoices` (`id`, `number`) values (?, ?) on duplicate key update `number` = values(`number`)",
+        ] {
+            assert!(
+                matches!(check(upsert), Err(Error::UnscopedQuery { .. })),
+                "{upsert}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sql_postgres_and_mysql_get_reads_the_same() {
+        // As laravel-rust 0.3.0 writes it for each, captured from PostgreSQL 16 and MySQL 8.4...
+        for scoped in [
+            r#"select "invoices"."id", "invoices"."organization_id" from "invoices" where "invoices"."organization_id" = $1 and "invoices"."id" = $2 limit 1"#,
+            r#"update "invoices" set "paid" = $1, "updated_at" = $2 where "invoices"."organization_id" = $3"#,
+            r#"delete from "invoices" where "invoices"."organization_id" = $1 and "invoices"."id" = $2"#,
+            r#"select count(*) as "aggregate" from "invoices" where "invoices"."organization_id" is not null"#,
+            "select `invoices`.`id` from `invoices` where `invoices`.`organization_id` = ? and `invoices`.`id` = ? limit 1",
+            "update `invoices` set `paid` = ?, `updated_at` = ? where `invoices`.`organization_id` = ?",
+            "delete from `invoices` where `invoices`.`organization_id` = ? and `invoices`.`id` = ?",
+        ] {
+            assert_eq!(check(scoped), Ok(()), "{scoped}");
+        }
+        for unscoped in [
+            r#"select "invoices"."id", "invoices"."organization_id" from "invoices""#,
+            r#"update "invoices" set "paid" = $1, "updated_at" = $2 where "invoices"."id" = $3"#,
+            "select `invoices`.`id`, `invoices`.`organization_id` from `invoices` where `invoices`.`id` in (?)",
+            "delete from `invoices` where `invoices`.`id` = ?",
+        ] {
+            assert!(check(unscoped).is_err(), "{unscoped}");
+        }
+        let returning = r#"insert into "invoices" ("number", "organization_id") values ($1, $2) returning "id", "organization_id""#;
+        assert_eq!(check(returning), Ok(()));
+    }
+
+    #[test]
     fn postgres_quoting_and_placeholders_read_the_same() {
         assert!(check(r#"SELECT * FROM "invoices""#).is_err());
         assert_eq!(
             check(r#"select * from "invoices" where "invoices"."organization_id" = $1"#),
             Ok(())
         );
-        assert!(by_key(r#"`invoices`.`id` = $1"#, &INVOICES));
-        assert!(!by_key(r#"`invoices`.`id` = $1 or 1 = 1"#, &INVOICES));
+        assert!(by_key(
+            &normalize(r#"delete from "invoices" where "invoices"."id" = $1"#),
+            &INVOICES
+        ));
+        assert!(!by_key(
+            &normalize(r#"delete from "invoices" where "invoices"."id" = $1 or 1 = 1"#),
+            &INVOICES
+        ));
     }
 }

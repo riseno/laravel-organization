@@ -7,7 +7,10 @@ use laravel::event;
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel_organization::prelude::*;
-use laravel_organization::{OrganizationCreated, OrganizationTrashed, ProjectCreated};
+use laravel_organization::{
+    OrganizationCreated, OrganizationRestored, OrganizationTrashed, ProjectCreated,
+    ProjectRestored, ProjectTrashed,
+};
 
 #[laravel::test(app = common::create)]
 async fn an_organization_gets_a_unique_slug_from_its_name() {
@@ -138,4 +141,30 @@ async fn a_new_user_gets_a_personal_organization() {
 async fn without_the_setting_a_new_user_has_no_organization() {
     let dana = user("Dana").await;
     assert!(dana.organizations().await.unwrap().is_empty());
+}
+
+#[laravel::test(app = common::create)]
+async fn restoring_and_trashing_projects_dispatch_events() {
+    let events = event::fake()
+        .only::<OrganizationRestored>()
+        .only::<ProjectTrashed>()
+        .only::<ProjectRestored>();
+    let taylor = user("Taylor").await;
+    let mut acme = organization("Acme", &taylor).await;
+    let mut website = create!(acme.projects() { name: "Website" }).await.unwrap();
+
+    website.trash().await.unwrap();
+    website.restore().await.unwrap();
+    acme.trash().await.unwrap();
+    acme.restore().await.unwrap();
+
+    events.assert_dispatched_where::<ProjectTrashed>(|event| {
+        event.project.id == website.id && event.project.trashed()
+    });
+    events.assert_dispatched_where::<ProjectRestored>(|event| {
+        event.project.id == website.id && !event.project.trashed()
+    });
+    events
+        .assert_dispatched_where::<OrganizationRestored>(|event| event.organization.id == acme.id);
+    events.assert_dispatched_times::<ProjectTrashed>(1);
 }

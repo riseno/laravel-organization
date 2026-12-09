@@ -128,6 +128,9 @@ impl Organization {
     /// .await;
     /// # Ok(()) }
     /// ```
+    ///
+    /// A task that `work` spawns with `laravel::task::spawn` shares the context, so it runs in
+    /// this organization while `execute` runs: await it inside `work`.
     pub async fn execute<F: IntoFuture>(&self, work: impl FnOnce() -> F) -> F::Output {
         let _restore = current::Restore::capture();
         self.make_current();

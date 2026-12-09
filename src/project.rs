@@ -5,7 +5,8 @@ use serde::Deserialize;
 use crate::membership::Membership;
 use crate::organization::unique_slug;
 use crate::{
-    Organization, ProjectRestored, ProjectTrashed, Tenant, belongs_to_organization, current, hooks,
+    Error, Organization, OrganizationConfig, ProjectRestored, ProjectTrashed, Tenant,
+    belongs_to_organization, current, hooks,
 };
 
 /// The second level of the tenancy: a project of an organization, whose members it inherits.
@@ -57,6 +58,9 @@ pub struct Project {
 
 impl Hooks for Project {
     async fn creating(project: &mut Draft<Self>) -> laravel::Result<()> {
+        if !laravel::config().section::<OrganizationConfig>().projects {
+            return Err(Error::ProjectsTurnedOff.into());
+        }
         hooks::creating(project)?;
         let organization_id = *project
             .get(Self::organization_id)

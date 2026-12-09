@@ -33,6 +33,10 @@ pub struct OrganizationConfig {
     /// `APP_URL`'s host when it isn't set.
     #[env("ORGANIZATION_DOMAIN")]
     pub domain: Option<String>,
+    /// Whether organizations have projects. Without them, the `projects` table isn't created
+    /// and requests don't name a project: organizations are the only level.
+    #[env("ORGANIZATION_PROJECTS", default = true)]
+    pub projects: bool,
     /// Give every new user a personal organization, as Jetstream gives a personal team.
     #[env("ORGANIZATION_PERSONAL", default = false)]
     pub personal: bool,

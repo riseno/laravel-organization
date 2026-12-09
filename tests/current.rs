@@ -317,3 +317,27 @@ async fn inertia_pages_get_them_as_shared_props(app: Application) {
         .equals("organization.slug", "acme")
         .equals("project", serde_json::Value::Null);
 }
+
+#[laravel::test(app = common::create)]
+async fn a_trashed_project_is_a_404(app: Application) {
+    let World { taylor, acme, .. } = world().await;
+    let mut website = create!(acme.projects() { name: "Website" }).await.unwrap();
+    website.trash().await.unwrap();
+
+    app.get("/acme/projects/website")
+        .acting_as(&taylor)
+        .await
+        .assert_not_found();
+    app.get("/dashboard")
+        .header("x-organization", "acme")
+        .header("x-project", "website")
+        .acting_as(&taylor)
+        .await
+        .assert_not_found();
+
+    website.restore().await.unwrap();
+    app.get("/acme/projects/website")
+        .acting_as(&taylor)
+        .await
+        .assert_ok();
+}

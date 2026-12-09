@@ -1,5 +1,6 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use laravel::auth::Authenticatable;
@@ -22,6 +23,7 @@ use crate::{
 };
 
 laravel::db::migrations!(fn migrations = "database/migrations");
+laravel::db::migrations!(fn project_migrations = "database/projects");
 
 /// Registers organizations with the application's user type: the migrations, the session that
 /// [`switch_to`](HasOrganizations::switch_to) keeps, the invitation email's view, the events, the
@@ -133,13 +135,17 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
     }
 
     fn register(&self, app: &mut Registrar) {
-        let personal = app.config().section::<OrganizationConfig>().personal;
+        let config = app.config().section::<OrganizationConfig>();
+        let (personal, projects) = (config.personal, config.projects);
         app.instance(Tenancy {
             users: Users::of::<U>(),
             plans: Arc::clone(&self.plans),
             isolation: Arc::clone(&self.isolation),
         });
         app.migrations().add(migrations());
+        if projects {
+            app.migrations().add(project_migrations());
+        }
         app.middleware().web(|web| {
             web.append(RememberSession);
         });
@@ -253,6 +259,23 @@ impl Users {
 
 pub(crate) async fn user_by_email(email: &str) -> laravel::Result<Option<i64>> {
     (tenancy().await?.users.find_by_email)(email.trim().to_lowercase()).await
+}
+
+/// Runs `work`, which checks and takes the organization's seats, while no other `work` for the
+/// same organization runs, on every server that shares the cache store. So two people can't
+/// both take its last seat.
+pub(crate) async fn one_join_at_a_time<T, Fut>(
+    organization: &Organization,
+    work: impl FnOnce() -> Fut,
+) -> laravel::Result<T>
+where
+    Fut: Future<Output = laravel::Result<T>>,
+{
+    let name = format!("laravel_organization:joins:{}", organization.id);
+    laravel::cache::lock(&name, Duration::from_secs(30))?
+        .block(Duration::from_secs(10))
+        .get(work)
+        .await
 }
 
 /// Refuses `joining` more members than the organization's plan allows.

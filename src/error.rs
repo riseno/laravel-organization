@@ -61,6 +61,11 @@ pub enum Error {
     )]
     #[status(404)]
     NoOrganizationNamed,
+    /// Projects are turned off, with `ORGANIZATION_PROJECTS=false`.
+    #[error(
+        "Projects are turned off: set `ORGANIZATION_PROJECTS=true` to give organizations projects."
+    )]
+    ProjectsTurnedOff,
     /// The request names a project that isn't in the current organization.
     #[error("No project in this organization matches `{0}`.")]
     #[status(404)]

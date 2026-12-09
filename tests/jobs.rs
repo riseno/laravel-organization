@@ -4,7 +4,7 @@ mod common;
 
 use std::sync::Mutex;
 
-use common::{Invoice, organization, user};
+use common::{Invoice, Task, organization, user};
 use laravel::model::create;
 use laravel::queue::{Queueable, job};
 use laravel::testing::prelude::*;
@@ -52,6 +52,20 @@ pub struct PayCarriedInvoice {
 impl PayCarriedInvoice {
     async fn handle(mut self) -> laravel::Result<()> {
         laravel::model::update!(self.invoice { paid: true }).await?;
+        Ok(())
+    }
+}
+
+/// Creates a task in whatever project is current when it runs.
+#[derive(Queueable)]
+pub struct CreateTask {
+    pub title: String,
+}
+
+#[job]
+impl CreateTask {
+    async fn handle(self) -> laravel::Result<()> {
+        create!(Task { title: self.title }).await?;
         Ok(())
     }
 }
@@ -198,4 +212,46 @@ async fn a_job_that_carries_a_scoped_model_fails_closed(app: Application) {
             .unwrap()
             .paid
     );
+}
+
+#[laravel::test(app = database_queue)]
+async fn a_job_runs_in_the_project_it_was_dispatched_in(app: Application) {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let website = create!(acme.projects() { name: "Website" }).await.unwrap();
+    let docs = create!(acme.projects() { name: "Docs" }).await.unwrap();
+
+    website
+        .execute(|| {
+            CreateTask {
+                title: "Launch".into(),
+            }
+            .dispatch()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    docs.execute(|| {
+        CreateTask {
+            title: "Write".into(),
+        }
+        .dispatch()
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    work(&app).await;
+
+    let launched = website
+        .execute(|| Task::scoped().pluck(Task::title))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(launched, ["Launch"]);
+    let written = docs
+        .execute(|| Task::scoped().pluck(Task::title))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(written, ["Write"]);
 }

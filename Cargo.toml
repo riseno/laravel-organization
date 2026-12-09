@@ -31,9 +31,13 @@ async-trait = "0.1"
 # The rest are already in laravel-rust's dependency tree. `inventory` collects the scoped models,
 # and `tokio`'s task-local marks the code inside `without_organization_scope`.
 futures-util = "0.3"
+# An invitation's token is kept as its SHA-256, and compared in constant time.
+hex = "0.4"
 inventory = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
+subtle = "2.6"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt"] }
 tracing = "0.1"

@@ -111,7 +111,48 @@ A slug is unique: among organizations for an organization, within its organizati
 
 `trash()` soft deletes and `restore()` brings back; a trashed organization resolves to no request and lists in no user's organizations. `delete()` removes the row and, through foreign keys, everything that belongs to it. `OrganizationCreated` and `ProjectCreated` follow every create.
 
-Projects are the default second level. An application that needs only organizations doesn't use them. One that needs a level below projects, such as environments, gives its model the same columns and implements `Tenant`, and roles inherit into it the same way; see `Tenant`'s documentation.
+### Levels
+
+Organizations, then projects, by default. An application that needs only organizations sets `ORGANIZATION_PROJECTS=false`: the `projects` table isn't created, requests don't name a project, and creating one fails with `ProjectsTurnedOff`.
+
+A level of your own below projects, such as environments, is a model with the tenant columns that belongs to the project and implements `Tenant`:
+
+```rust
+#[belongs_to_project]                 // its rows belong to the current project
+#[model(route_key = "slug")]
+pub struct Environment {
+    pub id: i64,
+    pub organization_id: i64,
+    pub project_id: i64,
+    pub owner_id: i64,
+    pub name: String,
+    pub slug: String,
+    #[default]
+    pub settings: serde_json::Value,
+    pub deleted_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl Tenant for Environment {
+    const LEVEL: &'static str = "environment";
+
+    fn organization_id(&self) -> i64 { self.organization_id }
+    fn owner_id(&self) -> i64 { self.owner_id }
+    fn parents(&self) -> Vec<(&'static str, i64)> {
+        vec![(Project::LEVEL, self.project_id), (Organization::LEVEL, self.organization_id)]
+    }
+}
+
+production.add_member(&dana, Role::Admin).await?;  // overrides the project's role, here only
+dana.role_in(&production).await?;                 // else the project's, else the organization's
+Environment::scoped().get().await?;               // the current project's environments
+
+// GET /{organization}/projects/{project}/environments/{environment}
+pub async fn show(Scoped(environment): Scoped<Environment>) -> String { environment.name }
+```
+
+Its creates name `organization_id`, which `#[belongs_to_project]` doesn't fill in; `project_id` comes from the current project. Roles inherit into it as they do into projects, and `Scoped<Environment>` finds it within the request's project, so another project's environment is a `404`.
 
 ## Members and roles
 
@@ -153,6 +194,8 @@ let link = acme.invite_link().as_role(Role::Member).expires_in(7.days()).create(
 let url = link.url();
 ```
 
+The database keeps only a SHA-256 of each invitation's token. `send()` and `create()` return a `NewInvitation`, which, like Sanctum's `NewAccessToken`, holds the token once, as `plain_text_token` and in `url()`, and dereferences to the stored `Invitation`. Show or email it then; it can't be read back later. `Invitation::find_by_token` hashes what it's given, and a lost link is replaced with a new one.
+
 `send` emails the link with the `organization::mail.invitation` view, on `laravel::mail`; put your own at `resources/views/vendor/organization/mail/invitation.html`. Invitations last `ORGANIZATION_INVITATION_LIFETIME` minutes, 7 days by default, and their URL is `ORGANIZATION_INVITATION_URL` with the token, `/invitations/{token}` by default. Route that page to a handler that accepts:
 
 ```rust
@@ -163,7 +206,7 @@ pub async fn accept(user: Authenticated<User>, Params(token): Params<String>) ->
 }
 ```
 
-`accept` checks that the invitation is open and unexpired, that an email invitation is for the user's `email`, that they aren't a member already, and the seats, then adds them with the invitation's role. `decline()` turns down an email invitation, `revoke()` withdraws either kind, and `organization.invitations().filter(Invitation::is_pending())` lists the open ones. Inviting a member, or an address with a pending invitation, is refused.
+`accept` checks that the invitation is open and unexpired, that an email invitation is for the user's `email`, that they aren't a member already, and the seats, then adds them with the invitation's role. Joins to one organization take turns under a cache lock, so two people can't both take its last seat and a link accepted twice at once joins once; across servers that needs a shared cache store, such as `database` or `redis`. `decline()` turns down an email invitation, `revoke()` withdraws either kind, and `organization.invitations().filter(Invitation::is_pending())` lists the open ones. Inviting a member, or an address with a pending invitation, is refused.
 
 Seats come from a `PlanProvider`, which allows any number until plans arrive in a later version. Sending, accepting and `add_member` check it:
 
@@ -212,7 +255,9 @@ acme.make_current();                     // and Organization::forget_current()
 acme.execute(|| async { /* .. */ }).await; // as Acme, then back
 ```
 
-Views get `organization` and `project`. With the `inertia` feature, so do Inertia pages, as shared props. A job dispatched inside an organization runs inside it: the organization travels in the job's context.
+Views get `organization` and `project`. With the `inertia` feature, so do Inertia pages, as shared props. A job dispatched inside an organization or project runs inside it: they travel in the job's context.
+
+A task spawned with `laravel::task::spawn` shares its context, so it runs in the current organization; one spawned inside `execute` sees `execute`'s organization while `execute` runs, so await it there. `without_organization_scope` doesn't carry into spawned tasks, nor into futures running beside it.
 
 ## Scoped models
 
@@ -255,14 +300,16 @@ Laravel Rust's `#[model]` generates `Invoice::all()`, `find()`, `query()`, route
 1. **A typed API**: `scoped()`, `tenant_scope()`, `Scoped<M>`, and hooks that fill in and check the tenant on every model write.
 2. **A guard** that makes forgetting the scope an error. The provider registers a `before_executing` callback on every connection, and `#[belongs_to_organization]` registers the model's table. Before a select, update or delete of a scoped table runs, the guard checks that its condition compares the tenant column. One that doesn't fails with `UnscopedQuery`, naming the model and the fix, so `Invoice::all()`, `Invoice::find(id)`, `taylor.invoices().get()`, a bulk `update!` and plain route binding fail rather than return or change another organization's rows. A model's own update or delete names only its key, so the guard lets it through only right after the model's hooks checked its tenant. An update that sets the tenant column is refused. With no current organization, `scoped()` compares the column with `NULL`, which matches no row, and the guard turns that into `NoCurrentOrganization`.
 
-The limits, which `tests/scoping.rs` pins down:
+The guard reads each driver's SQL alike, and SQL written by hand: it ignores case, quoting and spacing. On MySQL, which has no `returning`, `create!` reads the new row back by its key, which the guard allows right after the model's `creating` hook. An upsert of a scoped table, which would overwrite whichever row it conflicts with, is refused outside `without_organization_scope`. CI runs the suite on SQLite, PostgreSQL 16 and MySQL 8.4.
+
+The limits, which `tests/scoping.rs` and `tests/limits.rs` pin down:
 
 - The guard reads the SQL, not the bound values: a hand-written `filter(Invoice::organization_id.eq(other))` is an explicit choice it lets through, as is `without_organization_scope`.
 - `invoice.refresh()`, `fresh()` and `update_values()` read by key alone, like `find`, so they fail on a scoped model: read it again with `Invoice::scoped().find(id)`.
 - A queued job that carries a scoped model fails, because the worker reloads it by key alone. Carry its key and read it with `scoped()`, which works: the job runs in its organization.
-- `insert`, `upsert` and raw `db::query!` bypass the hooks; the guard still checks raw selects, updates and deletes of the table.
+- `insert` runs no hooks, so it writes the tenant it's given, even another organization's.
+- Raw `db::query!` and `db::table` reads, updates and deletes of a scoped table must compare its tenant column too, unqualified or qualified with the table's name; a column qualified with an alias, as `i.organization_id`, isn't recognized, and the query fails closed.
 - The `unique` and `exists` validation rules read the table unscoped and fail on it.
-- The SQL checks are written for the quoting and placeholders of all three drivers, and tested on SQLite.
 
 **The upstream hook that would make it automatic**: in `laravel-rust-database`, have `model::__query::<M>()`, which every model query starts from (`query()`, `all()`, `find()`, relations, route binding, the queue's reload), apply a scope trait that `#[model]` implements as a no-op, the way it implements `Hooks`: `trait Scopes { fn scope(query: Builder<Self>) -> Builder<Self> { query } }`, opted into with `#[model(scopes)]`, with `Builder::without_scopes()` to opt out. `#[belongs_to_organization]` would implement it, `Invoice::all()` would be scoped like Eloquent's global scopes, and the guard could stay as a check rather than the enforcement.
 
@@ -320,6 +367,7 @@ laravel organization:list [--trashed]
 | `ORGANIZATION_HEADER` | `X-Organization` | The header that names the organization |
 | `ORGANIZATION_PROJECT_HEADER` | `X-Project` | The header that names the project |
 | `ORGANIZATION_DOMAIN` | `APP_URL`'s host | The domain whose subdomains are slugs |
+| `ORGANIZATION_PROJECTS` | `true` | Give organizations projects; `false` for organizations only |
 | `ORGANIZATION_PERSONAL` | `false` | Give every new user a personal organization, named "Dana's Organization" |
 | `ORGANIZATION_INVITATION_LIFETIME` | `10080` (minutes) | How long an invitation lasts |
 | `ORGANIZATION_INVITATION_URL` | `/invitations/{token}` | The page that accepts an invitation |

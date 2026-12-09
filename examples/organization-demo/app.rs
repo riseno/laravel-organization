@@ -172,7 +172,9 @@ pub async fn invite_link(
         .invited_by(&*user)
         .create()
         .await?;
-    Ok(Json(json!({ "url": link.url(), "token": link.token })))
+    Ok(Json(
+        json!({ "url": link.url(), "token": link.plain_text_token }),
+    ))
 }
 
 /// `POST /invitations/{token}`: accept an invitation.
