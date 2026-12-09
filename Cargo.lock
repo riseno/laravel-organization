@@ -1645,6 +1645,7 @@ dependencies = [
  "inventory",
  "laravel-organization-macros",
  "laravel-rust",
+ "laravel-rust-database",
  "serde",
  "serde_json",
  "sha2",
@@ -1652,6 +1653,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]

@@ -11,7 +11,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `OrganizationServiceProvider<U>` | `::<User>::new()` | Registers migrations, commands, the invitation view, events, the session the switcher uses, and the guard |
 | | `.roles([Role, ..])` | The roles, highest first; must include `Role::Owner` |
 | | `.plans(impl PlanProvider)` | Seats and limits: a list, `[Plan, ..]`, or a provider of your own; `Unlimited` by default |
-| | `.isolation(impl Isolation)` | How tenants are kept apart; `SharedDatabase` by default |
+| | `.isolation(impl Isolation)` | How tenants are kept apart: `SharedDatabase` by default, or `DatabasePerOrganization` |
 | | `.dns(impl Dns)` | Where custom domains' TXT records are looked up; `SystemDns` by default |
 | | `.row_level_security()` | Run requests in a transaction that sets the organization for PostgreSQL's row-level security |
 | `HasOrganizations` | `impl HasOrganizations for User {}` | The user as a member; needs `Model<Key = i64>` |
@@ -109,7 +109,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `Domains` | `.add(domain) -> Domain` | Add one, unverified; adding one it has returns it |
 | | `.find(domain) -> Option<Domain>`, `.all() -> Vec<Domain>` | Look them up |
 | | `.verify(domain) -> bool`, `.remove(domain)` | Verify or remove one by name |
-| `Domain` | `#[model]`, scoped: `id, organization_id, domain, token, verified_at, checked_at, auto_join_role, auto_join_at_signup, created_at, updated_at` | The `organization_domains` table |
+| `Domain` | `#[model]`, central: `id, organization_id, domain, token, verified_at, checked_at, auto_join_role, auto_join_at_signup, created_at, updated_at` | The `organization_domains` table |
 | | `.txt_record() -> TxtRecord`, `.verified() -> bool`, `.verify() -> bool` | The record to publish; look it up and keep the result |
 | `TxtRecord` | `name, value`; `Display` | `_laravel-organization.{domain}` TXT `laravel-organization-verification={token}` |
 | `Dns` | `async fn txt(&self, name) -> Result<Vec<String>>` | TXT lookups |
@@ -139,8 +139,11 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `OrganizationRules` | `Rule::unique_in_organization(M::column) -> Unique` | The framework's `unique`, within the current tenant; `ignore`, `filter` and `message` work on it |
 | | `Rule::exists_in_organization(M::column) -> Exists` | The framework's `exists`, within the current tenant |
 | | `#[validate(unique(M::column, filter = M::tenant_scope()))]` | The same, in an attribute; `exists` too |
-| `Isolation` | `connection(&Organization) -> Option<String>`, `scopes_rows() -> bool` | How tenants are kept apart |
-| `SharedDatabase` | `Isolation` | One database, rows scoped by their tenant column; the only mode so far |
+| `Isolation` | `connection(&Organization) -> Option<String>`, `scopes_rows() -> bool`, `check()` | How tenants are kept apart |
+| | `async create_database(&Organization)`, `async migrate(&Organization) -> usize`, `async drop_database(&Organization)` | An organization's own database, if it has one; nothing by default |
+| `SharedDatabase` | `Isolation` | One database, rows scoped by their tenant column; the default |
+| `DatabasePerOrganization` | `Isolation`: `::new()`, `.migrations(Migrations)`, `.database(\|organization\| name)` | A database for each organization, `{database}_{id}`, on the default connection's server |
+| `central(\|\| work)` | `async fn -> output` | Run `work` on the central database, from inside an organization with its own |
 | `rls::enable(tx, table)`, `rls::disable(tx, table)` | migration helpers | Row-level security on a scoped model's table, by `laravel_organization.organization_id`; nothing on MySQL and SQLite |
 
 ## Beyond the database
@@ -170,7 +173,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `impersonation()` | `-> Option<Impersonation>` | The session's impersonation |
 | `Impersonation` | `impersonator_id, user_id, user, organization_id, organization` | Views and Inertia pages get it as `impersonation` |
 | `organization::impersonation` | view | The banner, with a form that leaves |
-| `Audit` | `#[model]`, scoped: `id, organization_id, action, actor_id, target_id, details, ip, created_at` | The `organization_audit` table; `organization.audit()` queries it |
+| `Audit` | `#[model]`, central: `id, organization_id, action, actor_id, target_id, details, ip, created_at` | The `organization_audit` table; `organization.audit()` queries it |
 
 ## Policies
 
@@ -208,6 +211,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `organization:list [--trashed]` | List organizations with owner, member count and status |
 | `organization:purge` | Purge organizations trashed longer ago than `ORGANIZATION_PURGE_AFTER_DAYS`; scheduled daily |
 | `organization:verify-domains` | Check every custom domain's TXT record again; scheduled daily |
+| `organization:migrate [--organization <slug>]` | Create and migrate each organization's own database, with `DatabasePerOrganization` |
 
 ## Error
 

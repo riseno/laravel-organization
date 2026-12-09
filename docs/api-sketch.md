@@ -370,3 +370,38 @@ transaction is the one place a package can pin a connection and scope a setting 
 `SET LOCAL` ends with the transaction, so a connection returns to the pool without a tenant. The
 policy lets every row through when no tenant is set, so commands, jobs, migrations and the purge
 work as before, and the guard stays the first line. Upstream hook proposal in the README.
+
+## A database for each organization
+
+```rust
+laravel::db::migrations!(fn tenant_migrations = "database/tenant");
+
+providers.add(OrganizationServiceProvider::<User>::new().isolation(
+    DatabasePerOrganization::new().migrations(tenant_migrations()),
+));
+// optional: .database(|organization| format!("acme_{}", organization.id))
+
+laravel_organization::central(|| async { User::find(id).await }).await?;   // the central database, from a tenant's code
+```
+
+```shell
+laravel organization:migrate [--organization acme]   # each organization's database: created if missing, migrated
+```
+
+An organization's database, `{database}_{id}` on the default connection's server, is created and
+migrated when the organization is, and dropped when it's purged. Requests behind
+`IdentifyOrganization` and `execute` run with it as their default connection, registered at
+runtime as `organization_{id}`. It holds the application's scoped models' tables; the central
+database keeps users, the package's tables (projects too) and the framework's, and the package's
+own queries go there. The guard is off, since each database has one organization's rows.
+
+Changed while writing it: projects stay central. A model remembers the connection it was read
+from, and its relations follow it, so `create!(acme.projects() { .. })` from a central `acme`
+goes to the central database whatever the default; projects there keep that working.
+`Domain` and `Audit` became plain models for the same reason: the domain resolver reads them
+before any organization is current.
+
+`Isolation` gains `create_database`, `migrate` and `drop_database`, which `SharedDatabase` leaves
+empty, and `connection` becomes async. The framework adds connections at runtime
+(`DatabaseManager::add_connection`), so connections needn't be named in config; what it lacks is a
+way to keep a model on the central connection while the default is a tenant's.

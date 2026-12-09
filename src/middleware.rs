@@ -5,7 +5,6 @@ use tracing::Instrument;
 use crate::service_provider::tenancy;
 use crate::{
     Domain, Error, Organization, OrganizationConfig, Project, Resolver, current, membership,
-    without_organization_scope,
 };
 
 /// The session key that keeps the organization the user switched to.
@@ -129,14 +128,10 @@ async fn find(
                 if host == domain || host.ends_with(&format!(".{domain}")) {
                     continue;
                 }
-                let verified = without_organization_scope(
-                    Domain::query()
-                        .filter(
-                            Domain::domain.eq(host.as_str()) & Domain::verified_at.is_not_null(),
-                        )
-                        .first(),
-                )
-                .await?;
+                let verified = Domain::query()
+                    .filter(Domain::domain.eq(host.as_str()) & Domain::verified_at.is_not_null())
+                    .first()
+                    .await?;
                 let Some(verified) = verified else {
                     continue;
                 };

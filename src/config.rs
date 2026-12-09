@@ -51,6 +51,11 @@ pub struct OrganizationConfig {
     /// daily `organization:purge` [purges](crate::Organization::purge) it: 30.
     #[env("ORGANIZATION_PURGE_AFTER_DAYS", default = 30)]
     pub purge_after_days: u32,
+    /// Whether each organization has a database of its own, which the provider sets from its
+    /// [`Isolation`](crate::Isolation).
+    #[doc(hidden)]
+    #[section(default = false)]
+    pub own_databases: bool,
     /// Every role, highest first. Set it with
     /// [`OrganizationServiceProvider::roles`](crate::OrganizationServiceProvider::roles).
     #[section(default = Role::DEFAULT.to_vec())]

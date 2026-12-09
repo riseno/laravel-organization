@@ -6,8 +6,9 @@ use serde_json::{Map, Value};
 use crate::membership::Membership;
 use crate::scope::{Level, ScopedTable};
 use crate::{
-    Invitation, Organization, OrganizationConfig, OrganizationExported, OrganizationPurged,
-    OrganizationSuspended, OrganizationUnsuspended, Project, without_organization_scope,
+    Audit, Domain, Invitation, Organization, OrganizationExported, OrganizationPurged,
+    OrganizationSuspended, OrganizationUnsuspended, central, isolation, service_provider,
+    without_organization_scope,
 };
 
 impl Organization {
@@ -21,8 +22,10 @@ impl Organization {
     /// # Ok(()) }
     /// ```
     pub async fn suspend(&mut self) -> laravel::Result<()> {
-        update!(self {
-            suspended_at: laravel::now()
+        central(|| {
+            update!(self {
+                suspended_at: laravel::now()
+            })
         })
         .await?;
         OrganizationSuspended {
@@ -40,8 +43,10 @@ impl Organization {
     /// # Ok(()) }
     /// ```
     pub async fn unsuspend(&mut self) -> laravel::Result<()> {
-        update!(self {
-            suspended_at: None::<Timestamp>
+        central(|| {
+            update!(self {
+                suspended_at: None::<Timestamp>
+            })
         })
         .await?;
         OrganizationUnsuspended {
@@ -81,8 +86,15 @@ impl Organization {
     /// The first error that isn't a foreign key's, or the one that still stops a table after the
     /// others went. What was deleted stays deleted, and purging again picks up the rest.
     pub async fn purge(self) -> laravel::Result<()> {
+        let isolation = &service_provider::tenancy().await?.isolation;
+        if !isolation.scopes_rows() {
+            // Its own database has every scoped row...
+            isolation.drop_database(&self).await?;
+            central(|| self.clone().delete()).await?;
+            return OrganizationPurged { organization: self }.dispatch().await;
+        }
         without_organization_scope(async {
-            let mut tables = scoped_tables();
+            let mut tables = scoped_tables().await?;
             // Rows of a project model point at projects, which are an organization model's...
             tables.sort_by_key(|table| table.level == Level::Organization);
             while !tables.is_empty() {
@@ -111,8 +123,9 @@ impl Organization {
         OrganizationPurged { organization: self }.dispatch().await
     }
 
-    /// Every row of the organization as JSON, keyed by table: the organization, its memberships
-    /// and invitations, and each scoped model's rows, as the model serializes them. Await it, or
+    /// Every row of the organization as JSON, keyed by table: the organization, its memberships,
+    /// invitations, domains and audit log, and each scoped model's rows, as the model serializes
+    /// them. Await it, or
     /// [`store`](Export::store) it on a [`disk`](Export::disk) too:
     ///
     /// ```no_run
@@ -132,17 +145,32 @@ impl Organization {
     }
 }
 
-/// The scoped models' tables that exist: projects' and project models' only with projects on.
-fn scoped_tables() -> Vec<&'static ScopedTable> {
-    let projects = laravel::config().section::<OrganizationConfig>().projects;
-    inventory::iter::<ScopedTable>
-        .into_iter()
-        .filter(|table| {
-            projects
-                || (table.level == Level::Organization
-                    && table.table != <Project as laravel::model::Model>::META.table)
-        })
-        .collect()
+/// The scoped models' tables on the default connection, which is the organization's own when it
+/// has a database of its own: without projects, there are none of theirs.
+async fn scoped_tables() -> laravel::Result<Vec<&'static ScopedTable>> {
+    let connection = laravel::db::default_connection()?;
+    let mut tables = Vec::new();
+    for table in inventory::iter::<ScopedTable> {
+        if connection.schema().has_table(table.table).await? {
+            tables.push(table);
+        }
+    }
+    Ok(tables)
+}
+
+/// Adds the organization's rows of each scoped model's table on the default connection to
+/// `export`.
+async fn export_scoped(
+    organization_id: i64,
+    export: &mut Map<String, Value>,
+) -> laravel::Result<()> {
+    without_organization_scope(async {
+        for table in scoped_tables().await? {
+            export.insert(table.table.into(), (table.export)(organization_id).await?);
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// An organization's export, which [`Organization::export`] starts. Await it for the JSON;
@@ -198,25 +226,41 @@ impl Export {
         let id = organization.id;
         let mut export = Map::new();
         export.insert("organization".into(), serde_json::to_value(&organization)?);
-        let memberships = Membership::query()
-            .filter(Membership::organization_id.eq(id))
-            .order_by(Membership::id)
-            .get()
-            .await?;
-        export.insert("memberships".into(), serde_json::to_value(memberships)?);
-        let invitations = organization
-            .invitations()
-            .order_by(Invitation::id)
-            .get()
-            .await?;
-        export.insert("invitations".into(), serde_json::to_value(invitations)?);
-        without_organization_scope(async {
-            for table in scoped_tables() {
-                export.insert(table.table.into(), (table.export)(id).await?);
-            }
+        central(|| async {
+            let memberships = Membership::query()
+                .filter(Membership::organization_id.eq(id))
+                .order_by(Membership::id)
+                .get()
+                .await?;
+            export.insert("memberships".into(), serde_json::to_value(memberships)?);
+            let invitations = Invitation::query()
+                .filter(Invitation::organization_id.eq(id))
+                .order_by(Invitation::id)
+                .get()
+                .await?;
+            export.insert("invitations".into(), serde_json::to_value(invitations)?);
+            let domains = Domain::query()
+                .filter(Domain::organization_id.eq(id))
+                .order_by(Domain::id)
+                .get()
+                .await?;
+            export.insert(
+                "organization_domains".into(),
+                serde_json::to_value(domains)?,
+            );
+            let audit = Audit::query()
+                .filter(Audit::organization_id.eq(id))
+                .order_by(Audit::id)
+                .get()
+                .await?;
+            export.insert("organization_audit".into(), serde_json::to_value(audit)?);
             Ok::<_, laravel::Error>(())
         })
         .await?;
+        // The projects are central, and the application's scoped models are on the organization's
+        // own database, when it has one...
+        central(|| export_scoped(id, &mut export)).await?;
+        isolation::within(&organization, export_scoped(id, &mut export)).await?;
         let export = Value::Object(export);
 
         let path = match (path, &disk) {

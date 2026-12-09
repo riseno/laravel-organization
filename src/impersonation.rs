@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::user::text_column;
 use crate::{
     Error, HasOrganizations, ImpersonationStarted, ImpersonationStopped, Organization,
-    OrganizationPolicy, middleware,
+    OrganizationPolicy, central, middleware,
 };
 
 /// The session key that keeps an impersonation.
@@ -149,15 +149,18 @@ impl<U: HasOrganizations + Authenticatable> Impersonate<U> for Auth<U> {
         let session = middleware::session().ok_or(Error::NoSession)?;
         let impersonation = impersonation().ok_or(Error::NotImpersonating)?;
         // `HasOrganizations` users are models keyed by `i64`, so the admin is found by key...
-        let admin = laravel::model::__query::<U>()
-            .filter(U::META.key.eq(impersonation.impersonator_id))
-            .first()
-            .await?
-            .ok_or(Error::NotImpersonating)?;
+        let admin = central(|| {
+            laravel::model::__query::<U>()
+                .filter(U::META.key.eq(impersonation.impersonator_id))
+                .first()
+        })
+        .await?
+        .ok_or(Error::NotImpersonating)?;
         session.forget(SESSION_KEY);
         self.login(&admin).await?;
         ImpersonationStopped {
-            organization: Organization::find_or_fail(impersonation.organization_id).await?,
+            organization: central(|| Organization::find_or_fail(impersonation.organization_id))
+                .await?,
             impersonator_id: impersonation.impersonator_id,
             user_id: impersonation.user_id,
         }

@@ -9,7 +9,7 @@ use crate::invitation::{PendingInvitation, PendingInviteLink};
 use crate::membership::Membership;
 use crate::{
     Audit, Error, HasOrganizations, Invitation, OrganizationRestored, OrganizationTrashed,
-    OwnershipTransferred, Plan, Project, Role, Tenant, current, role, service_provider,
+    OwnershipTransferred, Plan, Project, Role, Tenant, central, current, role, service_provider,
 };
 
 /// The top level of the tenancy: a company or team that owns projects and has members.
@@ -87,7 +87,9 @@ impl Hooks for Organization {
     async fn creating(organization: &mut Draft<Self>) -> laravel::Result<()> {
         if organization.get(Self::slug).is_none() {
             let name = organization.get(Self::name).cloned().unwrap_or_default();
-            let slug = unique_slug(&name, |slug| Self::query().filter(Self::slug.eq(slug))).await?;
+            let slug =
+                central(|| unique_slug(&name, |slug| Self::query().filter(Self::slug.eq(slug))))
+                    .await?;
             organization.set(Self::slug, slug);
         }
         Ok(())
@@ -157,7 +159,8 @@ impl Organization {
     pub async fn execute<F: IntoFuture>(&self, work: impl FnOnce() -> F) -> F::Output {
         let _restore = current::Restore::capture();
         self.make_current();
-        crate::isolation::within(self, work().into_future())
+        // Built inside, so its queries resolve their connection there...
+        crate::isolation::within(self, async { work().await })
             .instrument(current::span(self, None))
             .await
     }
@@ -203,8 +206,10 @@ impl Organization {
     /// # Ok(()) }
     /// ```
     pub async fn trash(&mut self) -> laravel::Result<()> {
-        update!(self {
-            deleted_at: laravel::now()
+        central(|| {
+            update!(self {
+                deleted_at: laravel::now()
+            })
         })
         .await?;
         OrganizationTrashed {
@@ -222,8 +227,10 @@ impl Organization {
     /// # Ok(()) }
     /// ```
     pub async fn restore(&mut self) -> laravel::Result<()> {
-        update!(self {
-            deleted_at: None::<Timestamp>
+        central(|| {
+            update!(self {
+                deleted_at: None::<Timestamp>
+            })
         })
         .await?;
         OrganizationRestored {
@@ -266,14 +273,16 @@ impl Organization {
             .unwrap_or(Role::Admin);
 
         let organization = self;
-        laravel::db::transaction(async |_| {
-            update!(organization { owner_id: to }).await?;
-            update!(row {
-                user_id: from,
-                role: below_owner
+        central(|| {
+            laravel::db::transaction(async |_| {
+                update!(organization { owner_id: to }).await?;
+                update!(row {
+                    user_id: from,
+                    role: below_owner
+                })
+                .await?;
+                Ok(())
             })
-            .await?;
-            Ok(())
         })
         .await?;
         OwnershipTransferred {

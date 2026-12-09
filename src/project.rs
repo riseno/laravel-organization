@@ -8,7 +8,7 @@ use crate::membership::Membership;
 use crate::organization::unique_slug;
 use crate::{
     Error, Organization, OrganizationConfig, ProjectRestored, ProjectTrashed, Tenant,
-    belongs_to_organization, current, hooks,
+    belongs_to_organization, central, current, hooks,
 };
 
 /// The second level of the tenancy: a project of an organization, whose members it inherits.
@@ -30,7 +30,7 @@ use crate::{
 /// current organization's projects, and `Project::all()` fails with
 /// [`UnscopedQuery`](crate::Error::UnscopedQuery). It has [settings](crate::HasSettings) and
 /// [feature flags](laravel::feature::HasFeatures) of its own, as an organization does.
-#[belongs_to_organization]
+#[belongs_to_organization(central)]
 #[model(route_key = "slug", hooks)]
 #[derive(Deserialize)]
 pub struct Project {
@@ -69,16 +69,18 @@ impl Hooks for Project {
             .get(Self::organization_id)
             .expect("`hooks::creating` fills in the organization");
 
-        let organization = Organization::find_or_fail(organization_id).await?;
+        let organization = central(|| Organization::find_or_fail(organization_id)).await?;
         check_limit(&organization).await?;
         if project.get(Self::owner_id).is_none() {
             project.set(Self::owner_id, organization.owner_id);
         }
         if project.get(Self::slug).is_none() {
             let name = project.get(Self::name).cloned().unwrap_or_default();
-            let slug = unique_slug(&name, |slug| {
-                Self::query()
-                    .filter(Self::organization_id.eq(organization_id) & Self::slug.eq(slug))
+            let slug = central(|| {
+                unique_slug(&name, |slug| {
+                    Self::query()
+                        .filter(Self::organization_id.eq(organization_id) & Self::slug.eq(slug))
+                })
             })
             .await?;
             project.set(Self::slug, slug);
@@ -92,10 +94,12 @@ impl Hooks for Project {
 
     async fn deleting(&self) -> laravel::Result<()> {
         hooks::deleting(self)?;
-        Membership::query()
-            .filter(Membership::level.eq(Self::LEVEL) & Membership::tenant_id.eq(self.id))
-            .delete()
-            .await?;
+        central(|| {
+            Membership::query()
+                .filter(Membership::level.eq(Self::LEVEL) & Membership::tenant_id.eq(self.id))
+                .delete()
+        })
+        .await?;
         Ok(())
     }
 }
@@ -135,12 +139,12 @@ impl Project {
         &self,
         work: impl FnOnce() -> F,
     ) -> laravel::Result<F::Output> {
-        let organization = Organization::find_or_fail(self.organization_id).await?;
+        let organization = central(|| Organization::find_or_fail(self.organization_id)).await?;
         let _restore = current::Restore::capture();
         organization.make_current();
         current::set_project(Some(self));
         Ok(
-            crate::isolation::within(&organization, work().into_future())
+            crate::isolation::within(&organization, async { work().await })
                 .instrument(current::span(&organization, Some(self)))
                 .await,
         )
@@ -167,8 +171,10 @@ impl Project {
     /// # Ok(()) }
     /// ```
     pub async fn trash(&mut self) -> laravel::Result<()> {
-        update!(self {
-            deleted_at: laravel::now()
+        central(|| {
+            update!(self {
+                deleted_at: laravel::now()
+            })
         })
         .await?;
         ProjectTrashed {
@@ -191,10 +197,13 @@ impl Project {
     /// [`PlanLimitReached`](crate::Error::PlanLimitReached) when the plan's `projects` are taken.
     pub async fn restore(&mut self) -> laravel::Result<()> {
         if self.trashed() {
-            check_limit(&Organization::find_or_fail(self.organization_id).await?).await?;
+            check_limit(&central(|| Organization::find_or_fail(self.organization_id)).await?)
+                .await?;
         }
-        update!(self {
-            deleted_at: None::<Timestamp>
+        central(|| {
+            update!(self {
+                deleted_at: None::<Timestamp>
+            })
         })
         .await?;
         ProjectRestored {
@@ -220,10 +229,12 @@ async fn check_limit(organization: &Organization) -> laravel::Result<()> {
     if plan.limit("projects").is_none() {
         return Ok(());
     }
-    let projects = Project::query()
-        .filter(Project::organization_id.eq(organization.id) & Project::deleted_at.is_null())
-        .count()
-        .await?;
+    let projects = central(|| {
+        Project::query()
+            .filter(Project::organization_id.eq(organization.id) & Project::deleted_at.is_null())
+            .count()
+    })
+    .await?;
     plan.authorize("projects", projects + 1)
 }
 

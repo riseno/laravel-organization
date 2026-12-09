@@ -3,8 +3,7 @@ use laravel::model::update;
 
 use crate::membership::{self, Member};
 use crate::{
-    Domain, Error, HasOrganizations, MemberJoined, Organization, Role, service_provider,
-    without_organization_scope,
+    Domain, Error, HasOrganizations, MemberJoined, Organization, Role, central, service_provider,
 };
 
 impl Organization {
@@ -45,10 +44,12 @@ impl Organization {
     /// [`Error::DomainNotFound`] when the organization hasn't added the domain.
     pub async fn stop_auto_join(&self, domain: &str) -> laravel::Result<()> {
         let mut domain = self.domains().find_or_fail(domain).await?;
-        without_organization_scope(update!(domain {
-            auto_join_role: None::<Role>,
-            auto_join_at_signup: false
-        }))
+        central(|| {
+            update!(domain {
+                auto_join_role: None::<Role>,
+                auto_join_at_signup: false
+            })
+        })
         .await
     }
 }
@@ -113,10 +114,12 @@ impl AutoJoin {
             .into());
         }
         let at_signup = self.at_signup;
-        without_organization_scope(update!(domain {
-            auto_join_role: Some(role),
-            auto_join_at_signup: at_signup
-        }))
+        central(|| {
+            update!(domain {
+                auto_join_role: Some(role),
+                auto_join_at_signup: at_signup
+            })
+        })
         .await?;
         Ok(domain)
     }
@@ -143,23 +146,25 @@ pub(crate) fn verified_domain<U: HasOrganizations>(user: &U) -> Option<String> {
 
 /// The verified domain users at `domain` join by, and its organization's, if they're active.
 pub(crate) async fn joinable(domain: &str) -> laravel::Result<Option<(Domain, Organization)>> {
-    let found = without_organization_scope(
+    let found = central(|| {
         Domain::query()
             .filter(
                 Domain::domain.eq(domain)
                     & Domain::verified_at.is_not_null()
                     & Domain::auto_join_role.is_not_null(),
             )
-            .first(),
-    )
+            .first()
+    })
     .await?;
     let Some(found) = found else {
         return Ok(None);
     };
-    let organization = Organization::query()
-        .filter(Organization::id.eq(found.organization_id) & Organization::deleted_at.is_null())
-        .first()
-        .await?;
+    let organization = central(|| {
+        Organization::query()
+            .filter(Organization::id.eq(found.organization_id) & Organization::deleted_at.is_null())
+            .first()
+    })
+    .await?;
     Ok(organization
         .filter(|organization| !organization.suspended())
         .map(|organization| (found, organization)))

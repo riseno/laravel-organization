@@ -10,7 +10,7 @@ use subtle::ConstantTimeEq;
 use crate::membership::{self, Member};
 use crate::{
     Error, HasOrganizations, InvitationDeclined, InvitationRevoked, MemberInvited, MemberJoined,
-    Organization, OrganizationConfig, Role, service_provider,
+    Organization, OrganizationConfig, Role, central, service_provider,
 };
 
 /// An invitation to an organization: by email for one address, or a link for whoever holds it.
@@ -82,7 +82,7 @@ impl Invitation {
     /// ```
     pub async fn find_by_token(token: &str) -> laravel::Result<Option<Self>> {
         let hash = hash(token);
-        let found = Self::first_where(Self::token_hash.eq(&hash)).await?;
+        let found = central(|| Self::first_where(Self::token_hash.eq(&hash))).await?;
         Ok(found.filter(|invitation| {
             bool::from(invitation.token_hash.as_bytes().ct_eq(hash.as_bytes()))
         }))
@@ -163,13 +163,13 @@ impl Invitation {
                 .into());
             }
         }
-        let organization = Organization::find_or_fail(self.organization_id).await?;
+        let organization = central(|| Organization::find_or_fail(self.organization_id)).await?;
         if organization.trashed() {
             return Err(Error::InvitationClosed("revoked").into());
         }
         let (row, invitation) = service_provider::one_join_at_a_time(&organization, || async {
             // Read again under the lock: another accept of an email invitation may have used it...
-            let mut invitation = Self::find_or_fail(self.id).await?;
+            let mut invitation = central(|| Self::find_or_fail(self.id)).await?;
             invitation.check_open()?;
             if user.is_member_of(&organization).await? {
                 return Err(Error::AlreadyAMember {
@@ -178,17 +178,19 @@ impl Invitation {
                 .into());
             }
             service_provider::check_seats(&organization, 1).await?;
-            let row = laravel::db::transaction(async |_| {
-                let row = membership::join(&organization, user.__id(), self.role).await?;
-                if invitation.is_link() {
-                    update!(invitation { uses += 1 }).await?;
-                } else {
-                    update!(invitation {
-                        accepted_at: laravel::now()
-                    })
-                    .await?;
-                }
-                Ok(row)
+            let row = central(|| {
+                laravel::db::transaction(async |_| {
+                    let row = membership::join(&organization, user.__id(), self.role).await?;
+                    if invitation.is_link() {
+                        update!(invitation { uses += 1 }).await?;
+                    } else {
+                        update!(invitation {
+                            accepted_at: laravel::now()
+                        })
+                        .await?;
+                    }
+                    Ok(row)
+                })
             })
             .await?;
             Ok((row, invitation))
@@ -228,8 +230,10 @@ impl Invitation {
             return Err(Error::LinkCannotBeDeclined.into());
         }
         self.check_open()?;
-        update!(self {
-            declined_at: laravel::now()
+        central(|| {
+            update!(self {
+                declined_at: laravel::now()
+            })
         })
         .await?;
         InvitationDeclined {
@@ -255,8 +259,10 @@ impl Invitation {
         if let Some(closed) = self.closed() {
             return Err(Error::InvitationClosed(closed).into());
         }
-        update!(self {
-            revoked_at: laravel::now()
+        central(|| {
+            update!(self {
+                revoked_at: laravel::now()
+            })
         })
         .await?;
         InvitationRevoked {
@@ -326,13 +332,15 @@ impl Options {
             )?,
         };
         let plain_text_token = laravel::str::random(40);
-        let invitation = create!(Invitation {
-            organization_id: self.organization.id,
-            email,
-            role,
-            token_hash: hash(&plain_text_token),
-            invited_by: self.invited_by,
-            expires_at: expires_at.timestamp(),
+        let invitation = central(|| {
+            create!(Invitation {
+                organization_id: self.organization.id,
+                email,
+                role,
+                token_hash: hash(&plain_text_token),
+                invited_by: self.invited_by,
+                expires_at: expires_at.timestamp(),
+            })
         })
         .await?;
         MemberInvited {
@@ -519,7 +527,7 @@ impl PendingInvitation {
             .await
         {
             // So that sending again doesn't find it pending...
-            invitation.invitation.clone().delete_quietly().await?;
+            central(|| invitation.invitation.clone().delete_quietly()).await?;
             return Err(error);
         }
         Ok(invitation)
@@ -536,11 +544,13 @@ impl PendingInvitation {
             }
             .into());
         }
-        let pending = organization
-            .invitations()
-            .filter(Invitation::is_pending() & Invitation::email.is_not_null())
-            .get()
-            .await?;
+        let pending = central(|| {
+            organization
+                .invitations()
+                .filter(Invitation::is_pending() & Invitation::email.is_not_null())
+                .get()
+        })
+        .await?;
         if pending
             .iter()
             .any(|invitation| invitation.email.as_deref() == Some(&self.email))

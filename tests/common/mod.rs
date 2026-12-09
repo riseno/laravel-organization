@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 laravel::db::migrations!(fn migrations = "tests/migrations");
 laravel::db::migrations!(fn project_migrations = "tests/project-migrations");
+laravel::db::migrations!(pub fn tenant_migrations = "tests/tenant-migrations");
 
 #[model]
 #[derive(Authenticatable)]
@@ -61,6 +62,17 @@ pub struct Invoice {
     pub number: String,
     #[default]
     pub paid: bool,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// A note, only in an organization's own database, with `DatabasePerOrganization`.
+#[belongs_to_organization]
+#[model]
+pub struct Note {
+    pub id: i64,
+    pub organization_id: i64,
+    pub body: String,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
@@ -118,6 +130,12 @@ pub fn configure() -> ApplicationBuilder {
 
 pub fn configure_with(provider: OrganizationServiceProvider<User>) -> ApplicationBuilder {
     base(provider).with_migrations(project_migrations())
+}
+
+/// The app with a provider whose `DatabasePerOrganization` puts the scoped models' tables in each
+/// organization's database, so the central one gets no project models' tables.
+pub fn per_organization(provider: OrganizationServiceProvider<User>) -> ApplicationBuilder {
+    base(provider)
 }
 
 /// The app with `ORGANIZATION_PROJECTS=false`, without the tables of project models.
@@ -192,6 +210,7 @@ fn routes(route: &mut Router) {
             route.get("/current", current_organization);
             route.get("/view", whoami_view);
             route.get("/log-context", log_context);
+            route.get("/notes", notes);
             route.get("/rls/setting", rls_setting);
             route.get("/rls/invoices", rls_invoices);
             route.post("/impersonate/{member}", impersonate);
@@ -270,6 +289,13 @@ pub async fn rls_invoices() -> laravel::Result<Json<Vec<String>>> {
     .await;
     laravel::db::query!("reset role").statement().await?;
     Ok(Json(numbers?))
+}
+
+/// The current organization's notes.
+pub async fn notes() -> laravel::Result<Json<Vec<String>>> {
+    Ok(Json(
+        Note::scoped().order_by(Note::id).pluck(Note::body).await?,
+    ))
 }
 
 /// The organization the request's log lines carry.

@@ -7,8 +7,8 @@ use laravel::http::middleware::PreventRequestForgery;
 use laravel::model::{self, create, model};
 use laravel::prelude::*;
 use laravel::time::Timestamp;
-use laravel_organization::OrganizationServiceProvider;
 use laravel_organization::prelude::*;
+use laravel_organization::{OrganizationServiceProvider, Plan};
 use serde_json::{Value, json};
 
 laravel::db::migrations!(pub fn migrations = "examples/organization-demo/migrations");
@@ -24,7 +24,11 @@ pub fn configure() -> ApplicationBuilder {
             ("ORGANIZATION_INVITATION_URL", "/invitations/{token}"),
         ])
         .with_providers(|providers| {
-            providers.add(OrganizationServiceProvider::<User>::new());
+            // Every organization is on the free plan: three members and one project...
+            providers.add(
+                OrganizationServiceProvider::<User>::new()
+                    .plans([Plan::new("free").seats(3).max("projects", 1)]),
+            );
         })
         .with_migrations(migrations())
         .with_auth(|auth, _| {
@@ -194,10 +198,11 @@ pub async fn notes() -> laravel::Result<Json<Vec<Note>>> {
     Ok(Json(Note::scoped().order_by(Note::id).get().await?))
 }
 
+/// A note's text is unique within its organization, and only there.
 #[laravel::input]
 #[validate(anyone)]
 pub struct NewNote {
-    #[validate(required)]
+    #[validate(required, unique(Note::body, filter = Note::tenant_scope()))]
     pub body: String,
 }
 

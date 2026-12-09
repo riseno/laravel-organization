@@ -108,7 +108,7 @@ pub use impersonation::{Impersonate, Impersonation, impersonation, leave_imperso
 pub use invitation::{
     Invitation, InvitationMail, NewInvitation, PendingInvitation, PendingInviteLink,
 };
-pub use isolation::{Isolation, SharedDatabase};
+pub use isolation::{DatabasePerOrganization, Isolation, SharedDatabase, central};
 pub use lifecycle::Export;
 pub use membership::Member;
 pub use middleware::IdentifyOrganization;
@@ -214,5 +214,6 @@ pub mod prelude {
 pub mod __private {
     pub use inventory;
 
+    pub use crate::isolation::central_name;
     pub use crate::scope::{Level, ScopedTable, TenantColumn, export, purge};
 }

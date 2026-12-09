@@ -47,8 +47,11 @@ pub fn belongs_to_project(args: TokenStream, item: TokenStream) -> TokenStream {
 
 fn expand(args: TokenStream, item: ItemStruct, level: Level) -> TokenStream {
     let args = TokenStream2::from(args);
-    let result = if args.is_empty() {
-        scope(item, level)
+    // `central`, which only laravel-organization's own `Project` takes, keeps the model on the
+    // application's connection when an organization has a database of its own...
+    let central = args.to_string() == "central";
+    let result = if args.is_empty() || central {
+        scope(item, level, central)
     } else {
         Err(syn::Error::new_spanned(
             args,
@@ -58,7 +61,7 @@ fn expand(args: TokenStream, item: ItemStruct, level: Level) -> TokenStream {
     result.unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
-fn scope(mut item: ItemStruct, level: Level) -> syn::Result<TokenStream2> {
+fn scope(mut item: ItemStruct, level: Level, central: bool) -> syn::Result<TokenStream2> {
     let name = item.ident.clone();
     let attribute = level.attribute();
     let column = level.column();
@@ -126,6 +129,11 @@ fn scope(mut item: ItemStruct, level: Level) -> syn::Result<TokenStream2> {
         }
     });
     let model_name = name.to_string();
+    let query = if central {
+        quote!(Self::query().connection(::laravel_organization::__private::central_name()))
+    } else {
+        quote!(Self::query())
+    };
 
     Ok(quote! {
         #item
@@ -138,7 +146,7 @@ fn scope(mut item: ItemStruct, level: Level) -> syn::Result<TokenStream2> {
                 };
 
             fn __query() -> ::laravel::db::Builder<Self> {
-                Self::query()
+                #query
             }
         }
 

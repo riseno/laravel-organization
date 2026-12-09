@@ -13,7 +13,9 @@ use laravel::http::Request;
 use laravel::model::{Created, Deleted, Updated, create};
 use serde_json::json;
 
-use crate::console::{CreateOrganization, ListOrganizations, PurgeOrganizations, VerifyDomains};
+use crate::console::{
+    CreateOrganization, ListOrganizations, MigrateOrganizations, PurgeOrganizations, VerifyDomains,
+};
 use crate::membership::Membership;
 use crate::middleware::RememberSession;
 use crate::plan::PlanProvider;
@@ -22,7 +24,7 @@ use crate::{
     Dns, Error, HasOrganizations, ImpersonationStarted, ImpersonationStopped, Isolation,
     MemberRemoved, Organization, OrganizationConfig, OrganizationCreated, OwnershipTransferred,
     Project, ProjectCreated, Role, RoleChanged, SharedDatabase, SystemDns, Tenant, Unlimited,
-    audit, auto_join, role, scope,
+    audit, auto_join, central, role, scope,
 };
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -112,14 +114,19 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
         self
     }
 
-    /// How organizations' data is kept apart: [`SharedDatabase`] by default, the only mode so far.
+    /// How organizations' data is kept apart: [`SharedDatabase`] by default, or
+    /// [`DatabasePerOrganization`](crate::DatabasePerOrganization).
     ///
     /// ```no_run
     /// # use laravel::model::model;
     /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
     /// # impl laravel_organization::HasOrganizations for User {}
-    /// let provider = laravel_organization::OrganizationServiceProvider::<User>::new()
-    ///     .isolation(laravel_organization::SharedDatabase);
+    /// // laravel::db::migrations!(fn tenant_migrations = "database/tenant");
+    /// # laravel::db::migrations!(fn tenant_migrations = "tests/tenant-migrations");
+    ///
+    /// let provider = laravel_organization::OrganizationServiceProvider::<User>::new().isolation(
+    ///     laravel_organization::DatabasePerOrganization::new().migrations(tenant_migrations()),
+    /// );
     /// ```
     #[must_use]
     pub fn isolation(mut self, isolation: impl Isolation) -> Self {
@@ -175,6 +182,7 @@ impl<U: HasOrganizations + Authenticatable> Default for OrganizationServiceProvi
 impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServiceProvider<U> {
     fn config(&self, config: &mut Config, env: &Env) {
         config.discover(env!("CARGO_CRATE_NAME"), env);
+        config.section_mut::<OrganizationConfig>().own_databases = !self.isolation.scopes_rows();
         if let Some(roles) = &self.roles {
             config
                 .section_mut::<OrganizationConfig>()
@@ -206,6 +214,7 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
             .add::<CreateOrganization>()
             .add::<ListOrganizations>()
             .add::<PurgeOrganizations>()
+            .add::<MigrateOrganizations>()
             .add::<VerifyDomains>();
         let schedule = app.schedule();
         schedule
@@ -219,6 +228,9 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
 
         let events = app.events();
         events.listen(async |event: Event<Created<Organization>>| {
+            let isolation = &tenancy().await?.isolation;
+            isolation.create_database(&event.model).await?;
+            isolation.migrate(&event.model).await?;
             OrganizationCreated {
                 organization: event.model.clone(),
             }
@@ -292,11 +304,13 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
             .await
         });
         events.listen(async |event: Event<Deleted<U>>| {
-            Membership::query()
-                .filter(Membership::user_id.eq(event.model.__id()))
-                .delete()
-                .await
-                .map(drop)
+            central(|| {
+                Membership::query()
+                    .filter(Membership::user_id.eq(event.model.__id()))
+                    .delete()
+            })
+            .await
+            .map(drop)
         });
         if personal {
             events.listen(async |event: Event<Created<U>>| create_personal(&event.model).await);
@@ -316,6 +330,9 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
 
     async fn boot(&self, _app: &Container) -> laravel::Result<()> {
         role::check(&laravel::config().section::<OrganizationConfig>().roles)
+            .map_err(|message| laravel::abort_with(500, message))?;
+        self.isolation
+            .check()
             .map_err(|message| laravel::abort_with(500, message))?;
         if self.isolation.scopes_rows() {
             db::manager().before_executing(scope::guard);
@@ -393,7 +410,8 @@ impl Users {
 }
 
 pub(crate) async fn user_by_email(email: &str) -> laravel::Result<Option<i64>> {
-    (tenancy().await?.users.find_by_email)(email.trim().to_lowercase()).await
+    let find_by_email = tenancy().await?.users.find_by_email;
+    central(|| find_by_email(email.trim().to_lowercase())).await
 }
 
 /// Runs `work`, which checks and takes the organization's seats, while no other `work` for the
@@ -418,13 +436,15 @@ pub(crate) async fn check_seats(organization: &Organization, joining: u64) -> la
     let Some(seats) = organization.plan().await?.limit("seats") else {
         return Ok(());
     };
-    let members = Membership::query()
-        .filter(
-            Membership::organization_id.eq(organization.id)
-                & Membership::level.eq(Organization::LEVEL),
-        )
-        .count()
-        .await?
+    let members = central(|| {
+        Membership::query()
+            .filter(
+                Membership::organization_id.eq(organization.id)
+                    & Membership::level.eq(Organization::LEVEL),
+            )
+            .count()
+    })
+    .await?
         + 1;
     if members + joining > seats {
         return Err(Error::SeatLimitReached {

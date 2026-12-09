@@ -8,8 +8,7 @@ use laravel::model::{create, model, update};
 use laravel::time::Timestamp;
 
 use crate::{
-    DomainUnverified, DomainVerified, Error, Organization, Role, belongs_to_organization,
-    service_provider, without_organization_scope,
+    DomainUnverified, DomainVerified, Error, Organization, Role, central, service_provider,
 };
 
 /// The name the TXT record goes under, before the domain.
@@ -30,9 +29,8 @@ const VALUE: &str = "laravel-organization-verification=";
 /// # Ok(()) }
 /// ```
 ///
-/// It's a scoped model, in `organization_domains`, so an organization's export and purge take
-/// its rows.
-#[belongs_to_organization]
+/// It's kept in the central database's `organization_domains`, so the `domain` resolver finds it
+/// before it knows the organization.
 #[model(table = "organization_domains")]
 #[derive(serde::Deserialize)]
 pub struct Domain {
@@ -136,7 +134,7 @@ impl Domain {
             .any(|value| value.trim() == record.value);
         let was = self.verified();
         let domain = self;
-        without_organization_scope(async {
+        central(|| async {
             if found && !was {
                 let taken = Domain::query()
                     .filter(
@@ -168,7 +166,8 @@ impl Domain {
         .await?;
 
         if found != was {
-            let organization = Organization::find_or_fail(domain.organization_id).await?;
+            let organization =
+                central(|| Organization::find_or_fail(domain.organization_id)).await?;
             if found {
                 DomainVerified {
                     organization,
@@ -233,11 +232,13 @@ impl Domains<'_> {
         if let Some(existing) = self.find(&domain).await? {
             return Ok(existing);
         }
-        without_organization_scope(create!(Domain {
-            organization_id: self.0.id,
-            domain,
-            token: laravel::str::random(32).to_lowercase(),
-        }))
+        central(|| {
+            create!(Domain {
+                organization_id: self.0.id,
+                domain,
+                token: laravel::str::random(32).to_lowercase(),
+            })
+        })
         .await
     }
 
@@ -254,10 +255,12 @@ impl Domains<'_> {
     /// [`Error::InvalidDomain`] for something that isn't a domain name.
     pub async fn find(&self, domain: &str) -> laravel::Result<Option<Domain>> {
         let domain = normalize(domain)?;
-        Domain::query()
-            .filter(Domain::organization_id.eq(self.0.id) & Domain::domain.eq(domain))
-            .first()
-            .await
+        central(|| {
+            Domain::query()
+                .filter(Domain::organization_id.eq(self.0.id) & Domain::domain.eq(domain))
+                .first()
+        })
+        .await
     }
 
     /// Every domain of the organization's, oldest first.
@@ -268,11 +271,13 @@ impl Domains<'_> {
     /// # Ok(()) }
     /// ```
     pub async fn all(&self) -> laravel::Result<Vec<Domain>> {
-        Domain::query()
-            .filter(Domain::organization_id.eq(self.0.id))
-            .order_by(Domain::id)
-            .get()
-            .await
+        central(|| {
+            Domain::query()
+                .filter(Domain::organization_id.eq(self.0.id))
+                .order_by(Domain::id)
+                .get()
+        })
+        .await
     }
 
     /// [Verifies](Domain::verify) the organization's domain named `domain`.
@@ -304,7 +309,7 @@ impl Domains<'_> {
     /// [`Error::DomainNotFound`] when the organization hasn't added it.
     pub async fn remove(&self, domain: &str) -> laravel::Result<()> {
         let domain = self.find_or_fail(domain).await?;
-        without_organization_scope(domain.delete()).await
+        central(|| domain.delete()).await
     }
 
     pub(crate) async fn find_or_fail(&self, domain: &str) -> laravel::Result<Domain> {
@@ -458,7 +463,7 @@ impl Dns for FakeDns {
 /// Checks every domain's TXT record again, for `organization:verify-domains`, and returns how
 /// many are verified and how many lookups failed.
 pub(crate) async fn verify_all() -> laravel::Result<(usize, usize)> {
-    let domains = without_organization_scope(Domain::query().order_by(Domain::id).get()).await?;
+    let domains = central(|| Domain::query().order_by(Domain::id).get()).await?;
     let (mut verified, mut failed) = (0, 0);
     for mut domain in domains {
         match domain.verify().await {

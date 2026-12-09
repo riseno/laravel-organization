@@ -3,7 +3,7 @@ use laravel::model::{create, model};
 use laravel::time::Timestamp;
 use serde_json::{Value, json};
 
-use crate::{belongs_to_organization, impersonation, without_organization_scope};
+use crate::{central, impersonation};
 
 const ACTOR: &str = "laravel_organization.actor";
 const IP: &str = "laravel_organization.ip";
@@ -21,9 +21,8 @@ const IP: &str = "laravel_organization.ip";
 /// # Ok(()) }
 /// ```
 ///
-/// It's a scoped model: `Audit::scoped()` reads the current organization's, and an organization's
+/// It's kept in the central database, and an organization's
 /// [export](crate::Organization::export) and [purge](crate::Organization::purge) take its rows.
-#[belongs_to_organization]
 #[model(table = "organization_audit")]
 #[derive(serde::Deserialize)]
 pub struct Audit {
@@ -73,14 +72,16 @@ pub(crate) async fn record(
     {
         details["impersonated_by"] = json!(impersonation.impersonator_id);
     }
-    without_organization_scope(create!(Audit {
-        organization_id,
-        action,
-        actor_id: actor,
-        target_id: target,
-        details: details,
-        ip,
-    }))
+    central(|| {
+        create!(Audit {
+            organization_id,
+            action,
+            actor_id: actor,
+            target_id: target,
+            details: details,
+            ip,
+        })
+    })
     .await
     .map(drop)
 }

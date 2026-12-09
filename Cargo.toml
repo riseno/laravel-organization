@@ -25,6 +25,9 @@ inertia = ["laravel/inertia"]
 
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false }
+# `organization:migrate` runs an organization's migrations on its connection, which only the
+# database crate's `Migrator` does.
+laravel-database = { package = "laravel-rust-database", version = "=0.3.0", default-features = false }
 laravel-organization-macros = { path = "macros", version = "=0.1.0" }
 # `PlanProvider` and `Isolation` are trait objects, which `async fn` in traits can't be yet.
 async-trait = "0.1"
@@ -40,6 +43,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 subtle = "2.6"
+# An organization's database URL is the default connection's with another database.
+url = "2"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt"] }
 tracing = "0.1"

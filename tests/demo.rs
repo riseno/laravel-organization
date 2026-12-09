@@ -1,5 +1,6 @@
 //! The example app, end to end: sign-up with a personal organization, an organization and a
-//! project, an invitation link accepted by a second user, switching, and scoped notes.
+//! project within the plan, an invitation link accepted by a second user, switching, and scoped
+//! notes, unique in their organization.
 
 #[path = "../examples/organization-demo/app.rs"]
 mod app;
@@ -49,12 +50,26 @@ async fn the_demo_walks_through_an_account(app: Application) {
         .assert_ok()
         .assert_json_path("slug", "website");
 
-    // Notes go to the current organization.
+    // The free plan has room for one project...
+    app.post("/projects")
+        .with_cookies_from(&taylor)
+        .json(json!({ "name": "Docs" }))
+        .await
+        .assert_forbidden()
+        .assert_json_path("message", "The free plan allows 1 projects. Remove one, or move the organization to a plan with a higher `projects` limit: `Plan::new(..).max(\"projects\", ..)` in your `PlanProvider`.");
+
+    // Notes go to the current organization, each unique there.
     app.post("/notes")
         .with_cookies_from(&taylor)
         .json(json!({ "body": "Acme's plan" }))
         .await
         .assert_ok();
+    app.post("/notes")
+        .with_cookies_from(&taylor)
+        .json(json!({ "body": "Acme's plan" }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["body"]);
 
     // Taylor makes an invitation link, and Dana, signed up separately, accepts it.
     let link: Value = app
@@ -88,10 +103,15 @@ async fn the_demo_walks_through_an_account(app: Application) {
         .json();
     assert_eq!(organizations.as_array().unwrap().len(), 2);
 
-    // In her personal organization, Dana sees none of Acme's notes...
+    // In her personal organization, Dana sees none of Acme's notes, and may write the same...
     app.post("/notes")
         .with_cookies_from(&dana)
         .json(json!({ "body": "Dana's own" }))
+        .await
+        .assert_ok();
+    app.post("/notes")
+        .with_cookies_from(&dana)
+        .json(json!({ "body": "Acme's plan" }))
         .await
         .assert_ok();
     let personal: Value = app
@@ -100,7 +120,7 @@ async fn the_demo_walks_through_an_account(app: Application) {
         .await
         .assert_ok()
         .json();
-    assert_eq!(bodies(&personal), ["Dana's own"]);
+    assert_eq!(bodies(&personal), ["Dana's own", "Acme's plan"]);
 
     // ...until she switches to Acme.
     app.post("/organizations/acme/switch")

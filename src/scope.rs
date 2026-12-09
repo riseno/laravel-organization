@@ -11,7 +11,7 @@ use laravel::routing::Params;
 use laravel::routing::RouteModel;
 use serde::Serialize;
 
-use crate::{Error, Project, current};
+use crate::{Error, OrganizationConfig, Project, current};
 
 /// The level whose rows a scoped model's rows belong to.
 #[doc(hidden)]
@@ -147,6 +147,10 @@ pub trait BelongsToProject: BelongsToTenant {
     /// # Ok(()) }
     /// ```
     fn without_project_scope() -> Builder<Self> {
+        if own_databases() {
+            // The organization's own database has its projects' rows only...
+            return Self::__query().filter(Self::__TENANT.column.expr().is_not_null());
+        }
         let projects = Project::query()
             .filter(<Project as BelongsToTenant>::tenant_scope())
             .select_column(Project::id);
@@ -168,17 +172,27 @@ pub struct ScopedTable {
     pub purge: fn(i64) -> BoxFuture<'static, laravel::Result<u64>>,
 }
 
-/// The rows of a scoped model that belong to the organization, at either level.
+/// The rows of a scoped model that belong to the organization, at either level: in its own
+/// database, all of them.
 fn rows_of<M: BelongsToTenant>(organization_id: i64) -> Builder<M> {
     let TenantColumn { level, column } = M::__TENANT;
     M::__query().filter(match level {
         Level::Organization => column.eq(organization_id),
+        Level::Project if own_databases() => column.expr().is_not_null(),
         Level::Project => column.is_in(
             Project::query()
                 .filter(Project::organization_id.eq(organization_id))
                 .select_column(Project::id),
         ),
     })
+}
+
+/// Whether each organization has a database of its own.
+fn own_databases() -> bool {
+    laravel::context::Context::current().is_some()
+        && laravel::config()
+            .section::<OrganizationConfig>()
+            .own_databases
 }
 
 /// The organization's rows of `M`, as its model serializes them.

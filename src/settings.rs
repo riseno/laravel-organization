@@ -3,7 +3,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use crate::{Error, Organization, Project};
+use crate::{Error, Organization, Project, central};
 
 /// An organization's or a project's own settings, kept in its `settings` JSON column and read by
 /// dot path. The prelude imports it:
@@ -180,8 +180,10 @@ impl Settings<'_> {
     // a per-model lock, or the drivers' `json_set`, if that matters.
     async fn save(self, settings: Value) -> laravel::Result<()> {
         match self.0 {
-            Owner::Organization(organization) => update!(organization { settings: settings }).await,
-            Owner::Project(project) => update!(project { settings: settings }).await,
+            Owner::Organization(organization) => {
+                central(|| update!(organization { settings: settings })).await
+            }
+            Owner::Project(project) => central(|| update!(project { settings: settings })).await,
         }
     }
 }

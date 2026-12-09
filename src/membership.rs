@@ -5,7 +5,8 @@ use laravel::time::Timestamp;
 use serde::Serialize;
 
 use crate::{
-    Error, MemberJoined, MemberRemoved, Organization, Role, RoleChanged, Tenant, service_provider,
+    Error, MemberJoined, MemberRemoved, Organization, Role, RoleChanged, Tenant, central,
+    service_provider,
 };
 
 /// A member's role at one level. The organization's row makes them a member, and a lower
@@ -30,15 +31,17 @@ impl Membership {
         level: &str,
         tenant_id: i64,
     ) -> laravel::Result<Option<Self>> {
-        Self::query()
-            .filter(
-                Self::organization_id.eq(organization_id)
-                    & Self::user_id.eq(user_id)
-                    & Self::level.eq(level)
-                    & Self::tenant_id.eq(tenant_id),
-            )
-            .first()
-            .await
+        central(|| {
+            Self::query()
+                .filter(
+                    Self::organization_id.eq(organization_id)
+                        & Self::user_id.eq(user_id)
+                        & Self::level.eq(level)
+                        & Self::tenant_id.eq(tenant_id),
+                )
+                .first()
+        })
+        .await
     }
 }
 
@@ -72,7 +75,7 @@ pub struct Member {
 pub(crate) async fn organization_of<T: Tenant>(tenant: &T) -> laravel::Result<Organization> {
     match (tenant as &dyn Any).downcast_ref::<Organization>() {
         Some(organization) => Ok(organization.clone()),
-        None => Organization::find_or_fail(tenant.organization_id()).await,
+        None => central(|| Organization::find_or_fail(tenant.organization_id())).await,
     }
 }
 
@@ -82,7 +85,7 @@ async fn rows(organization_id: i64, user_id: Option<i64>) -> laravel::Result<Vec
     if let Some(user_id) = user_id {
         query = query.filter(Membership::user_id.eq(user_id));
     }
-    query.order_by(Membership::id).get().await
+    central(|| query.order_by(Membership::id).get()).await
 }
 
 /// The user's role in `tenant` and whether it's inherited, from the organization's `rows`: the
@@ -193,12 +196,14 @@ pub(crate) async fn join(
     user_id: i64,
     role: Role,
 ) -> laravel::Result<Membership> {
-    create!(Membership {
-        organization_id: organization.id,
-        user_id,
-        level: Organization::LEVEL,
-        tenant_id: organization.id,
-        role,
+    central(|| {
+        create!(Membership {
+            organization_id: organization.id,
+            user_id,
+            level: Organization::LEVEL,
+            tenant_id: organization.id,
+            role,
+        })
     })
     .await
 }
@@ -230,7 +235,7 @@ pub(crate) async fn update_role<T: Tenant>(
         organization: organization.name.clone(),
     })?;
     let from = row.role;
-    update!(row { role }).await?;
+    central(|| update!(row { role })).await?;
     if from != role {
         RoleChanged {
             organization: organization.clone(),
@@ -279,14 +284,16 @@ async fn set_override<T: Tenant>(
         .into_iter()
         .find(|row| row.level == T::LEVEL && row.tenant_id == tenant.__id())
     {
-        Some(mut row) => update!(row { role }).await?,
+        Some(mut row) => central(|| update!(row { role })).await?,
         None => {
-            create!(Membership {
-                organization_id: organization.id,
-                user_id,
-                level: T::LEVEL,
-                tenant_id: tenant.__id(),
-                role,
+            central(|| {
+                create!(Membership {
+                    organization_id: organization.id,
+                    user_id,
+                    level: T::LEVEL,
+                    tenant_id: tenant.__id(),
+                    role,
+                })
             })
             .await?;
         }
@@ -325,7 +332,7 @@ pub(crate) async fn remove<T: Tenant>(tenant: &T, user_id: i64) -> laravel::Resu
             return Ok(());
         };
         let from = row.role;
-        row.delete().await?;
+        central(|| row.delete()).await?;
         let to = role_of(tenant, user_id).await?.unwrap_or(from);
         if from != to {
             RoleChanged {
@@ -341,10 +348,14 @@ pub(crate) async fn remove<T: Tenant>(tenant: &T, user_id: i64) -> laravel::Resu
         }
         return Ok(());
     }
-    let removed = Membership::query()
-        .filter(Membership::organization_id.eq(organization.id) & Membership::user_id.eq(user_id))
-        .delete()
-        .await?;
+    let removed = central(|| {
+        Membership::query()
+            .filter(
+                Membership::organization_id.eq(organization.id) & Membership::user_id.eq(user_id),
+            )
+            .delete()
+    })
+    .await?;
     if removed == 0 {
         return Err(Error::NotAMember {
             organization: organization.name,
@@ -364,10 +375,12 @@ pub(crate) async fn organizations_of(user_id: i64) -> laravel::Result<Vec<Organi
     let joined = Membership::query()
         .filter(Membership::user_id.eq(user_id) & Membership::level.eq(Organization::LEVEL))
         .select_column(Membership::organization_id);
-    Organization::query()
-        .filter(Organization::deleted_at.is_null())
-        .filter(Organization::owner_id.eq(user_id) | Organization::id.is_in(joined))
-        .order_by(Organization::id)
-        .get()
-        .await
+    central(|| {
+        Organization::query()
+            .filter(Organization::deleted_at.is_null())
+            .filter(Organization::owner_id.eq(user_id) | Organization::id.is_in(joined))
+            .order_by(Organization::id)
+            .get()
+    })
+    .await
 }

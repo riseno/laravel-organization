@@ -42,6 +42,11 @@ Organization::current();                             // Option<Organization>
 pub async fn show(Current(org): Current<Organization>) { /* .. */ }
 acme.execute(|| Invoice::scoped().get()).await?;     // in a command, job or test
 
+// A database for each organization, made, migrated and dropped with it
+providers.add(OrganizationServiceProvider::<User>::new().isolation(DatabasePerOrganization::new().migrations(tenant_migrations())));
+central(|| User::find(id)).await?;                      // the central database, from an organization's request
+// laravel organization:migrate [--organization acme]
+
 // Custom domains, verified by a TXT record
 let domain = acme.domains().add("app.acme.com").await?;   // publish domain.txt_record()
 acme.domains().verify("app.acme.com").await?;        // then the `domain` resolver names Acme
@@ -108,7 +113,8 @@ user.authorize(OrganizationPolicy::invite, &acme).await?;
 - [Policies](#policies), [events](#events), [commands](#commands), [configuration](#configuration)
 - [Testing](#testing)
 - [Trying it out](#trying-it-out)
-- [What isn't supported yet](#what-isnt-supported-yet)
+- [A database for each organization](#a-database-for-each-organization)
+- [Limits and upstream hooks](#limits-and-upstream-hooks)
 
 ## Installation
 
@@ -579,6 +585,35 @@ acme.broadcast("exports").send("export.progress", json!({ "percent": 75 })).awai
 
 While an organization is current, every log line carries `organization_id`, and `project_id` with a project, through `laravel::context`, so jobs dispatched there carry them too. The request's work, and `execute`'s, run in an `organization` span with both, so traces show them.
 
+## A database for each organization
+
+`DatabasePerOrganization` gives each organization a database of its own, on the default connection's server, for the tables of your scoped models:
+
+```rust
+// src/app.rs
+laravel::db::migrations!(fn tenant_migrations = "database/tenant");
+
+providers.add(OrganizationServiceProvider::<User>::new().isolation(
+    DatabasePerOrganization::new().migrations(tenant_migrations()),
+));
+```
+
+Each organization's database, `{database}_{id}` beside the default connection's, or a SQLite file beside its file, is created and migrated with `database/tenant` when the organization is created, and dropped when it's purged. `laravel organization:migrate [--organization acme]` creates any that are missing and runs their pending migrations, as after a deploy that adds one. `.database(|organization| ..)` names them yourself.
+
+Requests behind `IdentifyOrganization`, and `execute`, run with the organization's database as their default connection, registered at runtime as `organization_{id}`, so `create!(Invoice { .. })` and `Invoice::scoped()` go there. The central database keeps the users, the package's tables (organizations, projects, memberships, invitations, domains, the audit log) and the framework's. The package's own queries go to it whatever the default; your code reaches it from inside an organization with `central`:
+
+```rust
+pub async fn show(Current(organization): Current<Organization>) -> laravel::Result<Json<Value>> {
+    let notes = Note::scoped().get().await?;                        // Acme's database
+    let owner = central(|| User::find_or_fail(organization.owner_id)).await?; // the central one
+    // ..
+}
+```
+
+The guard is off, since each database has one organization's rows; scoped models still fill in and check their tenant column. The tables in `database/tenant` can't have foreign keys to central tables, as `organizations`, since they're in another database. Point the database cache, queue and session stores at the central connection by name, as `DatabaseStore::new().connection("postgres")`, or an organization's request uses its database for them.
+
+The default connection needs a URL, as `DATABASE_URL` gives it, to make the others from: the application doesn't start otherwise.
+
 ## Policies
 
 `OrganizationPolicy` and `ProjectPolicy` check abilities by the default roles: members may `view`, admins may `update`, `invite`, `manage_members` and `create_project`, admins and the owner may `impersonate` a member below them, and the owner may `delete` and `transfer_ownership`. In a project, the role is the project's:
@@ -636,7 +671,7 @@ for entry in acme.audit().order_by(Audit::id).get().await? {
 }
 ```
 
-`Audit` is a scoped model, so `Audit::scoped()` reads the current organization's, and the export and the purge take its rows.
+The audit log is in the central database, beside the organizations, and the export and the purge take its rows.
 
 ## Events
 
@@ -666,6 +701,7 @@ laravel organization:create "Acme" --owner dana@example.com [--slug acme] [--per
 laravel organization:list [--trashed]
 laravel organization:purge             # scheduled daily: purges those trashed past ORGANIZATION_PURGE_AFTER_DAYS
 laravel organization:verify-domains    # scheduled daily: checks every custom domain's TXT record again
+laravel organization:migrate [--organization acme]   # each organization's own database, with DatabasePerOrganization
 ```
 
 ## Configuration
@@ -698,7 +734,7 @@ app.get("/invoices").header("x-organization", "acme").acting_as(&user).await.ass
 
 ## Trying it out
 
-`examples/organization-demo` is a small JSON app: sign up with a personal organization, create an organization and a project, make an invitation link, accept it as a second user, switch organizations, and list notes, a scoped model. `tests/demo.rs` walks through it, and CI builds it.
+`examples/organization-demo` is a small JSON app: sign up with a personal organization, create an organization and a project, within a free plan of three members and one project, make an invitation link, accept it as a second user, switch organizations, and write and list notes, a scoped model whose text is unique in its organization. `tests/demo.rs` walks through it, and CI builds it.
 
 ```shell
 cargo run --example organization-demo -- key:generate
@@ -720,11 +756,15 @@ curl -b taylor -X POST localhost:8000/invite-links                        # a li
 
 `key:generate` writes the key to `.env`, and the data goes to `organization-demo.sqlite`, both beside where you run it.
 
-## What isn't supported yet
+## Limits and upstream hooks
 
-These come in the next version:
+What a package can't do on Laravel Rust 0.3.0, and the hook that would let it:
 
-- A database for each organization, through `Isolation`; `SharedDatabase` is the only mode.
+- **Scoping every model query**: `#[model]` gives a package no hook into the queries it starts, so the guard fails an unscoped one rather than scoping it. Hook: a `Scopes` trait applied in `model::__query::<M>()`, [above](#how-the-scope-is-enforced).
+- **Filling in an insert's tenant**: `Model::insert` and `upsert` run no hook, so the guard refuses them inside a tenant. Hook: `Hooks::inserting(rows: &mut [Values])`.
+- **Row-level security per query**: no hook runs SQL when a pooled connection is checked out, so the tenant is set for a whole request, in a transaction. Hook: `db::manager().on_checkout(..)`, or session settings the pool applies, [above](#row-level-security).
+- **Keeping a model on the central database**: `#[model(connection = "..")]` is a constant, and `using_connection` moves every model, so with a database for each organization, code in an organization's request reaches the central tables with `central(|| ..)`. Hook: a connection resolver that `__query` consults, `db::manager().route(|model: &ModelMeta| Option<String>)`, [below](#a-database-for-each-organization).
+- **A custom storage disk**: the framework has no custom-disk hook, so `storage()` prefixes paths on the existing disks.
 
 ## License
 
