@@ -271,6 +271,28 @@ pub enum Error {
         /// The domain.
         domain: String,
     },
+    /// Joining by email domain needs the domain verified for the organization.
+    #[error(
+        "Verify `{domain}` before letting its addresses join: publish its TXT record, from `organization.domains().add(\"{domain}\")`, then `verify()` it."
+    )]
+    #[status(409)]
+    DomainNotVerified {
+        /// The domain.
+        domain: String,
+    },
+    /// Joining by email domain needs the user's address verified.
+    #[error("Verify your email address first, then join.")]
+    #[status(403)]
+    EmailNotVerified,
+    /// The organization doesn't take the user's email domain.
+    #[error(
+        "{organization} doesn't let addresses like yours join. Ask one of its admins for an invitation."
+    )]
+    #[status(403)]
+    CannotJoin {
+        /// The organization's name.
+        organization: String,
+    },
     /// `switch_to` ran outside a route with a session.
     #[error(
         "`switch_to` keeps the organization in the session, which only routes in the `web` group have. API clients send the `X-Organization` header instead."

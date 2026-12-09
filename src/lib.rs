@@ -58,6 +58,7 @@ compile_error!(
 );
 
 mod audit;
+mod auto_join;
 mod broadcast;
 mod cache;
 mod config;
@@ -88,6 +89,7 @@ mod validation;
 
 pub use async_trait::async_trait;
 pub use audit::Audit;
+pub use auto_join::AutoJoin;
 pub use broadcast::OrganizationChannels;
 pub use cache::{OrganizationCache, cache};
 pub use config::{OrganizationConfig, Resolver};

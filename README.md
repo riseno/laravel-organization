@@ -32,6 +32,8 @@ acme.plan().await?.authorize("invoices", n)?;        // Err(PlanLimitReached), a
 acme.invite("lee@example.com").as_role(Role::Admin).send().await?;
 let link = acme.invite_link().expires_in(7.days()).create().await?;   // link.url()
 Invitation::find_by_token_or_fail(&token).await?.accept(&user).await?;
+acme.auto_join("acme.com").as_role(Role::Member).at_signup().await?;   // a verified domain's verified addresses
+user.join(&acme).await?;                             // and user.joinable_organizations()
 
 // The current organization
 route.middleware((Authenticate, IdentifyOrganization)).group(|route| { /* .. */ });
@@ -96,7 +98,7 @@ user.authorize(OrganizationPolicy::invite, &acme).await?;
 - [Installation](#installation)
 - [Organizations and projects](#organizations-and-projects): [settings and feature flags](#settings-and-feature-flags), [suspending, purging and exporting](#suspending-purging-and-exporting)
 - [Members and roles](#members-and-roles)
-- [Invitations](#invitations), [plans](#plans)
+- [Invitations](#invitations): [joining by email domain](#joining-by-email-domain), [plans](#plans)
 - [The current organization](#the-current-organization): [custom domains](#custom-domains)
 - [Scoped models](#scoped-models): [validation](#validation), [how the scope is enforced](#how-the-scope-is-enforced)
 - [Beyond the database](#beyond-the-database): the cache, files, broadcasts and logs
@@ -300,6 +302,21 @@ pub async fn accept(user: Authenticated<User>, Params(token): Params<String>) ->
 `accept` checks that the invitation is open and unexpired, that an email invitation is for the user's `email`, that they aren't a member already, and the seats, then adds them with the invitation's role. Joins to one organization take turns under a cache lock, so two people can't both take its last seat and a link accepted twice at once joins once; across servers that needs a shared cache store, such as `database` or `redis`. `decline()` turns down an email invitation, `revoke()` withdraws either kind, and `organization.invitations().filter(Invitation::is_pending())` lists the open ones. Inviting a member, or an address with a pending invitation, is refused.
 
 Sending, accepting and `add_member` check the seats of the organization's [plan](#plans).
+
+### Joining by email domain
+
+An organization may let anyone with a verified address at one of its [verified custom domains](#custom-domains) join, without an invitation:
+
+```rust
+acme.auto_join("acme.com").await?;                                    // they may join, as Role::Member
+acme.auto_join("acme.com").as_role(Role::Admin).at_signup().await?;   // and join by themselves
+acme.stop_auto_join("acme.com").await?;
+
+user.joinable_organizations().await?;      // the organizations their address lets them join
+user.join(&acme).await?;                   // Member, with the domain's role
+```
+
+The domain has to be verified, or any organization could claim `gmail.com` and collect its users: `auto_join` fails with `DomainNotVerified`, naming the fix, until it is. So does the user's address, which `HasOrganizations::email_verified` reads from the `email_verified_at` column of the framework's `MustVerifyEmail`; override it when verification lives elsewhere. `at_signup` joins a user as soon as their verified address appears, when they sign up verified, as through a social login, or verify it later. Joins take a seat of the plan: past the last one, `join` fails with `SeatLimitReached`, and a sign-up just doesn't join. `MemberJoined` follows each, without an invitation.
 
 ## Plans
 
@@ -682,7 +699,6 @@ curl -b taylor -X POST localhost:8000/invite-links                        # a li
 
 These come in the next version:
 
-- Joining an organization by email domain.
 - PostgreSQL row-level security.
 - A database for each organization, through `Isolation`; `SharedDatabase` is the only mode.
 

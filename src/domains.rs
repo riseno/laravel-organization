@@ -8,7 +8,7 @@ use laravel::model::{create, model, update};
 use laravel::time::Timestamp;
 
 use crate::{
-    DomainUnverified, DomainVerified, Error, Organization, belongs_to_organization,
+    DomainUnverified, DomainVerified, Error, Organization, Role, belongs_to_organization,
     service_provider, without_organization_scope,
 };
 
@@ -48,6 +48,12 @@ pub struct Domain {
     pub verified_at: Option<Timestamp>,
     /// When its TXT record was last looked up.
     pub checked_at: Option<Timestamp>,
+    /// The role users with a verified address here may [join](crate::HasOrganizations::join)
+    /// with, which [`auto_join`](Organization::auto_join) sets, or `None` when they may not.
+    pub auto_join_role: Option<Role>,
+    /// Whether they join by themselves once their address is verified.
+    #[default]
+    pub auto_join_at_signup: bool,
     /// When it was added.
     pub created_at: Timestamp,
     /// When it last changed.
@@ -301,7 +307,7 @@ impl Domains<'_> {
         without_organization_scope(domain.delete()).await
     }
 
-    async fn find_or_fail(&self, domain: &str) -> laravel::Result<Domain> {
+    pub(crate) async fn find_or_fail(&self, domain: &str) -> laravel::Result<Domain> {
         self.find(domain).await?.ok_or_else(|| {
             Error::DomainNotFound {
                 domain: domain.to_owned(),

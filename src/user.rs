@@ -1,7 +1,10 @@
 use laravel::db::Value;
 use laravel::model::Model;
 
-use crate::{Error, Organization, OrganizationSwitched, Role, Tenant, membership, middleware};
+use crate::{
+    Error, Member, Organization, OrganizationSwitched, Role, Tenant, auto_join, membership,
+    middleware,
+};
 
 /// The model's text column named `column`, for code that only knows `M: Model`.
 pub(crate) fn text_column<M: Model>(model: &M, column: &str) -> Option<String> {
@@ -46,9 +49,84 @@ pub trait HasOrganizations: Model<Key = i64> {
         text_column(self, "email")
     }
 
+    /// Whether the user's address is verified, which joining by email domain needs: the
+    /// `email_verified_at` column of the framework's `MustVerifyEmail` is set. Override it when
+    /// verification lives elsewhere.
+    ///
+    /// ```no_run
+    /// # use laravel_organization::HasOrganizations;
+    /// # fn example<U: HasOrganizations>(user: U) {
+    /// let may_join = user.email_verified();
+    /// # }
+    /// ```
+    fn email_verified(&self) -> bool {
+        Self::META
+            .columns
+            .iter()
+            .find(|field| field.name == "email_verified_at")
+            .is_some_and(|field| {
+                matches!(
+                    (field.value)(self),
+                    Value::Timestamp(Some(_)) | Value::DateTime(Some(_))
+                )
+            })
+    }
+
     #[doc(hidden)]
     fn __id(&self) -> i64 {
         *Self::META.key.get(self)
+    }
+
+    /// The organizations the user may [join](Self::join) by their verified address's domain.
+    ///
+    /// ```no_run
+    /// # use laravel_organization::HasOrganizations;
+    /// # async fn example<U: HasOrganizations>(user: U) -> laravel::Result<()> {
+    /// for organization in user.joinable_organizations().await? {
+    ///     println!("Join {}", organization.name);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    fn joinable_organizations(
+        &self,
+    ) -> impl Future<Output = laravel::Result<Vec<Organization>>> + Send {
+        let domain = auto_join::verified_domain(self);
+        let user = self.__id();
+        async move {
+            let Some(domain) = domain else {
+                return Ok(Vec::new());
+            };
+            let Some((_, organization)) = auto_join::joinable(&domain).await? else {
+                return Ok(Vec::new());
+            };
+            let member = membership::role_of(&organization, user).await?.is_some();
+            Ok(if member {
+                Vec::new()
+            } else {
+                vec![organization]
+            })
+        }
+    }
+
+    /// Joins `organization` by the domain of the user's verified address, with the role its
+    /// [`auto_join`](Organization::auto_join) gives.
+    ///
+    /// ```no_run
+    /// # use laravel_organization::{HasOrganizations, Organization};
+    /// # async fn example<U: HasOrganizations>(user: U, acme: Organization) -> laravel::Result<()> {
+    /// let member = user.join(&acme).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::EmailNotVerified`], [`Error::CannotJoin`] when the organization doesn't take the
+    /// address's domain, [`Error::AlreadyAMember`] and [`Error::SeatLimitReached`].
+    fn join(
+        &self,
+        organization: &Organization,
+    ) -> impl Future<Output = laravel::Result<Member>> + Send {
+        auto_join::join(organization, self.__id(), auto_join::verified_domain(self))
     }
 
     /// The organizations the user owns or is a member of, oldest first, without trashed ones.

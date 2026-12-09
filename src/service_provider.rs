@@ -10,7 +10,7 @@ use laravel::db::{self, col};
 use laravel::event::Event;
 use laravel::foundation::ServiceProvider;
 use laravel::http::Request;
-use laravel::model::{Created, Deleted, create};
+use laravel::model::{Created, Deleted, Updated, create};
 use serde_json::json;
 
 use crate::console::{CreateOrganization, ListOrganizations, PurgeOrganizations, VerifyDomains};
@@ -22,7 +22,7 @@ use crate::{
     Dns, Error, HasOrganizations, ImpersonationStarted, ImpersonationStopped, Isolation,
     MemberRemoved, Organization, OrganizationConfig, OrganizationCreated, OwnershipTransferred,
     Project, ProjectCreated, Role, RoleChanged, SharedDatabase, SystemDns, Tenant, Unlimited,
-    audit, role, scope,
+    audit, auto_join, role, scope,
 };
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -278,6 +278,17 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
         if personal {
             events.listen(async |event: Event<Created<U>>| create_personal(&event.model).await);
         }
+        events.listen(async |event: Event<Created<U>>| auto_join::at_signup(&event.model).await);
+        events.listen(async |event: Event<Updated<U>>| {
+            if event
+                .changes
+                .columns()
+                .any(|column| column == "email_verified_at")
+            {
+                auto_join::at_signup(&event.model).await?;
+            }
+            Ok(())
+        });
     }
 
     async fn boot(&self, _app: &Container) -> laravel::Result<()> {

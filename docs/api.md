@@ -82,6 +82,11 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.decline()`, `.revoke()` | Close it |
 | | `.is_link() -> bool` | Link or email |
 | `InvitationMail` | `#[derive(Mailable)]`: `organization, email, role, url, expires_on` | The email; view `organization::mail.invitation` |
+| `Organization` | `.auto_join(domain) -> AutoJoin` | Let verified addresses at a verified domain join; await to save |
+| | `.stop_auto_join(domain)` | Stop it |
+| `AutoJoin` | `.as_role(role)`, `.at_signup()` | `Role::Member` by default; join by themselves once verified |
+| `HasOrganizations` | `.joinable_organizations() -> Vec<Organization>`, `.join(&organization) -> Member` | Join by the address's domain; checks the seats |
+| | `.email_verified() -> bool` | The `email_verified_at` column; override for another source |
 
 ## Plans
 
@@ -103,7 +108,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `Domains` | `.add(domain) -> Domain` | Add one, unverified; adding one it has returns it |
 | | `.find(domain) -> Option<Domain>`, `.all() -> Vec<Domain>` | Look them up |
 | | `.verify(domain) -> bool`, `.remove(domain)` | Verify or remove one by name |
-| `Domain` | `#[model]`, scoped: `id, organization_id, domain, token, verified_at, checked_at, created_at, updated_at` | The `organization_domains` table |
+| `Domain` | `#[model]`, scoped: `id, organization_id, domain, token, verified_at, checked_at, auto_join_role, auto_join_at_signup, created_at, updated_at` | The `organization_domains` table |
 | | `.txt_record() -> TxtRecord`, `.verified() -> bool`, `.verify() -> bool` | The record to publish; look it up and keep the result |
 | `TxtRecord` | `name, value`; `Display` | `_laravel-organization.{domain}` TXT `laravel-organization-verification={token}` |
 | `Dns` | `async fn txt(&self, name) -> Result<Vec<String>>` | TXT lookups |
@@ -235,4 +240,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `InvalidDomain { domain }` | 422 | Not a host name, such as a URL |
 | `DomainNotFound { domain, organization }` | 404 | The organization hasn't added the domain |
 | `DomainTaken { domain }` | 409 | Another organization has the domain verified |
+| `DomainNotVerified { domain }` | 409 | `auto_join` of a domain that isn't verified |
+| `EmailNotVerified` | 403 | `join` with an unverified address |
+| `CannotJoin { organization }` | 403 | The organization doesn't take the address's domain |
 | `AlreadyImpersonating`, `NotImpersonating` | 409 | Impersonating twice, or leaving without one |

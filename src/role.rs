@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
-use laravel::db::{Decode, Row, Value};
+use laravel::db::{Decode, Nullable, Row, Value};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{Error, OrganizationConfig};
@@ -172,6 +172,12 @@ impl From<Role> for Value<'static> {
 impl<'a> From<&'a Role> for Value<'a> {
     fn from(role: &'a Role) -> Self {
         (*role).into()
+    }
+}
+
+impl Nullable for Role {
+    fn null() -> Value<'static> {
+        Value::Text(None)
     }
 }
 

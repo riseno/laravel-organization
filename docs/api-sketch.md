@@ -331,3 +331,22 @@ verified: verifying one another holds fails with `DomainTaken` until that one's 
 The daily check unverifies a domain whose record is gone, and keeps it as it is when the lookup
 itself fails. Events: `DomainVerified`, `DomainUnverified`. `Dns` is one method,
 `async fn txt(&self, name: &str) -> Result<Vec<String>>`, backed by hickory-resolver.
+
+## Joining by email domain
+
+```rust
+acme.auto_join("acme.com").await?;                                   // members may join, as Role::Member
+acme.auto_join("acme.com").as_role(BILLING).at_signup().await?;      // and join by themselves
+acme.stop_auto_join("acme.com").await?;
+
+user.joinable_organizations().await?;      // Vec<Organization>: by the user's verified email
+user.join(&acme).await?;                   // Member; checks the email, the domain, the seats
+```
+
+The domain must be one of the organization's verified custom domains: otherwise any organization
+could claim `gmail.com` and collect its users. `auto_join` fails with `DomainNotVerified` naming the
+fix. The user's address must be verified too, through `HasOrganizations::email_verified`, which
+reads the `email_verified_at` column of the framework's `MustVerifyEmail` by default. `at_signup`
+joins a user when their verified address appears: created verified, or verified later, which the
+framework's `Updated<User>` of `email_verified_at` tells. A full plan skips the join, as a full plan
+refuses `join` with `SeatLimitReached`.
