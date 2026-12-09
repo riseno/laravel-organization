@@ -1,7 +1,7 @@
 use futures_util::future::BoxFuture;
 use laravel::model::update;
 
-use crate::membership::{self, Member};
+use crate::models::membership::{self, Member};
 use crate::{
     Domain, Error, HasOrganizations, MemberJoined, Organization, Role, central, service_provider,
 };

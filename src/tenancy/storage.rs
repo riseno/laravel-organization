@@ -1,7 +1,7 @@
 use futures_util::TryStreamExt;
 use laravel::storage::{Bytes, Contents, Disk};
 
-use crate::{Error, Organization, current};
+use crate::{Error, Organization, http::current};
 
 /// The current organization's files: the default disk's, under `organizations/{id}/`, so paths
 /// never meet another organization's.

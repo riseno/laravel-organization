@@ -7,7 +7,7 @@ use laravel::time::{Span, Timestamp};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::membership::{self, Member};
+use crate::models::membership::{self, Member};
 use crate::{
     Error, HasOrganizations, InvitationDeclined, InvitationRevoked, MemberInvited, MemberJoined,
     Organization, OrganizationConfig, Role, central, service_provider,

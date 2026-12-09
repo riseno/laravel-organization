@@ -1,7 +1,7 @@
 use laravel::broadcast::{Channel, Channels, PendingChannel};
 use laravel::http::Request;
 
-use crate::{Organization, membership, service_provider};
+use crate::{Organization, models::membership, service_provider};
 
 impl Organization {
     /// The organization's private channel `name`, as `organizations.acme.invoices`, for an

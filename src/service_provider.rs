@@ -16,15 +16,15 @@ use serde_json::json;
 use crate::console::{
     CreateOrganization, ListOrganizations, MigrateOrganizations, PurgeOrganizations, VerifyDomains,
 };
-use crate::membership::Membership;
-use crate::middleware::RememberSession;
-use crate::plan::PlanProvider;
+use crate::http::middleware::RememberSession;
+use crate::models::membership::Membership;
+use crate::tenancy::plan::PlanProvider;
 use crate::user::text_column;
 use crate::{
     Dns, Error, HasOrganizations, ImpersonationStarted, ImpersonationStopped, Isolation,
     MemberRemoved, Organization, OrganizationConfig, OrganizationCreated, OwnershipTransferred,
     Project, ProjectCreated, Role, RoleChanged, SharedDatabase, SystemDns, Tenant, Unlimited,
-    audit, auto_join, central, role, scope,
+    central, models::audit, role, scoping::scope, tenancy::auto_join,
 };
 
 laravel::db::migrations!(fn migrations = "database/migrations");

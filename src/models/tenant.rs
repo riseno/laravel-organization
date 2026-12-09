@@ -1,6 +1,6 @@
 use laravel::model::Model;
 
-use crate::{HasOrganizations, Member, Role, membership};
+use crate::{HasOrganizations, Member, Role, models::membership};
 
 /// A level of the tenancy whose members have roles: [`Organization`](crate::Organization),
 /// [`Project`](crate::Project), or a level of the application's own.

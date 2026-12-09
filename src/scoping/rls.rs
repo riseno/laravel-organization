@@ -28,7 +28,7 @@
 use laravel::db::{AssertSqlSafe, Driver, Transaction};
 
 use crate::Error;
-use crate::scope::{Level, ScopedTable};
+use crate::scoping::scope::{Level, ScopedTable};
 
 /// The setting that holds the request's organization.
 pub(crate) const SETTING: &str = "laravel_organization.organization_id";

@@ -4,7 +4,8 @@ use tracing::Instrument;
 
 use crate::service_provider::tenancy;
 use crate::{
-    Domain, Error, Organization, OrganizationConfig, Project, Resolver, current, membership,
+    Domain, Error, Organization, OrganizationConfig, Project, Resolver, http::current,
+    models::membership,
 };
 
 /// The session key that keeps the organization the user switched to.
@@ -53,7 +54,7 @@ impl Middleware for IdentifyOrganization {
             .await?
             .ok_or(Error::Unauthenticated)?;
 
-        crate::audit::remember_request(Some(user), request.ip().to_string());
+        crate::models::audit::remember_request(Some(user), request.ip().to_string());
         let organization = find(&request, &config, user).await?;
         if membership::role_of(&organization, user).await?.is_none() {
             return Err(Error::NotAMember {
@@ -92,7 +93,8 @@ impl Middleware for IdentifyOrganization {
         share_props(&organization, project.as_ref());
 
         let span = current::span(&organization, project.as_ref());
-        let work = crate::isolation::within(&organization, next.run(request)).instrument(span);
+        let work =
+            crate::scoping::isolation::within(&organization, next.run(request)).instrument(span);
         if tenancy.rls {
             return crate::rls::within(organization.id, work).await;
         }
@@ -220,7 +222,7 @@ pub(crate) struct RememberSession;
 
 impl Middleware for RememberSession {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        crate::audit::remember_request(None, request.ip().to_string());
+        crate::models::audit::remember_request(None, request.ip().to_string());
         let Ok(session) = request.session().cloned() else {
             return Ok(next.run(request).await);
         };

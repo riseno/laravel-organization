@@ -65,45 +65,23 @@ compile_error!(
     "laravel-organization keeps organizations in the database: keep its default `database` feature"
 );
 
-mod audit;
-mod auto_join;
-mod broadcast;
-mod cache;
 mod config;
 mod console;
-mod current;
-mod domains;
 mod error;
 mod events;
-pub mod hooks;
-mod impersonation;
-mod invitation;
-mod isolation;
-mod lifecycle;
-mod membership;
-mod middleware;
-mod organization;
-mod plan;
-mod policy;
-mod project;
-pub mod rls;
+mod http;
+mod models;
+mod policies;
 mod role;
-mod scope;
+mod scoping;
 mod service_provider;
-mod settings;
-mod storage;
-mod tenant;
+mod tenancy;
 mod user;
-mod validation;
+
+pub use scoping::{hooks, rls};
 
 pub use async_trait::async_trait;
-pub use audit::Audit;
-pub use auto_join::AutoJoin;
-pub use broadcast::OrganizationChannels;
-pub use cache::{OrganizationCache, cache};
 pub use config::{OrganizationConfig, Resolver};
-pub use current::{Current, without_organization_scope};
-pub use domains::{Dns, Domain, Domains, FakeDns, SystemDns, TxtRecord};
 pub use error::Error;
 pub use events::{
     DomainUnverified, DomainVerified, ImpersonationStarted, ImpersonationStopped,
@@ -112,26 +90,32 @@ pub use events::{
     OrganizationSuspended, OrganizationSwitched, OrganizationTrashed, OrganizationUnsuspended,
     OwnershipTransferred, ProjectCreated, ProjectRestored, ProjectTrashed, RoleChanged,
 };
-pub use impersonation::{Impersonate, Impersonation, impersonation, leave_impersonation};
-pub use invitation::{
+pub use http::current::{Current, without_organization_scope};
+pub use http::middleware::IdentifyOrganization;
+pub use models::audit::Audit;
+pub use models::domains::{Dns, Domain, Domains, FakeDns, SystemDns, TxtRecord};
+pub use models::invitation::{
     Invitation, InvitationMail, NewInvitation, PendingInvitation, PendingInviteLink,
 };
-pub use isolation::{DatabasePerOrganization, Isolation, SharedDatabase, central};
-pub use lifecycle::Export;
-pub use membership::Member;
-pub use middleware::IdentifyOrganization;
-pub use organization::Organization;
-pub use plan::{Plan, PlanProvider, Unlimited};
-pub use policy::{OrganizationPolicy, ProjectPolicy};
-pub use project::Project;
+pub use models::membership::Member;
+pub use models::organization::Organization;
+pub use models::project::Project;
+pub use models::tenant::Tenant;
+pub use policies::{OrganizationPolicy, ProjectPolicy};
 pub use role::Role;
-pub use scope::{BelongsToProject, BelongsToTenant, Scoped};
+pub use scoping::isolation::{DatabasePerOrganization, Isolation, SharedDatabase, central};
+pub use scoping::scope::{BelongsToProject, BelongsToTenant, Scoped};
+pub use scoping::validation::OrganizationRules;
 pub use service_provider::OrganizationServiceProvider;
-pub use settings::{HasSettings, Settings};
-pub use storage::{OrganizationStorage, storage};
-pub use tenant::Tenant;
+pub use tenancy::auto_join::AutoJoin;
+pub use tenancy::broadcast::OrganizationChannels;
+pub use tenancy::cache::{OrganizationCache, cache};
+pub use tenancy::impersonation::{Impersonate, Impersonation, impersonation, leave_impersonation};
+pub use tenancy::lifecycle::Export;
+pub use tenancy::plan::{Plan, PlanProvider, Unlimited};
+pub use tenancy::settings::{HasSettings, Settings};
+pub use tenancy::storage::{OrganizationStorage, storage};
 pub use user::HasOrganizations;
-pub use validation::OrganizationRules;
 
 /// Scopes a model to the current organization. Put it above `#[model]`; the model needs a
 /// `pub organization_id: i64` field.
@@ -222,6 +206,6 @@ pub mod prelude {
 pub mod __private {
     pub use inventory;
 
-    pub use crate::isolation::central_name;
-    pub use crate::scope::{Level, ScopedTable, TenantColumn, export, purge};
+    pub use crate::scoping::isolation::central_name;
+    pub use crate::scoping::scope::{Level, ScopedTable, TenantColumn, export, purge};
 }

@@ -5,11 +5,12 @@ use laravel::time::Timestamp;
 use serde::Deserialize;
 use tracing::Instrument;
 
-use crate::invitation::{PendingInvitation, PendingInviteLink};
-use crate::membership::Membership;
+use crate::models::invitation::{PendingInvitation, PendingInviteLink};
+use crate::models::membership::Membership;
 use crate::{
     Audit, Error, HasOrganizations, Invitation, OrganizationRestored, OrganizationTrashed,
-    OwnershipTransferred, Plan, Project, Role, Tenant, central, current, role, service_provider,
+    OwnershipTransferred, Plan, Project, Role, Tenant, central, http::current, role,
+    service_provider,
 };
 
 /// The top level of the tenancy: a company or team that owns projects and has members.
@@ -160,7 +161,7 @@ impl Organization {
         let _restore = current::Restore::capture();
         self.make_current();
         // Built inside, so its queries resolve their connection there...
-        crate::isolation::within(self, async { work().await })
+        crate::scoping::isolation::within(self, async { work().await })
             .instrument(current::span(self, None))
             .await
     }

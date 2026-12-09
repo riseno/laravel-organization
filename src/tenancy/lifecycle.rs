@@ -3,11 +3,11 @@ use laravel::model::update;
 use laravel::time::Timestamp;
 use serde_json::{Map, Value};
 
-use crate::membership::Membership;
-use crate::scope::{Level, ScopedTable};
+use crate::models::membership::Membership;
+use crate::scoping::scope::{Level, ScopedTable};
 use crate::{
     Audit, Domain, Invitation, Organization, OrganizationExported, OrganizationPurged,
-    OrganizationSuspended, OrganizationUnsuspended, central, isolation, service_provider,
+    OrganizationSuspended, OrganizationUnsuspended, central, scoping::isolation, service_provider,
     without_organization_scope,
 };
 

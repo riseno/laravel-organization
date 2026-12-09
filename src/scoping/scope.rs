@@ -11,7 +11,7 @@ use laravel::routing::Params;
 use laravel::routing::RouteModel;
 use serde::Serialize;
 
-use crate::{Error, OrganizationConfig, Project, current};
+use crate::{Error, OrganizationConfig, Project, http::current};
 
 /// The level whose rows a scoped model's rows belong to.
 #[doc(hidden)]

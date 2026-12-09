@@ -35,8 +35,8 @@
 
 use laravel::model::{Changes, Draft};
 
-use crate::scope::{BelongsToTenant, TenantColumn};
-use crate::{Error, current};
+use crate::scoping::scope::{BelongsToTenant, TenantColumn};
+use crate::{Error, http::current};
 
 /// Fills in the current tenant, and refuses a row for another tenant than the current one. Call
 /// it from a model's own `creating` hook, as the [module](self)'s example does.

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::user::text_column;
 use crate::{
     Error, HasOrganizations, ImpersonationStarted, ImpersonationStopped, Organization,
-    OrganizationPolicy, central, middleware,
+    OrganizationPolicy, central, http::middleware,
 };
 
 /// The session key that keeps an impersonation.

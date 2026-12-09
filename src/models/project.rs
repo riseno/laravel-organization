@@ -4,11 +4,11 @@ use laravel::time::Timestamp;
 use serde::Deserialize;
 use tracing::Instrument;
 
-use crate::membership::Membership;
-use crate::organization::unique_slug;
+use crate::models::membership::Membership;
+use crate::models::organization::unique_slug;
 use crate::{
     Error, Organization, OrganizationConfig, ProjectRestored, ProjectTrashed, Tenant,
-    belongs_to_organization, central, current, hooks,
+    belongs_to_organization, central, hooks, http::current,
 };
 
 /// The second level of the tenancy: a project of an organization, whose members it inherits.
@@ -144,7 +144,7 @@ impl Project {
         organization.make_current();
         current::set_project(Some(self));
         Ok(
-            crate::isolation::within(&organization, async { work().await })
+            crate::scoping::isolation::within(&organization, async { work().await })
                 .instrument(current::span(&organization, Some(self)))
                 .await,
         )

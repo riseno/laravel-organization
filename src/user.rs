@@ -2,8 +2,8 @@ use laravel::db::Value;
 use laravel::model::Model;
 
 use crate::{
-    Error, Member, Organization, OrganizationSwitched, Role, Tenant, auto_join, membership,
-    middleware,
+    Error, Member, Organization, OrganizationSwitched, Role, Tenant, http::middleware,
+    models::membership, tenancy::auto_join,
 };
 
 /// The model's text column named `column`, for code that only knows `M: Model`.
