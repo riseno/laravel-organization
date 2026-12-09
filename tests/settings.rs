@@ -1,0 +1,162 @@
+//! Each organization's and project's settings, by dot path and typed, and feature flags with the
+//! organization or project as the scope.
+
+mod common;
+
+use common::{error, organization, user};
+use laravel::feature::{self, HasFeatures, flag};
+use laravel::model::create;
+use laravel::testing::prelude::*;
+use laravel_organization::Error;
+use laravel_organization::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
+struct Billing {
+    currency: String,
+    seats: u32,
+}
+
+#[laravel::test(app = common::create)]
+async fn settings_are_typed_values_at_dotted_keys() {
+    let taylor = user("Taylor").await;
+    let mut acme = organization("Acme", &taylor).await;
+
+    assert_eq!(
+        acme.settings().get::<String>("billing.currency").unwrap(),
+        None
+    );
+    acme.settings()
+        .set("billing.currency", "EUR")
+        .await
+        .unwrap();
+    acme.settings().set("billing.seats", 5).await.unwrap();
+
+    assert_eq!(
+        acme.settings().get::<String>("billing.currency").unwrap(),
+        Some("EUR".to_owned())
+    );
+    assert_eq!(acme.settings().get_or("billing.seats", 1_u32).unwrap(), 5);
+    assert_eq!(
+        acme.settings()
+            .get_or("billing.plan", "free".to_owned())
+            .unwrap(),
+        "free"
+    );
+    let billing: Billing = acme.settings().get("billing").unwrap().unwrap();
+    assert_eq!(
+        billing,
+        Billing {
+            currency: "EUR".into(),
+            seats: 5
+        }
+    );
+    assert!(acme.settings().has("billing.seats"));
+
+    // Kept in the `settings` column...
+    let mut stored = Organization::find_or_fail(acme.id).await.unwrap();
+    assert_eq!(
+        stored.settings,
+        json!({ "billing": { "currency": "EUR", "seats": 5 } })
+    );
+    stored.settings().forget("billing.currency").await.unwrap();
+    assert!(!stored.settings().has("billing.currency"));
+    let stored = Organization::find_or_fail(acme.id).await.unwrap();
+    assert_eq!(stored.settings, json!({ "billing": { "seats": 5 } }));
+}
+
+#[laravel::test(app = common::create)]
+async fn a_setting_read_as_another_type_names_its_key() {
+    let taylor = user("Taylor").await;
+    let mut acme = organization("Acme", &taylor).await;
+    acme.settings().set("billing.seats", "five").await.unwrap();
+
+    let failure = acme.settings().get::<u32>("billing.seats").unwrap_err();
+    assert!(matches!(
+        error(&failure),
+        Error::InvalidSetting { key, .. } if key == "billing.seats"
+    ));
+}
+
+#[laravel::test(app = common::create)]
+async fn each_organization_and_project_has_its_own_settings() {
+    let taylor = user("Taylor").await;
+    let mut acme = organization("Acme", &taylor).await;
+    let mut globex = organization("Globex", &taylor).await;
+    let mut website = create!(acme.projects() { name: "Website" }).await.unwrap();
+
+    acme.settings().set("theme", "dark").await.unwrap();
+    website.settings().set("theme", "light").await.unwrap();
+
+    assert!(!globex.settings().has("theme"));
+    assert_eq!(
+        acme.settings().get_or("theme", String::new()).unwrap(),
+        "dark"
+    );
+    let website = acme
+        .execute(|| Project::scoped().find_or_fail(website.id))
+        .await
+        .unwrap();
+    assert_eq!(website.settings, json!({ "theme": "light" }));
+}
+
+#[flag(name = "new-billing")]
+pub fn new_billing(organization: &Organization) -> bool {
+    !organization.personal
+}
+
+#[flag]
+pub fn beta_editor(_project: &Project) -> bool {
+    false
+}
+
+#[laravel::test(app = common::create)]
+async fn feature_flags_take_the_organization_as_their_scope() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let personal = create!(Organization {
+        name: "Taylor's",
+        owner_id: taylor.id,
+        personal: true
+    })
+    .await
+    .unwrap();
+
+    assert!(acme.features().active(new_billing).await.unwrap());
+    assert!(!personal.features().active(new_billing).await.unwrap());
+
+    // Turning it off for Acme leaves the others as they were...
+    acme.features().deactivate(new_billing).await.unwrap();
+    let globex = organization("Globex", &taylor).await;
+    assert!(!acme.features().active(new_billing).await.unwrap());
+    assert!(globex.features().active(new_billing).await.unwrap());
+
+    // By name, as an admin page does, and for the current organization...
+    let by_name = feature::find("new-billing").unwrap();
+    assert!(globex.features().active(by_name).await.unwrap());
+    let current = globex
+        .execute(|| async { Organization::current().features().active(new_billing).await })
+        .await
+        .unwrap();
+    assert!(current);
+    assert!(
+        !Organization::current()
+            .features()
+            .active(new_billing)
+            .await
+            .unwrap()
+    );
+}
+
+#[laravel::test(app = common::create)]
+async fn a_project_has_flags_of_its_own() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let website = create!(acme.projects() { name: "Website" }).await.unwrap();
+    let docs = create!(acme.projects() { name: "Docs" }).await.unwrap();
+
+    website.features().activate(beta_editor).await.unwrap();
+    assert!(website.features().active(beta_editor).await.unwrap());
+    assert!(!docs.features().active(beta_editor).await.unwrap());
+}

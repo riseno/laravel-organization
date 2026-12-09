@@ -183,6 +183,16 @@ pub enum Error {
         "`{0}` has no `email` column, so an email invitation can't be matched to it. Implement `HasOrganizations::invitation_email` for it."
     )]
     NoEmail(&'static str),
+    /// A setting doesn't decode as the type it's read as, or a value to set doesn't serialize.
+    #[error(
+        "The `{key}` setting can't be read or written as asked: {reason}. Read it as the type it was saved as, or save it again with `settings().set(\"{key}\", ..)`."
+    )]
+    InvalidSetting {
+        /// The setting's dotted key, such as `billing.currency`.
+        key: String,
+        /// Why it doesn't decode.
+        reason: String,
+    },
     /// `switch_to` ran outside a route with a session.
     #[error(
         "`switch_to` keeps the organization in the session, which only routes in the `web` group have. API clients send the `X-Organization` header instead."

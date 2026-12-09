@@ -1,3 +1,4 @@
+use laravel::feature::{HasFeatures, ScopeKey};
 use laravel::model::{Draft, HasMany, Hooks, model, update};
 use laravel::str::Str;
 use laravel::time::Timestamp;
@@ -25,7 +26,25 @@ use crate::{
 /// ```
 ///
 /// Route model binding finds it by slug, as in `/{organization}/settings`. Members, roles and
-/// invitations come from [`Tenant`] and the methods below.
+/// invitations come from [`Tenant`] and the methods below, its settings from
+/// [`HasSettings`](crate::HasSettings), and its feature flags from the framework's
+/// [`HasFeatures`](laravel::feature::HasFeatures), with the organization as the scope:
+///
+/// ```no_run
+/// use laravel::feature::{HasFeatures, flag};
+/// use laravel_organization::Organization;
+///
+/// #[flag]
+/// pub fn new_billing(organization: &Organization) -> bool {
+///     !organization.personal
+/// }
+///
+/// # async fn example(acme: Organization) -> laravel::Result<()> {
+/// if acme.features().active(new_billing).await? {
+///     // ...
+/// }
+/// # Ok(()) }
+/// ```
 #[model(route_key = "slug", hooks)]
 #[derive(Deserialize)]
 pub struct Organization {
@@ -268,6 +287,13 @@ impl Organization {
     /// ```
     pub fn invite_link(&self) -> PendingInviteLink {
         PendingInviteLink::new(self.clone())
+    }
+}
+
+/// Its flags are kept as `Organization|{id}`.
+impl HasFeatures for Organization {
+    fn feature_key(&self) -> ScopeKey {
+        ScopeKey::new("Organization", self.id)
     }
 }
 

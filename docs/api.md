@@ -34,6 +34,10 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.execute(\|\| work).await -> Result<output>` | Run `work` with this project and its organization current |
 | | `.trash()`, `.restore()`, `.trashed()` | Soft deletes |
 | | `.organization()` | Relation query |
+| `HasSettings` | `.settings() -> Settings` | On `Organization` and `Project`, from `&mut self` |
+| `Settings` | `.get::<T>(key) -> Option<T>`, `.get_or(key, default) -> T`, `.has(key) -> bool` | Read the `settings` column by dot path, as `billing.currency` |
+| | `.set(key, value)`, `.forget(key)` | Change it and save the model |
+| `HasFeatures` (the framework's) | `.features().active(flag)`, `.activate(flag)`, .. | Implemented for `Organization` (`Organization\|{id}`) and `Project` (`Project\|{id}`) |
 | `Tenant` | trait: `LEVEL`, `organization_id()`, `owner_id()`, `parents()` | A level with members; implemented by `Organization`, `Project`, and an app's own level, such as an `Environment` marked `#[belongs_to_project]` and bound with `Scoped<Environment>` |
 | | `.members() -> Vec<Member>` | Everyone with a role here, owner first |
 | | `.add_member(&user, role) -> Member` | Organization: join (checks seats). Below: set an override |
@@ -158,3 +162,4 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `ProjectsTurnedOff` | 500 | Creating a project with `ORGANIZATION_PROJECTS=false` |
 | `NoEmail(type)` | 500 | The user type has no `email` for an email invitation |
 | `NoSession` | 500 | `switch_to` on a route without a session |
+| `InvalidSetting { key, reason }` | 500 | A setting that doesn't decode as the type asked for |

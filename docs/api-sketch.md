@@ -165,3 +165,30 @@ Invoice::insert(rows).await?;                             // outside any tenant,
 the bound values, so it can neither fill in nor check the column. It refuses instead: an insert of
 a scoped table passes only right after the model's `creating` hook checked it, as `create!`'s
 does, inside `without_organization_scope`, or with no tenant of its level current.
+
+## Settings and feature flags
+
+```rust
+// Settings: the `settings` JSON column, by dot path, typed by what you read it as
+let currency: Option<String> = acme.settings().get("billing.currency")?;
+let seats: u32 = acme.settings().get_or("billing.seats", 5)?;
+acme.settings().has("billing.currency");
+acme.settings().set("billing.currency", "EUR").await?;   // saves the organization
+acme.settings().forget("billing.currency").await?;
+let billing: Billing = acme.settings().get("billing")?.unwrap_or_default();   // a struct of your own
+website.settings().set("theme", "dark").await?;          // projects too
+
+// Feature flags: the framework's, with organizations and projects as scopes
+#[flag]
+pub fn new_billing(organization: &Organization) -> bool { !organization.personal }
+
+acme.features().active(features::new_billing).await?;
+acme.features().activate(features::new_billing).await?;  // Acme only
+Organization::current().features().active(features::new_billing).await?; // none current: a guest
+```
+
+`settings()` takes `&mut self`, since `set` and `forget` save the model; `get` reads what the
+model holds. A value that doesn't decode as the type asked for fails with `InvalidSetting`,
+naming the key. Flags store under `Organization|{id}` and `Project|{id}` in the application's
+`FEATURE_STORE`, as a team's do in the framework's guide: `ScopeKey` keeps organizations apart, so
+no custom store is needed.

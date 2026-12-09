@@ -74,6 +74,7 @@ mod project;
 mod role;
 mod scope;
 mod service_provider;
+mod settings;
 mod tenant;
 mod user;
 mod validation;
@@ -100,6 +101,7 @@ pub use project::Project;
 pub use role::Role;
 pub use scope::{BelongsToProject, BelongsToTenant, Scoped};
 pub use service_provider::OrganizationServiceProvider;
+pub use settings::{HasSettings, Settings};
 pub use tenant::Tenant;
 pub use user::HasOrganizations;
 pub use validation::OrganizationRules;
@@ -182,9 +184,9 @@ pub use laravel_organization_macros::belongs_to_project;
 /// ```
 pub mod prelude {
     pub use crate::{
-        BelongsToProject, BelongsToTenant, Current, HasOrganizations, IdentifyOrganization,
-        Invitation, Organization, OrganizationPolicy, OrganizationRules, Project, ProjectPolicy,
-        Role, Scoped, Tenant, belongs_to_organization, belongs_to_project,
+        BelongsToProject, BelongsToTenant, Current, HasOrganizations, HasSettings,
+        IdentifyOrganization, Invitation, Organization, OrganizationPolicy, OrganizationRules,
+        Project, ProjectPolicy, Role, Scoped, Tenant, belongs_to_organization, belongs_to_project,
         without_organization_scope,
     };
 }

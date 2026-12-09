@@ -1,3 +1,4 @@
+use laravel::feature::{HasFeatures, ScopeKey};
 use laravel::model::{BelongsTo, Changes, Draft, Hooks, model, update};
 use laravel::time::Timestamp;
 use serde::Deserialize;
@@ -26,7 +27,8 @@ use crate::{
 ///
 /// A project belongs to its organization as a scoped model does: `Project::scoped()` reads the
 /// current organization's projects, and `Project::all()` fails with
-/// [`UnscopedQuery`](crate::Error::UnscopedQuery).
+/// [`UnscopedQuery`](crate::Error::UnscopedQuery). It has [settings](crate::HasSettings) and
+/// [feature flags](laravel::feature::HasFeatures) of its own, as an organization does.
 #[belongs_to_organization]
 #[model(route_key = "slug", hooks)]
 #[derive(Deserialize)]
@@ -187,6 +189,13 @@ impl Project {
         }
         .dispatch()
         .await
+    }
+}
+
+/// Its flags are kept as `Project|{id}`.
+impl HasFeatures for Project {
+    fn feature_key(&self) -> ScopeKey {
+        ScopeKey::new("Project", self.id)
     }
 }
 

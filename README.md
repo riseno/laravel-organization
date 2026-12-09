@@ -35,6 +35,11 @@ Organization::current();                             // Option<Organization>
 pub async fn show(Current(org): Current<Organization>) { /* .. */ }
 acme.execute(|| Invoice::scoped().get()).await?;     // in a command, job or test
 
+// Settings and feature flags
+acme.settings().set("billing.currency", "EUR").await?;
+let currency: Option<String> = acme.settings().get("billing.currency")?;
+acme.features().active(features::new_billing).await?;    // #[flag] fn new_billing(org: &Organization)
+
 // Scoped models
 #[belongs_to_organization]                           // or #[belongs_to_project]
 #[model]
@@ -62,7 +67,7 @@ user.authorize(OrganizationPolicy::invite, &acme).await?;
 `docs/api.md` lists every public type and method.
 
 - [Installation](#installation)
-- [Organizations and projects](#organizations-and-projects)
+- [Organizations and projects](#organizations-and-projects): [settings and feature flags](#settings-and-feature-flags)
 - [Members and roles](#members-and-roles)
 - [Invitations](#invitations)
 - [The current organization](#the-current-organization)
@@ -116,6 +121,35 @@ assert_eq!(website.owner_id, user.id); // the organization's owner unless the cr
 A slug is unique: among organizations for an organization, within its organization for a project. A taken one gets `-2`, `-3` and so on. Route model binding finds both by slug, as in `/{organization}/projects/{project}`.
 
 `trash()` soft deletes and `restore()` brings back; a trashed organization resolves to no request and lists in no user's organizations. `delete()` removes the row and, through foreign keys, everything that belongs to it. `OrganizationCreated` and `ProjectCreated` follow every create.
+
+### Settings and feature flags
+
+`settings()`, from `HasSettings` in the prelude, reads and changes the `settings` column by dot path, as the type you ask for, a struct of your own too:
+
+```rust
+acme.settings().set("billing.currency", "EUR").await?;          // saves the organization
+let currency: Option<String> = acme.settings().get("billing.currency")?;
+let seats: u32 = acme.settings().get_or("billing.seats", 5)?;
+let billing: Billing = acme.settings().get("billing")?.unwrap_or_default();
+acme.settings().has("billing.currency");
+acme.settings().forget("billing.currency").await?;
+website.settings().set("theme", "dark").await?;                 // a project's own
+```
+
+`settings()` borrows the model mutably, since `set` and `forget` save it. A value that doesn't decode as the type asked for fails with `InvalidSetting`, naming the key.
+
+Organizations and projects are scopes for the framework's feature flags, as a team is in its guide: a `#[flag]` that takes `&Organization` is checked and changed per organization, and kept as `Organization|{id}` in the application's `FEATURE_STORE`:
+
+```rust
+#[flag]
+pub fn new_billing(organization: &Organization) -> bool {
+    !organization.personal
+}
+
+acme.features().active(features::new_billing).await?;
+acme.features().activate(features::new_billing).await?;             // Acme only
+Organization::current().features().active(features::new_billing).await?; // no organization: a guest
+```
 
 ### Levels
 
@@ -457,7 +491,6 @@ curl -b taylor -X POST localhost:8000/invite-links                        # a li
 These come in the next version:
 
 - Scoping the cache, storage, broadcasts and logs to the organization.
-- Per-organization settings and feature flags, beyond the `settings` column.
 - Plans and their limits, through `PlanProvider`.
 - Suspending organizations, deleting them after a grace period, and exporting them.
 - Impersonation, with an audit log.
