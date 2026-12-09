@@ -16,6 +16,14 @@
 //! another organization's rows, and no tenant at all fails with
 //! [`Error::NoCurrentOrganization`].
 //!
+//! Around them: [validation rules](OrganizationRules) within the tenant, [settings](HasSettings)
+//! and feature flags, [plans](Plan) with seats and limits, [suspension, purging and
+//! export](Organization::suspend), the [cache](cache()), [files](storage()) and
+//! [broadcast channels](OrganizationChannels) of an organization, [impersonation](Impersonate)
+//! with an [audit log](Audit), [custom domains](Domain) and [joining by email
+//! domain](Organization::auto_join), PostgreSQL [row-level security](rls), and a
+//! [database for each organization](DatabasePerOrganization).
+//!
 //! ```no_run
 //! use laravel::model::{create, model};
 //! use laravel_organization::prelude::*;

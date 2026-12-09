@@ -100,7 +100,7 @@ user.authorize(OrganizationPolicy::invite, &acme).await?;
 // laravel organization:create "Acme" --owner dana@example.com     laravel organization:list
 ```
 
-`docs/api.md` lists every public type and method.
+`docs/api.md` lists every public type and method, and `docs/decisions.md` the design decisions, the limits and what's next.
 
 - [Installation](#installation)
 - [Organizations and projects](#organizations-and-projects): [settings and feature flags](#settings-and-feature-flags), [suspending, purging and exporting](#suspending-purging-and-exporting)
