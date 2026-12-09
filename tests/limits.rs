@@ -89,30 +89,6 @@ async fn a_scoped_models_reloads_by_key_fail_as_the_readme_says() {
 }
 
 #[laravel::test(app = common::create)]
-async fn insert_skips_the_hooks_and_writes_the_tenant_it_names() {
-    let taylor = user("Taylor").await;
-    let acme = organization("Acme", &taylor).await;
-    let globex = organization("Globex", &taylor).await;
-
-    // From Acme, an insert can name Globex: it runs no `creating` hook to refuse it...
-    let inserted = acme
-        .execute(|| {
-            Invoice::insert(row!([Invoice {
-                organization_id: globex.id,
-                number: "G-1"
-            }]))
-        })
-        .await
-        .unwrap();
-    assert_eq!(inserted, 1);
-    let theirs = globex
-        .execute(|| Invoice::scoped().pluck(Invoice::number))
-        .await
-        .unwrap();
-    assert_eq!(theirs, ["G-1"]);
-}
-
-#[laravel::test(app = common::create)]
 async fn upsert_of_a_scoped_table_needs_the_opt_out() {
     let taylor = user("Taylor").await;
     let acme = organization("Acme", &taylor).await;

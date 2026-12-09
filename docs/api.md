@@ -139,6 +139,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | --- | --- | --- |
 | `NoCurrentOrganization`, `NoCurrentProject` | 500 | Scoped code ran with no tenant current |
 | `UnscopedQuery { model, table, column, level }` | 500 | A query of a scoped table without its tenant column |
+| `UnscopedInsert { model, table, column, level }` | 500 | An insert of a scoped table that ran no hooks, such as `Invoice::insert`, inside a tenant |
 | `CrossTenantWrite { model, level }` | 403 | A write to another tenant's row, or moving a row |
 | `OrganizationNotFound(name)`, `ProjectNotFound(name)` | 404 | The request names nothing that exists |
 | `NoOrganizationNamed` | 404 | No resolver found a name |

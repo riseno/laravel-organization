@@ -224,8 +224,9 @@ fn normalize(sql: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// An insert gets its tenant from the model's `creating` hook. An upsert would also change the
-/// rows it conflicts with, of any tenant.
+/// An insert gets its tenant from the model's `creating` hook, so one that no hook checked, such
+/// as `Invoice::insert`, is refused while a tenant is current: the guard sees placeholders, not the
+/// tenant they bind. An upsert would also change the rows it conflicts with, of any tenant.
 fn check_insert<'a>(
     sql: &str,
     tables: impl IntoIterator<Item = &'a ScopedTable>,
@@ -241,9 +242,20 @@ fn check_insert<'a>(
     if sql.contains(" on conflict ") || sql.contains(" on duplicate key update ") {
         return Err(unscoped(table));
     }
-    if sql.contains(" returning ") {
-        // The insert reads the row back itself, so the hooks' check isn't needed after it...
-        current::take_checked_write(table.table);
+    // An insert that reads the row back itself uses up the hooks' check; MySQL's reads it back
+    // by key next, which uses it up then...
+    let checked = if sql.contains(" returning ") {
+        current::take_checked_write(table.table)
+    } else {
+        current::has_checked_write(table.table)
+    };
+    if !checked && table.level.current().is_some() {
+        return Err(Error::UnscopedInsert {
+            model: table.model,
+            table: table.table,
+            column: table.column,
+            level: table.level.name(),
+        });
     }
     Ok(())
 }

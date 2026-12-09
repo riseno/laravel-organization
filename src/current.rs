@@ -47,11 +47,15 @@ pub(crate) fn check_write(table: &str) {
     }
 }
 
+/// Whether the hooks of a row of `table` checked it for this write.
+pub(crate) fn has_checked_write(table: &str) -> bool {
+    Context::current().is_some()
+        && context::get_hidden::<String>(CHECKED_WRITE).as_deref() == Some(table)
+}
+
 /// Whether the hooks of a row of `table` checked it for this write, which uses up the check.
 pub(crate) fn take_checked_write(table: &str) -> bool {
-    if Context::current().is_none()
-        || context::get_hidden::<String>(CHECKED_WRITE).as_deref() != Some(table)
-    {
+    if !has_checked_write(table) {
         return false;
     }
     context::forget_hidden(CHECKED_WRITE);

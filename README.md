@@ -46,6 +46,7 @@ user.invoices().filter(Invoice::tenant_scope());     // a relation, in the tenan
 pub async fn show(Scoped(invoice): Scoped<Invoice>)  // route binding, in the tenant
 Invoice::without_organization_scope().get().await?;  // every organization's, on purpose
 Invoice::all().await?;                               // Err(UnscopedQuery): forgot the scope
+Invoice::insert(rows).await?;                        // Err(UnscopedInsert): runs no hooks; create!([..]) does
 
 // Validation within the organization
 #[validate(required, unique(Invoice::number, filter = Invoice::tenant_scope()))]
@@ -290,6 +291,7 @@ update!(Invoice::scoped() { paid: true }).await?;
 
 - **Reads, updates and deletes** start from `Invoice::scoped()`, which keeps the current organization's rows. For a relation or an eager load, filter with `Invoice::tenant_scope()`: `user.invoices().filter(Invoice::tenant_scope())`, or `User::invoices.query(|q| q.filter(Invoice::tenant_scope()))`.
 - **Creates** fill in the current organization. A create that names another one fails with `CrossTenantWrite`; outside any organization, as in a seeder, a create names its own.
+- **Inserts** that run no hooks, `Invoice::insert(rows)` and `db::table("invoices").insert(..)`, fail with `UnscopedInsert` inside an organization, since nothing could fill in or check their `organization_id`. Create many rows with `create!([Invoice { .. }, Invoice { .. }])`, which fills it in, or insert inside `without_organization_scope(..)`, naming each row's. Outside any organization, as in a seeder, an insert names its own.
 - **A model's own writes**, `update!(invoice { .. })` and `invoice.delete()`, check that the row is the current organization's.
 - **No current organization fails closed**: `Invoice::scoped()` and creates fail with `NoCurrentOrganization` instead of reading or writing every row.
 - **Crossing organizations is explicit**: `Invoice::without_organization_scope()` reads every organization's rows, and `without_organization_scope(async { .. })` lets the code inside read and write across them.
@@ -340,18 +342,18 @@ Laravel Rust's `#[model]` generates `Invoice::all()`, `find()`, `query()`, route
 1. **A typed API**: `scoped()`, `tenant_scope()`, `Scoped<M>`, and hooks that fill in and check the tenant on every model write.
 2. **A guard** that makes forgetting the scope an error. The provider registers a `before_executing` callback on every connection, and `#[belongs_to_organization]` registers the model's table. Before a select, update or delete of a scoped table runs, the guard checks that its condition compares the tenant column. One that doesn't fails with `UnscopedQuery`, naming the model and the fix, so `Invoice::all()`, `Invoice::find(id)`, `taylor.invoices().get()`, a bulk `update!` and plain route binding fail rather than return or change another organization's rows. A model's own update or delete names only its key, so the guard lets it through only right after the model's hooks checked its tenant. An update that sets the tenant column is refused. With no current organization, `scoped()` compares the column with `NULL`, which matches no row, and the guard turns that into `NoCurrentOrganization`.
 
-The guard reads each driver's SQL alike, and SQL written by hand: it ignores case, quoting and spacing. On MySQL, which has no `returning`, `create!` reads the new row back by its key, which the guard allows right after the model's `creating` hook. An upsert of a scoped table, which would overwrite whichever row it conflicts with, is refused outside `without_organization_scope`. CI runs the suite on SQLite, PostgreSQL 16 and MySQL 8.4.
+The guard reads each driver's SQL alike, and SQL written by hand: it ignores case, quoting and spacing. On MySQL, which has no `returning`, `create!` reads the new row back by its key, which the guard allows right after the model's `creating` hook. An insert of a scoped table passes right after the model's `creating` hook filled in and checked its tenant, as `create!`'s does; one that ran no hook is refused inside a tenant with `UnscopedInsert`. An upsert of a scoped table, which would overwrite whichever row it conflicts with, is refused outside `without_organization_scope`. CI runs the suite on SQLite, PostgreSQL 16 and MySQL 8.4.
 
 The limits, which `tests/scoping.rs` and `tests/limits.rs` pin down:
 
 - The guard reads the SQL, not the bound values: a hand-written `filter(Invoice::organization_id.eq(other))` is an explicit choice it lets through, as is `without_organization_scope`.
 - `invoice.refresh()`, `fresh()` and `update_values()` read by key alone, like `find`, so they fail on a scoped model: read it again with `Invoice::scoped().find(id)`.
 - A queued job that carries a scoped model fails, because the worker reloads it by key alone. Carry its key and read it with `scoped()`, which works: the job runs in its organization.
-- `insert` runs no hooks, so it writes the tenant it's given, even another organization's.
+- `insert` runs no hooks, and the guard sees its placeholders, not the values they bind, so it can't fill in or check the tenant: inside a tenant, it's refused rather than trusted.
 - Raw `db::query!` and `db::table` reads, updates and deletes of a scoped table must compare its tenant column too, unqualified or qualified with the table's name; a column qualified with an alias, as `i.organization_id`, isn't recognized, and the query fails closed.
 - The `unique` and `exists` validation rules need the tenant scope as their filter, or `Rule::unique_in_organization`, and a `unique` rule's `ignore = route(..)` binds the row unscoped and fails: see [validation](#validation).
 
-**The upstream hook that would make it automatic**: in `laravel-rust-database`, have `model::__query::<M>()`, which every model query starts from (`query()`, `all()`, `find()`, relations, route binding, the queue's reload), apply a scope trait that `#[model]` implements as a no-op, the way it implements `Hooks`: `trait Scopes { fn scope(query: Builder<Self>) -> Builder<Self> { query } }`, opted into with `#[model(scopes)]`, with `Builder::without_scopes()` to opt out. `#[belongs_to_organization]` would implement it, `Invoice::all()` would be scoped like Eloquent's global scopes, and the guard could stay as a check rather than the enforcement.
+**The upstream hook that would make it automatic**: in `laravel-rust-database`, have `model::__query::<M>()`, which every model query starts from (`query()`, `all()`, `find()`, relations, route binding, the queue's reload), apply a scope trait that `#[model]` implements as a no-op, the way it implements `Hooks`: `trait Scopes { fn scope(query: Builder<Self>) -> Builder<Self> { query } }`, opted into with `#[model(scopes)]`, with `Builder::without_scopes()` to opt out. For inserts, a `Hooks::inserting(rows: &mut [Values])` that `Model::insert` and `upsert` call would let the package fill in the tenant there too. `#[belongs_to_organization]` would implement it, `Invoice::all()` would be scoped like Eloquent's global scopes, and the guard could stay as a check rather than the enforcement.
 
 PostgreSQL row-level security, the database's own enforcement, comes in a later version.
 

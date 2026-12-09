@@ -40,6 +40,21 @@ pub enum Error {
         /// `organization` or `project`.
         level: &'static str,
     },
+    /// An insert of a scoped model's table ran no hooks, as `Invoice::insert` and
+    /// `db::table("invoices").insert(..)` don't, so nothing filled in or checked its tenant.
+    #[error(
+        "`{model}::insert` and `db::table(\"{table}\").insert(..)` run no hooks, so nothing fills in or checks `{column}`, and the rows could go to any {level}. Create them with `create!({model} {{ .. }})` or a list, `create!([..])`, which fill in the current {level}, or insert inside `without_organization_scope(..)`, naming each row's `{column}`."
+    )]
+    UnscopedInsert {
+        /// The model, such as `Invoice`.
+        model: &'static str,
+        /// The model's table.
+        table: &'static str,
+        /// The tenant column, `organization_id` or `project_id`.
+        column: &'static str,
+        /// `organization` or `project`.
+        level: &'static str,
+    },
     /// A write would put a row in, or change a row of, another tenant than the current one.
     #[error(
         "This `{model}` belongs to another {level}. Write it inside `without_organization_scope(..)` if you mean to."

@@ -150,3 +150,18 @@ Rule::exists_in_organization(Customer::id)
 `DatabaseRules` is, and takes a scoped model's column, so a column of an unscoped model doesn't
 compile. A rule without the scope reads the table unscoped, and the guard fails it with
 `UnscopedQuery`, whose message names both forms.
+
+## Inserts check the tenant
+
+```rust
+acme.execute(|| Invoice::insert(rows)).await;            // Err(UnscopedInsert): no hooks ran
+acme.execute(|| db::table("invoices").insert(row)).await; // Err(UnscopedInsert)
+acme.execute(|| create!([Invoice { number: "1" }, Invoice { number: "2" }])).await?; // filled in
+without_organization_scope(Invoice::insert(rows)).await?; // on purpose, naming each organization_id
+Invoice::insert(rows).await?;                             // outside any tenant, as a seeder
+```
+
+`#[model]` generates `insert` itself and runs no hook for it, and the guard sees placeholders, not
+the bound values, so it can neither fill in nor check the column. It refuses instead: an insert of
+a scoped table passes only right after the model's `creating` hook checked it, as `create!`'s
+does, inside `without_organization_scope`, or with no tenant of its level current.
