@@ -1,4 +1,4 @@
-//! The limits the README pins down: what the guard refuses beyond the model's API, and what
+//! The limits docs/scoping.md lists: what the guard refuses beyond the model's API, and what
 //! goes around the hooks.
 
 mod common;

@@ -186,22 +186,24 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 
 ## Events
 
-| Event | Fields |
-| --- | --- |
-| `OrganizationCreated` | `organization` |
-| `OrganizationTrashed`, `OrganizationRestored` | `organization` |
-| `ProjectCreated`, `ProjectTrashed`, `ProjectRestored` | `project` |
-| `MemberInvited` | `organization, invitation` |
-| `InvitationDeclined`, `InvitationRevoked` | `invitation` |
-| `MemberJoined` | `organization, user_id, role, invitation: Option<Invitation>` |
-| `MemberRemoved` | `organization, user_id` |
-| `RoleChanged` | `organization, level, tenant_id, user_id, from, to` |
-| `OwnershipTransferred` | `organization, from, to` |
-| `OrganizationSwitched` | `organization, user_id` |
-| `OrganizationSuspended`, `OrganizationUnsuspended`, `OrganizationPurged` | `organization` |
-| `OrganizationExported` | `organization, disk, path` |
-| `ImpersonationStarted`, `ImpersonationStopped` | `organization, impersonator_id, user_id` |
-| `DomainVerified`, `DomainUnverified` | `organization, domain` |
+| Event | Fields | When |
+| --- | --- | --- |
+| `OrganizationCreated` | `organization` | After every create of the model |
+| `ProjectCreated` | `project` | After every create of the model |
+| `OrganizationTrashed`, `OrganizationRestored` | `organization` | `trash()` and `restore()` |
+| `ProjectTrashed`, `ProjectRestored` | `project` | `trash()` and `restore()` |
+| `MemberInvited` | `organization, invitation` | An email invitation is sent or a link created |
+| `InvitationDeclined`, `InvitationRevoked` | `invitation` | `decline()` and `revoke()` |
+| `MemberJoined` | `organization, user_id, role, invitation: Option<Invitation>` | `accept()`, `join()` or `add_member()` in an organization, with the invitation if any |
+| `MemberRemoved` | `organization, user_id` | `remove_member()` in an organization |
+| `RoleChanged` | `organization, level, tenant_id, user_id, from, to` | A role changes in an organization, or a project's override is set or cleared |
+| `OwnershipTransferred` | `organization, from, to` | `transfer_ownership()` |
+| `OrganizationSwitched` | `organization, user_id` | `switch_to()` |
+| `OrganizationSuspended`, `OrganizationUnsuspended` | `organization` | `suspend()` and `unsuspend()` |
+| `OrganizationPurged` | `organization` | `purge()`, by hand or by `organization:purge` |
+| `OrganizationExported` | `organization, disk, path` | `export()`, with the `disk` and `path` it was written to |
+| `ImpersonationStarted`, `ImpersonationStopped` | `organization, impersonator_id, user_id` | `auth.impersonate()` and `auth.leave_impersonation()` |
+| `DomainVerified`, `DomainUnverified` | `organization, domain` | A custom domain's TXT record is found, or is gone |
 
 ## Commands
 

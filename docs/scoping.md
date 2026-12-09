@@ -1,0 +1,98 @@
+# How the scope is enforced
+
+Laravel Rust's `#[model]` generates `Invoice::all()`, `find()`, `query()`, route binding and the
+queue's model reloads, and gives a package no hook into the queries they start: there are hooks
+for single-model writes, and none for reads. So the scope can't be added to `Invoice::all()`.
+Instead, the package has two parts:
+
+1. **A typed API**: `scoped()`, `tenant_scope()`, `Scoped<M>`, and hooks that fill in and check
+   the tenant on every model write.
+2. **A guard** that makes forgetting the scope an error.
+
+## The guard
+
+The provider registers a `before_executing` callback on every connection, and
+`#[belongs_to_organization]` registers the model's table with it.
+
+- **Reads, updates and deletes**: before one of a scoped table runs, the guard checks that its
+  condition compares the tenant column. One that doesn't fails with `UnscopedQuery`, naming the
+  model and the fix, so `Invoice::all()`, `Invoice::find(id)`, `dana.invoices().get()`, a bulk
+  `update!` and plain route binding fail rather than return or change another organization's
+  rows.
+- **A model's own update or delete** names only its key, so the guard lets it through only right
+  after the model's hooks checked its tenant. An update that sets the tenant column is refused.
+- **No current organization**: `scoped()` compares the column with `NULL`, which matches no row,
+  and the guard turns that into `NoCurrentOrganization`.
+- **Inserts** pass right after the model's `creating` hook filled in and checked their tenant, as
+  `create!`'s do; one that ran no hook is refused inside a tenant with `UnscopedInsert`.
+- **Upserts** of a scoped table, which would overwrite whichever row they conflict with, are
+  refused outside `without_organization_scope`.
+- **Each driver's SQL, and SQL written by hand**, read alike: the guard ignores case, quoting and
+  spacing. On MySQL, which has no `returning`, `create!` reads the new row back by its key, which
+  the guard allows right after the model's `creating` hook.
+
+## Limits
+
+`tests/scoping.rs` and `tests/limits.rs` pin these down:
+
+- The guard reads the SQL, not the bound values: a hand-written
+  `filter(Invoice::organization_id.eq(other))` is an explicit choice it lets through, as is
+  `without_organization_scope`.
+- `invoice.refresh()`, `fresh()` and `update_values()` read by key alone, like `find`, so they fail
+  on a scoped model: read it again with `Invoice::scoped().find(id)`.
+- A queued job that carries a scoped model fails, because the worker reloads it by key alone.
+  Carry its key and read it with `scoped()`, which works: the job runs in its organization.
+- `insert` runs no hooks, and the guard sees its placeholders, not the values they bind, so it
+  can't fill in or check the tenant: inside a tenant, it's refused rather than trusted.
+- Raw `db::query!` and `db::table` reads, updates and deletes of a scoped table must compare its
+  tenant column too, unqualified or qualified with the table's name. A column qualified with an
+  alias, as `i.organization_id`, isn't recognized, and the query fails closed.
+- The `unique` and `exists` validation rules need the tenant scope as their filter, or
+  `Rule::unique_in_organization`. A `unique` rule's `ignore = route(..)` binds the row unscoped
+  and fails: ignore the row by its key instead.
+
+## Row-level security
+
+`rls::enable` enables and forces row-level security on the table. With `row_level_security()`,
+the first statement of each request's transaction sets `laravel_organization.organization_id`
+with `set_config(.., true)`, the same as `SET LOCAL`, so the policy sees it until the request ends.
+
+- The policy lets every row through when no organization is set, so commands, jobs, migrations
+  and the purge work as before: it guards requests, and the guard stays the first line everywhere.
+- A request holds its connection until it's done, a task it spawns with `laravel::task::spawn`
+  can't query, as in any transaction, and a statement that fails ends the transaction for the rest
+  of the request.
+- Forcing the policy applies it to the table's owner, usually the application's role, but
+  superusers and roles with `BYPASSRLS` still see every row.
+- Leave it off `organization_domains`: verifying a domain checks every organization's.
+
+## Upstream hooks
+
+What a package can't do on Laravel Rust 0.3.0, and the hook in `laravel-rust-database` that would
+let it:
+
+- **Scoping every model query.** Have `model::__query::<M>()`, which every model query starts from
+  (`query()`, `all()`, `find()`, relations, route binding, the queue's reload), apply a scope trait
+  that `#[model]` implements as a no-op, the way it implements `Hooks`:
+  `trait Scopes { fn scope(query: Builder<Self>) -> Builder<Self> { query } }`, opted into with
+  `#[model(scopes)]`, with `Builder::without_scopes()` to opt out. `#[belongs_to_organization]`
+  would implement it, `Invoice::all()` would be scoped like Eloquent's global scopes, and the guard
+  could stay as a check rather than the enforcement.
+- **Filling in an insert's tenant.** A `Hooks::inserting(rows: &mut [Values])` that `Model::insert`
+  and `upsert` call would let the package fill in the tenant there too, instead of refusing them
+  inside a tenant.
+- **Row-level security per query.** The framework runs SQL on a pooled connection only when it
+  opens one (`init_sql`), and `before_executing` is synchronous, so a package can't set the tenant
+  on the connection a query checks out; a transaction is the one place it can pin one. A checkout
+  hook, `db::manager().on_checkout(|connection| async { .. })` with a matching `on_checkin`, or
+  session variables the pool applies from the context, as
+  `Connection::session_settings(|| vec![("laravel_organization.organization_id", id)])` with `SET`
+  on checkout and `RESET` on return, would let each query run with its tenant, without a
+  transaction around the request.
+- **Keeping a model on the central database.** `#[model(connection = "..")]` is a constant, and
+  `using_connection` moves every model, so with a database for each organization, code in an
+  organization's request reaches the central tables with `central(|| ..)`. A connection resolver
+  that `__query` consults, `db::manager().route(|model: &ModelMeta| Option<String>)`, would keep
+  them there.
+- **A custom storage disk.** The framework has no custom-disk hook, so `storage()` prefixes paths
+  on the existing disks.
