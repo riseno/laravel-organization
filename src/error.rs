@@ -28,7 +28,7 @@ pub enum Error {
     /// A query reads or changes a scoped model's table without its tenant column, so it would
     /// see every organization's rows.
     #[error(
-        "`{model}` is scoped to the current {level}, but this query reads or changes `{table}` without `{column}`, so it would see every {level}'s rows. Start it from `{model}::scoped()`, filter a relation with `.filter({model}::tenant_scope())`, or read across tenants with `{model}::without_organization_scope()`."
+        "`{model}` is scoped to the current {level}, but this query reads or changes `{table}` without `{column}`, so it would see every {level}'s rows. Start it from `{model}::scoped()`, filter a relation with `.filter({model}::tenant_scope())`, or read across tenants with `{model}::without_organization_scope()`. A `unique` or `exists` rule takes `filter = {model}::tenant_scope()`, or use `Rule::unique_in_organization(..)`."
     )]
     UnscopedQuery {
         /// The model, such as `Invoice`.

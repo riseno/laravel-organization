@@ -6,10 +6,12 @@
 use laravel::auth::{Authenticatable, Authenticate, Authenticated, RememberToken};
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
-use laravel::model::{self, HasMany, create, model};
+use laravel::http::Request;
+use laravel::model::{self, HasMany, create, model, update};
 use laravel::routing::Router;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
+use laravel::validation::{Rule, Rules, Valid, ValidatesRequest};
 use laravel_organization::OrganizationServiceProvider;
 use laravel_organization::prelude::*;
 use serde_json::{Value, json};
@@ -160,6 +162,9 @@ fn routes(route: &mut Router) {
                 environment,
             );
             route.get("/invoices", invoices);
+            route.post("/invoices", store_invoice);
+            route.put("/invoices/{invoice}", update_invoice);
+            route.post("/unscoped-invoices", store_unscoped_invoice);
             route.get("/slow-invoices", slow_invoices);
             route.get("/invoices/{invoice}", invoice);
             route.get("/bound/{invoice}", bound_invoice);
@@ -216,6 +221,76 @@ pub async fn slow_invoices() -> laravel::Result<Json<Value>> {
     Ok(Json(
         json!({ "before": before, "after": after, "invoices": invoices }),
     ))
+}
+
+/// An invoice's number is unique within its organization, and its project is one of the
+/// organization's.
+#[laravel::input]
+#[validate(authenticated)]
+pub struct StoreInvoice {
+    #[validate(required, unique(Invoice::number, filter = Invoice::tenant_scope()))]
+    pub number: String,
+    #[validate(exists(Project::id, filter = Project::tenant_scope()))]
+    pub project_id: Option<i64>,
+}
+
+pub async fn store_invoice(Valid(input): Valid<StoreInvoice>) -> laravel::Result<String> {
+    Ok(create!(Invoice {
+        number: input.number
+    })
+    .await?
+    .number)
+}
+
+/// The same rules, from a `rules` function, keeping the invoice's own number.
+#[laravel::input]
+pub struct UpdateInvoice {
+    pub number: String,
+    pub project_id: Option<i64>,
+}
+
+impl ValidatesRequest for UpdateInvoice {
+    async fn authorize(request: &Request) -> laravel::Result<bool> {
+        request.authenticated().await
+    }
+
+    async fn rules(&self, request: &Request, rules: Rules) -> laravel::Result<Rules> {
+        let invoice = request
+            .route("invoice")
+            .and_then(|id| id.parse::<i64>().ok());
+        Ok(rules
+            .field(
+                "number",
+                (
+                    Rule::required(),
+                    Rule::unique_in_organization(Invoice::number).ignore(invoice),
+                ),
+            )
+            .field("project_id", [Rule::exists_in_organization(Project::id)]))
+    }
+}
+
+pub async fn update_invoice(
+    Scoped(mut invoice): Scoped<Invoice>,
+    Valid(input): Valid<UpdateInvoice>,
+) -> laravel::Result<String> {
+    update!(invoice {
+        number: input.number
+    })
+    .await?;
+    Ok(invoice.number)
+}
+
+/// The framework's `unique` without the tenant scope, which the guard refuses.
+#[laravel::input]
+#[validate(authenticated)]
+pub struct StoreUnscopedInvoice {
+    #[validate(required, unique(Invoice::number))]
+    pub number: String,
+}
+
+pub async fn store_unscoped_invoice(Valid(input): Valid<StoreUnscopedInvoice>) -> String {
+    input.number
 }
 
 pub async fn environment(Scoped(environment): Scoped<Environment>) -> String {

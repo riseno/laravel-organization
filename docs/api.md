@@ -96,6 +96,9 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `BelongsToProject` | `M::without_project_scope() -> Builder<M>` | Every project's rows in the current organization |
 | `Scoped<M>` | extractor | Route model binding within the current tenant; another tenant's key is a `404` |
 | `hooks::creating`, `hooks::updating`, `hooks::deleting` | fns | The tenant checks, for a model with `#[model(hooks)]` of its own |
+| `OrganizationRules` | `Rule::unique_in_organization(M::column) -> Unique` | The framework's `unique`, within the current tenant; `ignore`, `filter` and `message` work on it |
+| | `Rule::exists_in_organization(M::column) -> Exists` | The framework's `exists`, within the current tenant |
+| | `#[validate(unique(M::column, filter = M::tenant_scope()))]` | The same, in an attribute; `exists` too |
 | `Isolation` | `connection(&Organization) -> Option<String>`, `scopes_rows() -> bool` | How tenants are kept apart |
 | `SharedDatabase` | `Isolation` | One database, rows scoped by their tenant column; the only mode so far |
 

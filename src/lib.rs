@@ -76,6 +76,7 @@ mod scope;
 mod service_provider;
 mod tenant;
 mod user;
+mod validation;
 
 pub use async_trait::async_trait;
 pub use config::{OrganizationConfig, Resolver};
@@ -101,6 +102,7 @@ pub use scope::{BelongsToProject, BelongsToTenant, Scoped};
 pub use service_provider::OrganizationServiceProvider;
 pub use tenant::Tenant;
 pub use user::HasOrganizations;
+pub use validation::OrganizationRules;
 
 /// Scopes a model to the current organization. Put it above `#[model]`; the model needs a
 /// `pub organization_id: i64` field.
@@ -181,8 +183,9 @@ pub use laravel_organization_macros::belongs_to_project;
 pub mod prelude {
     pub use crate::{
         BelongsToProject, BelongsToTenant, Current, HasOrganizations, IdentifyOrganization,
-        Invitation, Organization, OrganizationPolicy, Project, ProjectPolicy, Role, Scoped, Tenant,
-        belongs_to_organization, belongs_to_project, without_organization_scope,
+        Invitation, Organization, OrganizationPolicy, OrganizationRules, Project, ProjectPolicy,
+        Role, Scoped, Tenant, belongs_to_organization, belongs_to_project,
+        without_organization_scope,
     };
 }
 

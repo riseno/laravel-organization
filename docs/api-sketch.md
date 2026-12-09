@@ -1,4 +1,6 @@
-# API sketch (pass 1)
+# API sketch
+
+## Pass 1
 
 The public API, drafted before the code and kept to it. Changes made while writing the tests:
 `execute` takes a closure, since a query built before the tenant is current isn't scoped to it;
@@ -119,3 +121,32 @@ user.can(ProjectPolicy::update, &project).await?;
 laravel organization:create "Acme" --owner dana@example.com
 laravel organization:list
 ```
+
+# Pass 2
+
+Each feature's API, drafted before its code. Where the code changed it, the note under the
+sketch says why.
+
+## Tenant-aware validation rules
+
+```rust
+// In an attribute: the framework's `unique` and `exists`, filtered to the current tenant
+#[laravel::input]
+#[validate(authenticated)]
+pub struct StoreInvoice {
+    #[validate(required, unique(Invoice::number, filter = Invoice::tenant_scope()))]
+    number: String,
+    #[validate(required, exists(Customer::id, filter = Customer::tenant_scope()))]
+    customer_id: i64,
+}
+
+// In a `rules` function: one call each, the framework's `Unique` and `Exists` builders
+use laravel_organization::OrganizationRules;      // in the prelude
+Rule::unique_in_organization(Invoice::number).ignore(invoice_id)
+Rule::exists_in_organization(Customer::id)
+```
+
+`OrganizationRules` is implemented for `laravel::validation::Rule`, as the framework's
+`DatabaseRules` is, and takes a scoped model's column, so a column of an unscoped model doesn't
+compile. A rule without the scope reads the table unscoped, and the guard fails it with
+`UnscopedQuery`, whose message names both forms.

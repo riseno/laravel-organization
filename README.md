@@ -47,6 +47,11 @@ pub async fn show(Scoped(invoice): Scoped<Invoice>)  // route binding, in the te
 Invoice::without_organization_scope().get().await?;  // every organization's, on purpose
 Invoice::all().await?;                               // Err(UnscopedQuery): forgot the scope
 
+// Validation within the organization
+#[validate(required, unique(Invoice::number, filter = Invoice::tenant_scope()))]
+Rule::unique_in_organization(Invoice::number).ignore(id);   // in a `rules` function
+Rule::exists_in_organization(Customer::id);
+
 // Policies, events, commands
 user.authorize(OrganizationPolicy::invite, &acme).await?;
 // OrganizationCreated, ProjectCreated, MemberInvited, MemberJoined, RoleChanged, OwnershipTransferred, ...
@@ -60,7 +65,7 @@ user.authorize(OrganizationPolicy::invite, &acme).await?;
 - [Members and roles](#members-and-roles)
 - [Invitations](#invitations)
 - [The current organization](#the-current-organization)
-- [Scoped models](#scoped-models): [how the scope is enforced](#how-the-scope-is-enforced)
+- [Scoped models](#scoped-models): [validation](#validation), [how the scope is enforced](#how-the-scope-is-enforced)
 - [Policies](#policies), [events](#events), [commands](#commands), [configuration](#configuration)
 - [Testing](#testing)
 - [Trying it out](#trying-it-out)
@@ -293,6 +298,41 @@ update!(Invoice::scoped() { paid: true }).await?;
 
 A model with hooks of its own, `#[model(hooks)]`, calls `laravel_organization::hooks::{creating, updating, deleting}` from them.
 
+### Validation
+
+The framework's `unique` and `exists` rules take the model's `tenant_scope()` as their filter, so an invoice number has to be unique in its organization only, and a customer has to be one of the organization's:
+
+```rust
+#[laravel::input]
+#[validate(authenticated)]
+pub struct StoreInvoice {
+    #[validate(required, unique(Invoice::number, filter = Invoice::tenant_scope()))]
+    number: String,
+    #[validate(required, exists(Customer::id, filter = Customer::tenant_scope()))]
+    customer_id: i64,
+}
+```
+
+In a `rules` function, `Rule::unique_in_organization` and `Rule::exists_in_organization` from `OrganizationRules`, in the prelude, are the same rules: the framework's `Unique` and `Exists` builders, filtered. An edit form keeps its row's own value with `ignore`:
+
+```rust
+impl ValidatesRequest for UpdateInvoice {
+    async fn authorize(request: &Request) -> laravel::Result<bool> {
+        request.authenticated().await
+    }
+
+    // PUT /invoices/{invoice}
+    async fn rules(&self, request: &Request, rules: Rules) -> laravel::Result<Rules> {
+        let invoice = request.route("invoice").and_then(|id| id.parse::<i64>().ok());
+        Ok(rules
+            .field("number", [Rule::unique_in_organization(Invoice::number).ignore(invoice)])
+            .field("customer_id", [Rule::exists_in_organization(Customer::id)]))
+    }
+}
+```
+
+The rules read the current project's rows for a project model. With no tenant current they fail with `NoCurrentOrganization`, and a `unique` or `exists` without the filter fails with `UnscopedQuery`, as any unscoped query of the table does. `ignore = route("invoice")` finds the row by plain route binding, which the guard refuses for a scoped model, so ignore the row by its key as above.
+
 ### How the scope is enforced
 
 Laravel Rust's `#[model]` generates `Invoice::all()`, `find()`, `query()`, route binding and the queue's model reloads, and gives a package no hook into the queries they start: there are hooks for single-model writes, and none for reads. So the scope can't be added to `Invoice::all()`. Instead:
@@ -309,7 +349,7 @@ The limits, which `tests/scoping.rs` and `tests/limits.rs` pin down:
 - A queued job that carries a scoped model fails, because the worker reloads it by key alone. Carry its key and read it with `scoped()`, which works: the job runs in its organization.
 - `insert` runs no hooks, so it writes the tenant it's given, even another organization's.
 - Raw `db::query!` and `db::table` reads, updates and deletes of a scoped table must compare its tenant column too, unqualified or qualified with the table's name; a column qualified with an alias, as `i.organization_id`, isn't recognized, and the query fails closed.
-- The `unique` and `exists` validation rules read the table unscoped and fail on it.
+- The `unique` and `exists` validation rules need the tenant scope as their filter, or `Rule::unique_in_organization`, and a `unique` rule's `ignore = route(..)` binds the row unscoped and fails: see [validation](#validation).
 
 **The upstream hook that would make it automatic**: in `laravel-rust-database`, have `model::__query::<M>()`, which every model query starts from (`query()`, `all()`, `find()`, relations, route binding, the queue's reload), apply a scope trait that `#[model]` implements as a no-op, the way it implements `Hooks`: `trait Scopes { fn scope(query: Builder<Self>) -> Builder<Self> { query } }`, opted into with `#[model(scopes)]`, with `Builder::without_scopes()` to opt out. `#[belongs_to_organization]` would implement it, `Invoice::all()` would be scoped like Eloquent's global scopes, and the guard could stay as a check rather than the enforcement.
 
