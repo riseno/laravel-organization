@@ -47,6 +47,10 @@ pub struct OrganizationConfig {
     /// Route it to a handler that calls [`Invitation::accept`](crate::Invitation::accept).
     #[env("ORGANIZATION_INVITATION_URL", default = "/invitations/{token}")]
     pub invitation_url: String,
+    /// How many days a [trashed](crate::Organization::trash) organization waits before the
+    /// daily `organization:purge` [purges](crate::Organization::purge) it: 30.
+    #[env("ORGANIZATION_PURGE_AFTER_DAYS", default = 30)]
+    pub purge_after_days: u32,
     /// Every role, highest first. Set it with
     /// [`OrganizationServiceProvider::roles`](crate::OrganizationServiceProvider::roles).
     #[section(default = Role::DEFAULT.to_vec())]

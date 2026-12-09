@@ -1,0 +1,251 @@
+//! Suspending an organization, trashing it for a grace period before the daily purge, and
+//! exporting its rows.
+
+mod common;
+
+use common::{Invoice, InvoiceLine, Task, organization, user};
+use laravel::event;
+use laravel::model::create;
+use laravel::storage;
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
+use laravel_organization::prelude::*;
+use laravel_organization::{
+    OrganizationExported, OrganizationPurged, OrganizationSuspended, OrganizationUnsuspended,
+};
+
+struct World {
+    taylor: common::User,
+    acme: Organization,
+    globex: Organization,
+}
+
+/// Acme and Globex, each with an invoice and its line, a project and its task, and a member.
+async fn world() -> World {
+    let taylor = user("Taylor").await;
+    let dana = user("Dana").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+    for organization in [&acme, &globex] {
+        organization.add_member(&dana, Role::Member).await.unwrap();
+        let invoice = organization
+            .execute(|| create!(Invoice { number: "1001" }))
+            .await
+            .unwrap();
+        organization
+            .execute(|| {
+                create!(InvoiceLine {
+                    invoice_id: invoice.id,
+                    description: "Hosting"
+                })
+            })
+            .await
+            .unwrap();
+        let website = create!(organization.projects() { name: "Website" })
+            .await
+            .unwrap();
+        website
+            .execute(|| create!(Task { title: "Launch" }))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    World {
+        taylor,
+        acme,
+        globex,
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_suspended_organization_is_refused_until_its_unsuspended(app: Application) {
+    let events = event::fake()
+        .only::<OrganizationSuspended>()
+        .only::<OrganizationUnsuspended>();
+    let World {
+        taylor, mut acme, ..
+    } = world().await;
+    let stranger = user("Sam").await;
+    let dashboard = |user: &common::User| {
+        app.get("/dashboard")
+            .header("x-organization", "acme")
+            .acting_as(user)
+    };
+
+    acme.suspend().await.unwrap();
+    assert!(acme.suspended());
+    dashboard(&taylor)
+        .await
+        .assert_forbidden()
+        .assert_see("Acme is suspended");
+    dashboard(&taylor)
+        .header("accept", "application/json")
+        .await
+        .assert_forbidden()
+        .assert_json_path("message", json!("Acme is suspended. Ask its owner, or support, to restore it; nothing in it was deleted."));
+    // Someone outside it doesn't learn that it's suspended...
+    dashboard(&stranger)
+        .await
+        .assert_forbidden()
+        .assert_dont_see("suspended");
+
+    acme.unsuspend().await.unwrap();
+    dashboard(&taylor).await.assert_ok();
+    events.assert_dispatched_times::<OrganizationSuspended>(1);
+    events.assert_dispatched_times::<OrganizationUnsuspended>(1);
+}
+
+/// Every row of these tables that belongs to the organization, read across tenants.
+async fn rows_of(organization: &Organization) -> [u64; 4] {
+    let id = organization.id;
+    without_organization_scope(async {
+        [
+            Invoice::query()
+                .filter(Invoice::organization_id.eq(id))
+                .count()
+                .await
+                .unwrap(),
+            InvoiceLine::query()
+                .filter(InvoiceLine::organization_id.eq(id))
+                .count()
+                .await
+                .unwrap(),
+            Project::query()
+                .filter(Project::organization_id.eq(id))
+                .count()
+                .await
+                .unwrap(),
+            organization.members().await.unwrap().len() as u64,
+        ]
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn a_trashed_organization_is_purged_after_its_grace_period(app: Application) {
+    let events = event::fake().only::<OrganizationPurged>();
+    let World {
+        mut acme, globex, ..
+    } = world().await;
+
+    acme.trash().await.unwrap();
+    app.travel(29.days());
+    app.command("organization:purge").await.assert_successful();
+    assert!(Organization::find(acme.id).await.unwrap().is_some());
+
+    app.travel(2.days());
+    app.command("organization:purge")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Purged Acme (`acme`)");
+    assert!(Organization::find(acme.id).await.unwrap().is_none());
+    let tasks = without_organization_scope(Task::all()).await.unwrap();
+    assert_eq!(tasks.len(), 1, "only Globex's task is left");
+    assert_eq!(rows_of(&globex).await, [1, 1, 1, 2]);
+    events.assert_dispatched_where::<OrganizationPurged>(|event| event.organization.id == acme.id);
+}
+
+#[laravel::test(app = common::create)]
+async fn restoring_before_the_grace_period_ends_keeps_everything(app: Application) {
+    let World { mut acme, .. } = world().await;
+
+    acme.trash().await.unwrap();
+    app.travel(10.days());
+    acme.restore().await.unwrap();
+    app.travel(30.days());
+    app.command("organization:purge").await.assert_successful();
+
+    assert_eq!(rows_of(&acme).await, [1, 1, 1, 2]);
+}
+
+#[laravel::test(app = common::create)]
+async fn purge_deletes_rows_whose_foreign_keys_dont_cascade() {
+    let World { acme, globex, .. } = world().await;
+    let held = without_organization_scope(laravel::db::transaction(async |_| {
+        Invoice::query()
+            .filter(Invoice::organization_id.eq(acme.id))
+            .delete()
+            .await
+    }))
+    .await
+    .unwrap_err();
+    assert!(laravel::db::is_foreign_key_violation(&held), "{held}");
+
+    acme.clone().purge().await.unwrap();
+
+    assert!(Organization::find(acme.id).await.unwrap().is_none());
+    let lines = without_organization_scope(InvoiceLine::all())
+        .await
+        .unwrap();
+    assert!(lines.iter().all(|line| line.organization_id == globex.id));
+    assert_eq!(lines.len(), 1);
+}
+
+fn organizations_only() -> Application {
+    common::organizations_only().create()
+}
+
+#[laravel::test(app = organizations_only)]
+async fn purge_without_projects_skips_their_tables() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    acme.execute(|| create!(Invoice { number: "1001" }))
+        .await
+        .unwrap();
+
+    let export = acme.export().await.unwrap();
+    assert_eq!(export["invoices"].as_array().unwrap().len(), 1);
+    assert!(export.get("projects").is_none());
+    acme.clone().purge().await.unwrap();
+    assert!(Organization::find(acme.id).await.unwrap().is_none());
+}
+
+#[laravel::test(app = common::create)]
+async fn the_purge_runs_daily(app: Application) {
+    app.command("schedule:list")
+        .await
+        .assert_successful()
+        .assert_output_contains("organization:purge");
+}
+
+#[laravel::test(app = common::create)]
+async fn an_export_has_the_organizations_rows_and_no_one_elses() {
+    let World { acme, .. } = world().await;
+    acme.invite_link().create().await.unwrap();
+
+    let export = acme.export().await.unwrap();
+
+    assert_eq!(export["organization"]["slug"], "acme");
+    assert_eq!(export["memberships"].as_array().unwrap().len(), 1);
+    let invitation = &export["invitations"][0];
+    assert!(invitation.get("token_hash").is_none(), "{invitation}");
+    for table in ["invoices", "invoice_lines", "projects", "tasks"] {
+        let rows = export[table].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{table}: {rows:?}");
+    }
+    assert!(
+        export["invoices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|invoice| invoice["organization_id"] == acme.id)
+    );
+}
+
+#[laravel::test(app = common::create)]
+async fn an_export_may_be_written_to_a_disk() {
+    let local = storage::fake("local").unwrap();
+    let events = event::fake().only::<OrganizationExported>();
+    let World { acme, .. } = world().await;
+
+    acme.export().store("backups/acme.json").await.unwrap();
+    acme.export().disk("local").await.unwrap();
+
+    let written: serde_json::Value =
+        serde_json::from_slice(&local.get("backups/acme.json").await.unwrap()).unwrap();
+    assert_eq!(written["organization"]["name"], "Acme");
+    local.assert_exists("exports/acme.json").await;
+    events.assert_dispatched_where::<OrganizationExported>(|event| {
+        event.path.as_deref() == Some("exports/acme.json") && event.disk.as_deref() == Some("local")
+    });
+}

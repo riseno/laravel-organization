@@ -36,8 +36,9 @@ pub(crate) const SESSION_KEY: &str = "organization_id";
 ///
 /// [`OrganizationNotFound`](Error::OrganizationNotFound) or
 /// [`ProjectNotFound`](Error::ProjectNotFound), a `404`, for a name that matches nothing,
-/// [`Unauthenticated`](Error::Unauthenticated) for a guest, and
-/// [`NotAMember`](Error::NotAMember) for a user who isn't a member.
+/// [`Unauthenticated`](Error::Unauthenticated) for a guest,
+/// [`NotAMember`](Error::NotAMember) for a user who isn't a member, and
+/// [`Suspended`](Error::Suspended), a `403` page that says so, for a suspended organization.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IdentifyOrganization;
 
@@ -52,6 +53,12 @@ impl Middleware for IdentifyOrganization {
         let organization = find(&request, &config, user).await?;
         if membership::role_of(&organization, user).await?.is_none() {
             return Err(Error::NotAMember {
+                organization: organization.name,
+            }
+            .into());
+        }
+        if organization.suspended() {
+            return Err(Error::Suspended {
                 organization: organization.name,
             }
             .into());

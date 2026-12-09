@@ -38,6 +38,19 @@ pub struct User {
 
 impl HasOrganizations for User {}
 
+/// An invoice's line, whose foreign key to the invoice doesn't cascade. Declared before `Invoice`,
+/// so a purge, which meets the tables in reverse, tries the invoices first and has to come back.
+#[belongs_to_organization]
+#[model]
+pub struct InvoiceLine {
+    pub id: i64,
+    pub organization_id: i64,
+    pub invoice_id: i64,
+    pub description: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
 #[belongs_to_organization]
 #[model]
 pub struct Invoice {

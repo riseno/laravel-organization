@@ -13,19 +13,23 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.plans(impl PlanProvider)` | Seats and limits: a list, `[Plan, ..]`, or a provider of your own; `Unlimited` by default |
 | | `.isolation(impl Isolation)` | How tenants are kept apart; `SharedDatabase` by default |
 | `HasOrganizations` | `impl HasOrganizations for User {}` | The user as a member; needs `Model<Key = i64>` |
-| `OrganizationConfig` | section | `resolvers`, `header`, `project_header`, `domain`, `projects`, `personal`, `invitation_lifetime`, `invitation_url`, `roles` |
+| `OrganizationConfig` | section | `resolvers`, `header`, `project_header`, `domain`, `projects`, `personal`, `invitation_lifetime`, `invitation_url`, `purge_after_days`, `roles` |
 | `Resolver` | `Domain`, `Subdomain`, `Path`, `Header`, `Session` | `Resolver::ALL` is the default order; `.name()`; parses from its name |
 
 ## Tenants
 
 | Item | Signature | Does |
 | --- | --- | --- |
-| `Organization` | `#[model]`: `id, owner_id, name, slug, personal, domain, settings, deleted_at, created_at, updated_at` | Created with `create!(Organization { name, owner_id })`; slug from the name, unique; route key `slug` |
+| `Organization` | `#[model]`: `id, owner_id, name, slug, personal, domain, settings, deleted_at, suspended_at, created_at, updated_at` | Created with `create!(Organization { name, owner_id })`; slug from the name, unique; route key `slug` |
 | | `.projects()`, `.invitations()` | Relation queries |
 | | `Organization::current() -> Option<Organization>` | The current organization |
 | | `.make_current()`, `Organization::forget_current()` | Set or clear it |
 | | `.execute(\|\| work).await -> output` | Run `work` as this organization, then restore the previous |
-| | `.trash()`, `.restore()`, `.trashed() -> bool` | Soft deletes; `delete()` removes for good |
+| | `.trash()`, `.restore()`, `.trashed() -> bool` | Soft deletes, purged after `ORGANIZATION_PURGE_AFTER_DAYS`; `delete()` removes for good |
+| | `.suspend()`, `.unsuspend()`, `.suspended() -> bool` | `IdentifyOrganization` refuses a suspended organization with a `403` page |
+| | `.purge()` | Delete it with its memberships, invitations, projects and every scoped model's rows |
+| | `.export() -> Export` | Await for every row as JSON, keyed by table |
+| `Export` | `.store(path)`, `.disk(name)` | Write it to a file too: the default disk, `exports/{slug}.json` |
 | | `.transfer_ownership(&user)` | Make a member the owner; the old owner becomes the highest role below owner |
 | | `.invite(email) -> PendingInvitation` | Start an email invitation |
 | | `.invite_link() -> PendingInviteLink` | Start an invitation link |
@@ -139,6 +143,8 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `RoleChanged` | `organization, level, tenant_id, user_id, from, to` |
 | `OwnershipTransferred` | `organization, from, to` |
 | `OrganizationSwitched` | `organization, user_id` |
+| `OrganizationSuspended`, `OrganizationUnsuspended`, `OrganizationPurged` | `organization` |
+| `OrganizationExported` | `organization, disk, path` |
 
 ## Commands
 
@@ -146,6 +152,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | --- | --- |
 | `organization:create <name> --owner <email> [--slug <slug>] [--personal]` | Create an organization |
 | `organization:list [--trashed]` | List organizations with owner, member count and status |
+| `organization:purge` | Purge organizations trashed longer ago than `ORGANIZATION_PURGE_AFTER_DAYS`; scheduled daily |
 
 ## Error
 
@@ -159,6 +166,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `NoOrganizationNamed` | 404 | No resolver found a name |
 | `Unauthenticated` | 401 | A guest on an organization's route |
 | `NotAMember { organization }` | 403 | Not a member |
+| `Suspended { organization }` | 403 | A member's request to a suspended organization |
 | `AlreadyAMember { organization }`, `AlreadyInvited { email, organization }` | 409 | Duplicate membership or invitation |
 | `SeatLimitReached { organization, seats }` | 403 | The plan is full |
 | `PlanLimitReached { plan, limit, allowed }` | 403 | A create past a plan's limit, such as `projects` |

@@ -1,12 +1,15 @@
 use std::collections::HashMap;
 use std::ops::Deref;
 
+use futures_util::future::BoxFuture;
+
 use laravel::axum::extract::FromRequestParts;
 use laravel::axum::http::request::Parts;
 use laravel::db::{Builder, Condition, QueryInfo, col};
 use laravel::model::{Column, Model, ModelNotFound};
 use laravel::routing::Params;
 use laravel::routing::RouteModel;
+use serde::Serialize;
 
 use crate::{Error, Project, current};
 
@@ -151,7 +154,8 @@ pub trait BelongsToProject: BelongsToTenant {
     }
 }
 
-/// A scoped model's table, which the guard checks every query of.
+/// A scoped model's table, which the guard checks every query of, and an organization's export
+/// and purge read and delete.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct ScopedTable {
@@ -160,6 +164,36 @@ pub struct ScopedTable {
     pub key: &'static str,
     pub column: &'static str,
     pub level: Level,
+    pub export: fn(i64) -> BoxFuture<'static, laravel::Result<serde_json::Value>>,
+    pub purge: fn(i64) -> BoxFuture<'static, laravel::Result<u64>>,
+}
+
+/// The rows of a scoped model that belong to the organization, at either level.
+fn rows_of<M: BelongsToTenant>(organization_id: i64) -> Builder<M> {
+    let TenantColumn { level, column } = M::__TENANT;
+    M::__query().filter(match level {
+        Level::Organization => column.eq(organization_id),
+        Level::Project => column.is_in(
+            Project::query()
+                .filter(Project::organization_id.eq(organization_id))
+                .select_column(Project::id),
+        ),
+    })
+}
+
+/// The organization's rows of `M`, as its model serializes them.
+#[doc(hidden)]
+pub fn export<M: BelongsToTenant + Serialize>(
+    organization_id: i64,
+) -> BoxFuture<'static, laravel::Result<serde_json::Value>> {
+    let rows = rows_of::<M>(organization_id).get();
+    Box::pin(async move { Ok(serde_json::to_value(rows.await?)?) })
+}
+
+/// Deletes the organization's rows of `M`.
+#[doc(hidden)]
+pub fn purge<M: BelongsToTenant>(organization_id: i64) -> BoxFuture<'static, laravel::Result<u64>> {
+    Box::pin(rows_of::<M>(organization_id).delete())
 }
 
 inventory::collect!(ScopedTable);
@@ -381,6 +415,8 @@ mod tests {
         key: "id",
         column: "organization_id",
         level: Level::Organization,
+        export: |_| unreachable!(),
+        purge: |_| unreachable!(),
     };
 
     fn check(sql: &str) -> Result<(), Error> {

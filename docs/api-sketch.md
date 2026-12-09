@@ -221,3 +221,33 @@ The package enforces seats where members join (invitations, links, `add_member`)
 where projects are created or restored. An application checks its own limits with
 `authorize`, as `acme.plan().await?.authorize("invoices", count + 1)?`.
 `PlanProvider::seats` from pass 1 becomes `plan`; `Unlimited` stays the default.
+
+## Lifecycle
+
+```rust
+acme.suspend().await?;                  // IdentifyOrganization refuses it: 403 "Acme is suspended..."
+acme.unsuspend().await?;
+acme.suspended();                       // bool
+
+acme.trash().await?;                    // purged ORGANIZATION_PURGE_AFTER_DAYS (30) days later
+acme.restore().await?;                  // before then
+acme.purge().await?;                    // now: the organization and every scoped row of it
+
+let json = acme.export().await?;                              // every scoped row, by table
+acme.export().store("exports/acme.json").await?;              // and writes it to the default disk
+acme.export().disk("s3").await?;                              // or another, at exports/acme.json
+```
+
+```shell
+laravel organization:purge              # scheduled daily: purges those trashed past the grace period
+```
+
+Events: `OrganizationSuspended`, `OrganizationUnsuspended`, `OrganizationPurged`,
+`OrganizationExported` (with `disk` and `path`), next to `OrganizationTrashed` and
+`OrganizationRestored`.
+
+The suspended page is the framework's `403` page, which shows the error's message, so it reads
+the same in MiniJinja and Inertia apps and `errors/403.html` restyles it. `purge` deletes the
+scoped models' rows itself, project models' first, retrying a table another one's foreign key
+holds up, so tables without `cascade_on_delete` go too; the export serializes each row through
+its model, so `#[serde(skip)]` columns stay out.

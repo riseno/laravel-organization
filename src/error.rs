@@ -96,6 +96,15 @@ pub enum Error {
         /// The organization's name.
         organization: String,
     },
+    /// The organization is suspended, so its pages are closed until it's unsuspended.
+    #[error(
+        "{organization} is suspended. Ask its owner, or support, to restore it; nothing in it was deleted."
+    )]
+    #[status(403)]
+    Suspended {
+        /// The organization's name.
+        organization: String,
+    },
     /// The user is a member already.
     #[error("This user is already a member of {organization}.")]
     #[status(409)]

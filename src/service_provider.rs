@@ -12,7 +12,7 @@ use laravel::foundation::ServiceProvider;
 use laravel::http::Request;
 use laravel::model::{Created, Deleted, create};
 
-use crate::console::{CreateOrganization, ListOrganizations};
+use crate::console::{CreateOrganization, ListOrganizations, PurgeOrganizations};
 use crate::membership::Membership;
 use crate::middleware::RememberSession;
 use crate::plan::PlanProvider;
@@ -157,7 +157,12 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
             .namespace("organization", laravel::embed!("resources/views"));
         app.commands()
             .add::<CreateOrganization>()
-            .add::<ListOrganizations>();
+            .add::<ListOrganizations>()
+            .add::<PurgeOrganizations>();
+        app.schedule()
+            .command("organization:purge")
+            .daily()
+            .on_one_runner();
 
         let events = app.events();
         events.listen(async |event: Event<Created<Organization>>| {

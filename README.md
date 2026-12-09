@@ -40,6 +40,11 @@ Organization::current();                             // Option<Organization>
 pub async fn show(Current(org): Current<Organization>) { /* .. */ }
 acme.execute(|| Invoice::scoped().get()).await?;     // in a command, job or test
 
+// Lifecycle
+acme.suspend().await?;  acme.unsuspend().await?;      // suspended: IdentifyOrganization's 403 page
+acme.trash().await?;                                 // purged by the daily organization:purge after 30 days
+let json = acme.export().store("exports/acme.json").disk("s3").await?;
+
 // Settings and feature flags
 acme.settings().set("billing.currency", "EUR").await?;
 let currency: Option<String> = acme.settings().get("billing.currency")?;
@@ -72,7 +77,7 @@ user.authorize(OrganizationPolicy::invite, &acme).await?;
 `docs/api.md` lists every public type and method.
 
 - [Installation](#installation)
-- [Organizations and projects](#organizations-and-projects): [settings and feature flags](#settings-and-feature-flags)
+- [Organizations and projects](#organizations-and-projects): [settings and feature flags](#settings-and-feature-flags), [suspending, purging and exporting](#suspending-purging-and-exporting)
 - [Members and roles](#members-and-roles)
 - [Invitations](#invitations), [plans](#plans)
 - [The current organization](#the-current-organization)
@@ -126,6 +131,28 @@ assert_eq!(website.owner_id, user.id); // the organization's owner unless the cr
 A slug is unique: among organizations for an organization, within its organization for a project. A taken one gets `-2`, `-3` and so on. Route model binding finds both by slug, as in `/{organization}/projects/{project}`.
 
 `trash()` soft deletes and `restore()` brings back; a trashed organization resolves to no request and lists in no user's organizations. `delete()` removes the row and, through foreign keys, everything that belongs to it. `OrganizationCreated` and `ProjectCreated` follow every create.
+
+### Suspending, purging and exporting
+
+```rust
+acme.suspend().await?;      // its requests get a 403 page: "Acme is suspended. Ask its owner, or support, .."
+acme.unsuspend().await?;
+acme.suspended();           // bool
+
+acme.trash().await?;        // the daily organization:purge purges it after ORGANIZATION_PURGE_AFTER_DAYS (30)
+acme.restore().await?;      // before then
+acme.purge().await?;        // now
+
+let export = acme.export().await?;                   // JSON: every row of Acme, keyed by table
+acme.export().store("exports/acme.json").await?;     // written to the default disk too
+acme.export().disk("s3").await?;                     // or to another, at exports/acme.json
+```
+
+`IdentifyOrganization` refuses a suspended organization's members with the framework's `403` page, which shows the error's message, so it reads the same with MiniJinja and Inertia; `resources/views/errors/403.html` restyles it. Someone who isn't a member gets `NotAMember`, as before, and doesn't learn that it's suspended.
+
+`purge` deletes the organization with its memberships, invitations, projects and every scoped model's rows, project models' first. A scoped table doesn't need `cascade_on_delete`: a table whose rows another table's foreign key holds up is purged again after that one. The provider schedules `organization:purge` daily, on one runner, for organizations trashed longer ago than the grace period.
+
+The export is the organization, its `memberships` and `invitations`, and each scoped model's table, every row serialized through its model, so `#[serde(skip)]` columns, such as an invitation's token hash, stay out. `OrganizationSuspended`, `OrganizationUnsuspended`, `OrganizationPurged` and `OrganizationExported` follow each.
 
 ### Settings and feature flags
 
@@ -456,6 +483,9 @@ impl InvoicePolicy {
 | `RoleChanged` | A role changes in an organization, or a project's override is set or cleared |
 | `OwnershipTransferred` | `transfer_ownership()` |
 | `OrganizationSwitched` | `switch_to()` |
+| `OrganizationSuspended`, `OrganizationUnsuspended` | `suspend()` and `unsuspend()` |
+| `OrganizationPurged` | `purge()`, by hand or by `organization:purge` |
+| `OrganizationExported` | `export()`, with the `disk` and `path` it was written to |
 
 `OrganizationCreated` and `ProjectCreated` follow `laravel::model::Created<..>`, so `event::fake()` records that instead; fake them with `event::fake().only::<OrganizationCreated>()`.
 
@@ -464,6 +494,7 @@ impl InvoicePolicy {
 ```shell
 laravel organization:create "Acme" --owner dana@example.com [--slug acme] [--personal]
 laravel organization:list [--trashed]
+laravel organization:purge             # scheduled daily: purges those trashed past ORGANIZATION_PURGE_AFTER_DAYS
 ```
 
 ## Configuration
@@ -478,6 +509,7 @@ laravel organization:list [--trashed]
 | `ORGANIZATION_PERSONAL` | `false` | Give every new user a personal organization, named "Dana's Organization" |
 | `ORGANIZATION_INVITATION_LIFETIME` | `10080` (minutes) | How long an invitation lasts |
 | `ORGANIZATION_INVITATION_URL` | `/invitations/{token}` | The page that accepts an invitation |
+| `ORGANIZATION_PURGE_AFTER_DAYS` | `30` | How long a trashed organization waits for `organization:purge` |
 
 They're the `OrganizationConfig` section, which `with_config` can change, as `config.section_mut::<OrganizationConfig>().resolvers = vec![Resolver::Header]`.
 
@@ -522,7 +554,6 @@ curl -b taylor -X POST localhost:8000/invite-links                        # a li
 These come in the next version:
 
 - Scoping the cache, storage, broadcasts and logs to the organization.
-- Suspending organizations, deleting them after a grace period, and exporting them.
 - Impersonation, with an audit log.
 - Verifying custom domains through DNS, and joining an organization by email domain.
 - PostgreSQL row-level security.

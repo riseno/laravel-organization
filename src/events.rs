@@ -59,6 +59,78 @@ pub struct OrganizationRestored {
     pub organization: Organization,
 }
 
+/// An organization was [suspended](Organization::suspend).
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::OrganizationSuspended;
+///
+/// #[listener]
+/// pub async fn on_organization_suspended(event: Event<OrganizationSuspended>) {
+///     tracing::info!(?event, "OrganizationSuspended");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct OrganizationSuspended {
+    /// The suspended organization.
+    pub organization: Organization,
+}
+
+/// An organization's suspension was [lifted](Organization::unsuspend).
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::OrganizationUnsuspended;
+///
+/// #[listener]
+/// pub async fn on_organization_unsuspended(event: Event<OrganizationUnsuspended>) {
+///     tracing::info!(?event, "OrganizationUnsuspended");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct OrganizationUnsuspended {
+    /// The organization, active again.
+    pub organization: Organization,
+}
+
+/// An organization and everything it had were [purged](Organization::purge), for good.
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::OrganizationPurged;
+///
+/// #[listener]
+/// pub async fn on_organization_purged(event: Event<OrganizationPurged>) {
+///     tracing::info!(?event, "OrganizationPurged");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct OrganizationPurged {
+    /// The organization as it was; its row is gone.
+    pub organization: Organization,
+}
+
+/// An organization's rows were [exported](Organization::export).
+///
+/// ```no_run
+/// use laravel::event::{Event, listener};
+/// use laravel_organization::OrganizationExported;
+///
+/// #[listener]
+/// pub async fn on_organization_exported(event: Event<OrganizationExported>) {
+///     tracing::info!(?event, "OrganizationExported");
+/// }
+/// ```
+#[derive(Clone, Debug, Event)]
+pub struct OrganizationExported {
+    /// The exported organization.
+    pub organization: Organization,
+    /// The disk it was written to, when it wasn't the default disk.
+    pub disk: Option<String>,
+    /// The file it was written to, if it was.
+    pub path: Option<String>,
+}
+
 /// A project was created, by any create of the model, as with [`OrganizationCreated`].
 ///
 /// ```no_run

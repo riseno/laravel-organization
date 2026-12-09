@@ -153,6 +153,8 @@ fn scope(mut item: ItemStruct, level: Level) -> syn::Result<TokenStream2> {
                 key: <#name as ::laravel::model::Model>::META.key.name(),
                 column: #column,
                 level: ::laravel_organization::__private::Level::#variant,
+                export: ::laravel_organization::__private::export::<#name>,
+                purge: ::laravel_organization::__private::purge::<#name>,
             }
         }
     })

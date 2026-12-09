@@ -66,6 +66,8 @@ pub struct Organization {
     pub settings: serde_json::Value,
     /// When it was [trashed](Self::trash).
     pub deleted_at: Option<Timestamp>,
+    /// When it was [suspended](Self::suspend).
+    pub suspended_at: Option<Timestamp>,
     /// When it was created.
     pub created_at: Timestamp,
     /// When it last changed.
@@ -188,7 +190,8 @@ impl Organization {
     }
 
     /// Soft deletes the organization: it keeps its rows, but no request resolves to it until
-    /// it's [restored](Self::restore). `delete` removes it and everything it has for good.
+    /// it's [restored](Self::restore). After `ORGANIZATION_PURGE_AFTER_DAYS` days, 30 by
+    /// default, the daily `organization:purge` [purges](Self::purge) it.
     ///
     /// ```no_run
     /// # async fn example(mut acme: laravel_organization::Organization) -> laravel::Result<()> {
@@ -207,7 +210,7 @@ impl Organization {
         .await
     }
 
-    /// Brings back a [trashed](Self::trash) organization.
+    /// Brings back a [trashed](Self::trash) organization, before it's purged.
     ///
     /// ```no_run
     /// # async fn example(mut acme: laravel_organization::Organization) -> laravel::Result<()> {

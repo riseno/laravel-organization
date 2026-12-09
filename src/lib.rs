@@ -65,6 +65,7 @@ mod events;
 pub mod hooks;
 mod invitation;
 mod isolation;
+mod lifecycle;
 mod membership;
 mod middleware;
 mod organization;
@@ -85,13 +86,15 @@ pub use current::{Current, without_organization_scope};
 pub use error::Error;
 pub use events::{
     InvitationDeclined, InvitationRevoked, MemberInvited, MemberJoined, MemberRemoved,
-    OrganizationCreated, OrganizationRestored, OrganizationSwitched, OrganizationTrashed,
+    OrganizationCreated, OrganizationExported, OrganizationPurged, OrganizationRestored,
+    OrganizationSuspended, OrganizationSwitched, OrganizationTrashed, OrganizationUnsuspended,
     OwnershipTransferred, ProjectCreated, ProjectRestored, ProjectTrashed, RoleChanged,
 };
 pub use invitation::{
     Invitation, InvitationMail, NewInvitation, PendingInvitation, PendingInviteLink,
 };
 pub use isolation::{Isolation, SharedDatabase};
+pub use lifecycle::Export;
 pub use membership::Member;
 pub use middleware::IdentifyOrganization;
 pub use organization::Organization;
@@ -195,5 +198,5 @@ pub mod prelude {
 pub mod __private {
     pub use inventory;
 
-    pub use crate::scope::{Level, ScopedTable, TenantColumn};
+    pub use crate::scope::{Level, ScopedTable, TenantColumn, export, purge};
 }
