@@ -2,6 +2,7 @@ use laravel::feature::{HasFeatures, ScopeKey};
 use laravel::model::{BelongsTo, Changes, Draft, Hooks, model, update};
 use laravel::time::Timestamp;
 use serde::Deserialize;
+use tracing::Instrument;
 
 use crate::membership::Membership;
 use crate::organization::unique_slug;
@@ -138,7 +139,11 @@ impl Project {
         let _restore = current::Restore::capture();
         organization.make_current();
         current::set_project(Some(self));
-        Ok(crate::isolation::within(&organization, work().into_future()).await)
+        Ok(
+            crate::isolation::within(&organization, work().into_future())
+                .instrument(current::span(&organization, Some(self)))
+                .await,
+        )
     }
 
     /// Whether the project is trashed.

@@ -1,0 +1,219 @@
+//! Scoping beyond the database: the cache, storage, broadcast channels, and the organization
+//! and project in the log context.
+
+mod common;
+
+use common::{error, organization, user};
+use laravel::broadcast;
+use laravel::context;
+use laravel::event::Event;
+use laravel::model::create;
+use laravel::storage;
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
+use laravel_organization::Error;
+use laravel_organization::prelude::*;
+
+#[laravel::test(app = common::create)]
+async fn each_organization_has_its_own_cache_keys() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+
+    acme.cache().put("stats", 7, 10.minutes()).await.unwrap();
+    assert_eq!(acme.cache().get::<i64>("stats").await.unwrap(), Some(7));
+    assert_eq!(globex.cache().get::<i64>("stats").await.unwrap(), None);
+    assert_eq!(laravel::cache::get::<i64>("stats").await.unwrap(), None);
+    assert_eq!(
+        acme.cache().key("stats"),
+        format!("organization:{}:stats", acme.id)
+    );
+
+    // The current organization's, inside it...
+    let current = acme
+        .execute(|| async { laravel_organization::cache()?.get::<i64>("stats").await })
+        .await
+        .unwrap();
+    assert_eq!(current, Some(7));
+    let computed = globex
+        .execute(|| async {
+            laravel_organization::cache()?
+                .remember("stats", 10.minutes(), async || Ok(3))
+                .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(computed, 3);
+    assert_eq!(acme.cache().get::<i64>("stats").await.unwrap(), Some(7));
+
+    assert!(acme.cache().forget("stats").await.unwrap());
+    let none = laravel_organization::cache().unwrap_err();
+    assert_eq!(error(&none), Error::NoCurrentOrganization);
+}
+
+#[laravel::test(app = common::create)]
+async fn each_organization_has_its_own_files() {
+    let disk = storage::fake("local").unwrap();
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+
+    acme.storage()
+        .put("invoices/1001.pdf", "Acme's invoice")
+        .await
+        .unwrap();
+    disk.assert_exists(&format!("organizations/{}/invoices/1001.pdf", acme.id))
+        .await;
+    assert!(!globex.storage().exists("invoices/1001.pdf").await.unwrap());
+    assert_eq!(
+        acme.storage().files("invoices").await.unwrap(),
+        ["invoices/1001.pdf"]
+    );
+    assert_eq!(
+        acme.storage().all_files("").await.unwrap(),
+        ["invoices/1001.pdf"]
+    );
+    let current = acme
+        .execute(|| async {
+            laravel_organization::storage()?
+                .get("invoices/1001.pdf")
+                .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(&current[..], b"Acme's invoice");
+
+    // A path can't climb out to another organization's files...
+    let escape = format!("../{}/invoices/1001.pdf", acme.id);
+    assert!(globex.storage().get(&escape).await.is_err());
+    assert!(globex.storage().put(&escape, "overwritten").await.is_err());
+
+    acme.storage().delete_directory("").await.unwrap();
+    assert!(acme.storage().all_files("").await.unwrap().is_empty());
+    assert_eq!(
+        error(&laravel_organization::storage().unwrap_err()),
+        Error::NoCurrentOrganization
+    );
+}
+
+/// An event on its organization's channel, named in the attribute by its `organization` field.
+#[derive(Event)]
+#[event(broadcast(private = "organizations.{organization}.invoices"))]
+pub struct InvoicePaid {
+    pub organization: Organization,
+    pub number: String,
+}
+
+#[laravel::test(app = common::create)]
+async fn broadcasts_go_to_the_organizations_channels() {
+    let broadcasts = broadcast::fake();
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+
+    assert_eq!(
+        acme.channel("invoices").unwrap(),
+        broadcast::Channel::private("organizations.acme.invoices").unwrap()
+    );
+    acme.broadcast("exports")
+        .send("export.progress", json!({ "percent": 75 }))
+        .await
+        .unwrap();
+    InvoicePaid {
+        organization: acme.clone(),
+        number: "1001".into(),
+    }
+    .dispatch()
+    .await
+    .unwrap();
+
+    assert_eq!(
+        broadcasts.broadcast_named("export.progress")[0].channels,
+        ["private-organizations.acme.exports"]
+    );
+    broadcasts.assert_broadcasted_where::<InvoicePaid>(|event| {
+        event.channels == ["private-organizations.acme.invoices"]
+    });
+}
+
+fn with_reverb() -> Application {
+    common::configure()
+        .with_envs([
+            ("BROADCAST_CONNECTION", "reverb"),
+            ("REVERB_APP_ID", "app"),
+            ("REVERB_APP_KEY", "key"),
+            ("REVERB_APP_SECRET", "secret"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = with_reverb)]
+async fn only_members_may_subscribe_to_an_organizations_channels(app: Application) {
+    let taylor = user("Taylor").await;
+    let dana = user("Dana").await;
+    let mut acme = organization("Acme", &taylor).await;
+    organization("Globex", &dana).await;
+    let subscribe = |user: &common::User, channel: &str| {
+        app.post("/broadcasting/auth")
+            .acting_as(user)
+            .json(json!({ "socket_id": "1234.5678", "channel_name": channel }))
+    };
+
+    subscribe(&taylor, "private-organizations.acme")
+        .await
+        .assert_ok();
+    subscribe(&taylor, "private-organizations.acme.invoices")
+        .await
+        .assert_ok()
+        .assert_json_path_where("auth", |auth: String| auth.starts_with("key:"));
+    subscribe(&dana, "private-organizations.acme.invoices")
+        .await
+        .assert_forbidden();
+    subscribe(&taylor, "private-organizations.globex.invoices")
+        .await
+        .assert_forbidden();
+    subscribe(&taylor, "private-organizations.nowhere.invoices")
+        .await
+        .assert_forbidden();
+
+    acme.suspend().await.unwrap();
+    subscribe(&taylor, "private-organizations.acme.invoices")
+        .await
+        .assert_forbidden();
+}
+
+#[laravel::test(app = common::create)]
+async fn log_lines_carry_the_organization_and_project() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let website = create!(acme.projects() { name: "Website" }).await.unwrap();
+
+    let inside = acme
+        .execute(|| async { context::get::<i64>("organization_id") })
+        .await;
+    assert_eq!(inside, Some(acme.id));
+    let both = website
+        .execute(|| async {
+            (
+                context::get::<i64>("organization_id"),
+                context::get::<i64>("project_id"),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(both, (Some(acme.id), Some(website.id)));
+    assert_eq!(context::get::<i64>("organization_id"), None);
+    assert_eq!(context::get::<i64>("project_id"), None);
+}
+
+#[laravel::test(app = common::create)]
+async fn a_requests_log_context_has_its_organization(app: Application) {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+
+    app.get("/log-context")
+        .header("x-organization", "acme")
+        .acting_as(&taylor)
+        .await
+        .assert_ok()
+        .assert_json_path("organization_id", acme.id);
+}

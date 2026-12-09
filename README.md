@@ -68,6 +68,13 @@ Invoice::insert(rows).await?;                        // Err(UnscopedInsert): run
 Rule::unique_in_organization(Invoice::number).ignore(id);   // in a `rules` function
 Rule::exists_in_organization(Customer::id);
 
+// Beyond the database: the cache, files, broadcast channels, logs
+acme.cache().put("stats", &stats, 10.minutes()).await?;  // laravel_organization::cache()? for the current one
+acme.storage().put("invoices/1001.pdf", pdf).await?;     // organizations/{id}/invoices/1001.pdf
+channel.organizations();                             // routes/channels.rs: organizations.{slug}[.{name}], members only
+acme.broadcast("exports").send("export.progress", json!({ "percent": 75 })).await?;
+// log lines carry organization_id and project_id
+
 // Policies, events, commands
 user.authorize(OrganizationPolicy::invite, &acme).await?;
 // OrganizationCreated, ProjectCreated, MemberInvited, MemberJoined, RoleChanged, OwnershipTransferred, ...
@@ -82,6 +89,7 @@ user.authorize(OrganizationPolicy::invite, &acme).await?;
 - [Invitations](#invitations), [plans](#plans)
 - [The current organization](#the-current-organization)
 - [Scoped models](#scoped-models): [validation](#validation), [how the scope is enforced](#how-the-scope-is-enforced)
+- [Beyond the database](#beyond-the-database): the cache, files, broadcasts and logs
 - [Policies](#policies), [events](#events), [commands](#commands), [configuration](#configuration)
 - [Testing](#testing)
 - [Trying it out](#trying-it-out)
@@ -449,6 +457,46 @@ The limits, which `tests/scoping.rs` and `tests/limits.rs` pin down:
 
 PostgreSQL row-level security, the database's own enforcement, comes in a later version.
 
+## Beyond the database
+
+The cache, files, broadcast channels and logs take the organization too.
+
+```rust
+// The cache: keys under `organization:{id}:`, in the default store or another
+acme.cache().put("stats", &stats, 10.minutes()).await?;
+let stats: Option<Stats> = laravel_organization::cache()?.get("stats").await?;   // the current organization's
+acme.cache().store("redis").remember("report", 1.hour(), async || build().await).await?;
+
+// Files: paths under `organizations/{id}/`, on the default disk or another
+acme.storage().put("invoices/1001.pdf", pdf).await?;
+let pdf = laravel_organization::storage()?.get("invoices/1001.pdf").await?;      // the current organization's
+acme.storage().disk("s3").files("invoices").await?;                              // ["invoices/1001.pdf"]
+```
+
+`cache()` and `storage()` fail with `NoCurrentOrganization` outside an organization. Paths go in and come out relative to the organization, and can't leave its directory, since the disk refuses `..`. Neither wraps every method of the framework's: `acme.cache().key("stats")` and `acme.storage().path("logo.png")` give the key and path for the rest. A purge leaves files and cache entries; delete the files in an `OrganizationPurged` listener with `event.organization.storage().delete_directory("")`, and let the entries expire.
+
+Broadcast channels are under `organizations.{slug}`, and `channel.organizations()` in `routes/channels.rs` lets the organization's members, and only them, subscribe to `organizations.{slug}` and `organizations.{slug}.{name}`; a trashed or suspended organization's channels refuse everyone:
+
+```rust
+// routes/channels.rs
+pub fn routes(channel: &mut Channels) {
+    channel.organizations();
+}
+
+// An event with the organization: a model formats as its route key, the slug
+#[derive(Event)]
+#[event(broadcast(private = "organizations.{organization}.invoices"))]
+pub struct InvoicePaid {
+    pub organization: Organization,
+    pub number: String,
+}
+
+acme.channel("invoices")?;                                              // for `Broadcast::broadcast_on`
+acme.broadcast("exports").send("export.progress", json!({ "percent": 75 })).await?;
+```
+
+While an organization is current, every log line carries `organization_id`, and `project_id` with a project, through `laravel::context`, so jobs dispatched there carry them too. The request's work, and `execute`'s, run in an `organization` span with both, so traces show them.
+
 ## Policies
 
 `OrganizationPolicy` and `ProjectPolicy` check abilities by the default roles: members may `view`, admins may `update`, `invite`, `manage_members` and `create_project`, and the owner may `delete` and `transfer_ownership`. In a project, the role is the project's:
@@ -553,7 +601,6 @@ curl -b taylor -X POST localhost:8000/invite-links                        # a li
 
 These come in the next version:
 
-- Scoping the cache, storage, broadcasts and logs to the organization.
 - Impersonation, with an audit log.
 - Verifying custom domains through DNS, and joining an organization by email domain.
 - PostgreSQL row-level security.

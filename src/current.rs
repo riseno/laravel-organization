@@ -73,27 +73,45 @@ pub(crate) fn project() -> Option<Project> {
 }
 
 /// Makes `organization` current, or none. A current project of another organization stops
-/// being current.
+/// being current. Log lines carry `organization_id` and `project_id` while they're current.
 pub(crate) fn set_organization(organization: Option<&Organization>) {
     match organization {
         Some(organization) => {
             context::add_hidden(ORGANIZATION, organization);
+            context::add("organization_id", organization.id);
             if project().is_some_and(|project| project.organization_id != organization.id) {
-                context::forget_hidden(PROJECT);
+                set_project(None);
             }
         }
         None => {
             context::forget_hidden(ORGANIZATION);
-            context::forget_hidden(PROJECT);
+            context::forget("organization_id");
+            set_project(None);
         }
     }
 }
 
 pub(crate) fn set_project(project: Option<&Project>) {
     match project {
-        Some(project) => context::add_hidden(PROJECT, project),
-        None => context::forget_hidden(PROJECT),
+        Some(project) => {
+            context::add_hidden(PROJECT, project);
+            context::add("project_id", project.id);
+        }
+        None => {
+            context::forget_hidden(PROJECT);
+            context::forget("project_id");
+        }
     }
+}
+
+/// A span with the organization and project, for a request's or `execute`'s work, so traces
+/// carry them as log lines do.
+pub(crate) fn span(organization: &Organization, project: Option<&Project>) -> tracing::Span {
+    tracing::info_span!(
+        "organization",
+        organization_id = organization.id,
+        project_id = project.map(|project| project.id)
+    )
 }
 
 /// Puts back the current organization and project when dropped, for `execute`.

@@ -57,6 +57,8 @@ compile_error!(
     "laravel-organization keeps organizations in the database: keep its default `database` feature"
 );
 
+mod broadcast;
+mod cache;
 mod config;
 mod console;
 mod current;
@@ -76,11 +78,14 @@ mod role;
 mod scope;
 mod service_provider;
 mod settings;
+mod storage;
 mod tenant;
 mod user;
 mod validation;
 
 pub use async_trait::async_trait;
+pub use broadcast::OrganizationChannels;
+pub use cache::{OrganizationCache, cache};
 pub use config::{OrganizationConfig, Resolver};
 pub use current::{Current, without_organization_scope};
 pub use error::Error;
@@ -105,6 +110,7 @@ pub use role::Role;
 pub use scope::{BelongsToProject, BelongsToTenant, Scoped};
 pub use service_provider::OrganizationServiceProvider;
 pub use settings::{HasSettings, Settings};
+pub use storage::{OrganizationStorage, storage};
 pub use tenant::Tenant;
 pub use user::HasOrganizations;
 pub use validation::OrganizationRules;
@@ -188,9 +194,9 @@ pub use laravel_organization_macros::belongs_to_project;
 pub mod prelude {
     pub use crate::{
         BelongsToProject, BelongsToTenant, Current, HasOrganizations, HasSettings,
-        IdentifyOrganization, Invitation, Organization, OrganizationPolicy, OrganizationRules,
-        Project, ProjectPolicy, Role, Scoped, Tenant, belongs_to_organization, belongs_to_project,
-        without_organization_scope,
+        IdentifyOrganization, Invitation, Organization, OrganizationChannels, OrganizationPolicy,
+        OrganizationRules, Project, ProjectPolicy, Role, Scoped, Tenant, belongs_to_organization,
+        belongs_to_project, without_organization_scope,
     };
 }
 

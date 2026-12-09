@@ -3,6 +3,7 @@ use laravel::model::{Draft, HasMany, Hooks, model, update};
 use laravel::str::Str;
 use laravel::time::Timestamp;
 use serde::Deserialize;
+use tracing::Instrument;
 
 use crate::invitation::{PendingInvitation, PendingInviteLink};
 use crate::membership::Membership;
@@ -155,7 +156,9 @@ impl Organization {
     pub async fn execute<F: IntoFuture>(&self, work: impl FnOnce() -> F) -> F::Output {
         let _restore = current::Restore::capture();
         self.make_current();
-        crate::isolation::within(self, work().into_future()).await
+        crate::isolation::within(self, work().into_future())
+            .instrument(current::span(self, None))
+            .await
     }
 
     /// The organization's [`Plan`], from the application's

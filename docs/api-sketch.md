@@ -251,3 +251,32 @@ the same in MiniJinja and Inertia apps and `errors/403.html` restyles it. `purge
 scoped models' rows itself, project models' first, retrying a table another one's foreign key
 holds up, so tables without `cascade_on_delete` go too; the export serializes each row through
 its model, so `#[serde(skip)]` columns stay out.
+
+## Scoping beyond the database
+
+```rust
+// Cache: keys under `organization:{id}:` in the default store, or another
+acme.cache().put("stats", &stats, 10.minutes()).await?;
+laravel_organization::cache()?.remember("stats", 10.minutes(), async || compute().await).await?; // current
+acme.cache().store("redis")?.get::<Stats>("stats").await?;
+
+// Storage: paths under `organizations/{id}/` on the default disk, or another
+acme.storage().put("invoices/1001.pdf", pdf).await?;
+laravel_organization::storage()?.get("invoices/1001.pdf").await?;              // current
+acme.storage().disk("s3")?.url("logo.png").await?;
+acme.storage().files("invoices").await?;           // ["invoices/1001.pdf"], relative to the organization
+
+// Broadcasting: channels under `organizations.{slug}`, members only
+channel.organizations();                           // in routes/channels.rs: authorizes `organizations.{organization}` and `organizations.{organization}.{name}`
+acme.channel("invoices")?;                         // Channel::private("organizations.acme.invoices"), for broadcast_on
+acme.broadcast("invoices").send("invoice.paid", json!({ .. })).await?;
+#[event(broadcast(private = "organizations.{organization}.invoices"))]   // an event with `pub organization: Organization`
+
+// Logs and traces: `organization_id` and `project_id` in the context of every line,
+// and an `organization` span around the request and `execute`
+```
+
+The cache and storage wrappers fail closed: `cache()` and `storage()` with no organization current
+fail with `NoCurrentOrganization`. Defaults stay on for code that means to share (the package's
+own locks, for one), so scoping is a call, not a global switch that would split a lock taken from
+two organizations. Paths can't leave the prefix: the framework refuses `..` segments.

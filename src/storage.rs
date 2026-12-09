@@ -1,0 +1,226 @@
+use futures_util::TryStreamExt;
+use laravel::storage::{Bytes, Contents, Disk};
+
+use crate::{Error, Organization, current};
+
+/// The current organization's files: the default disk's, under `organizations/{id}/`, so paths
+/// never meet another organization's.
+///
+/// ```no_run
+/// # async fn example(pdf: Vec<u8>) -> laravel::Result<()> {
+/// laravel_organization::storage()?.put("invoices/1001.pdf", pdf).await?;
+/// # Ok(()) }
+/// ```
+///
+/// # Errors
+///
+/// [`Error::NoCurrentOrganization`] when none is current.
+pub fn storage() -> laravel::Result<OrganizationStorage> {
+    Ok(current::organization()
+        .ok_or(Error::NoCurrentOrganization)?
+        .storage())
+}
+
+impl Organization {
+    /// The organization's files, as [`storage()`] gives the current one's.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let logo = acme.storage().get("logo.png").await?;
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn storage(&self) -> OrganizationStorage {
+        OrganizationStorage {
+            disk: None,
+            prefix: format!("organizations/{}", self.id),
+        }
+    }
+}
+
+/// One organization's directory on a disk, which [`storage()`] and [`Organization::storage`]
+/// return. Paths go in and come out relative to it, and can't leave it: the disk refuses `..`.
+///
+/// ```no_run
+/// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+/// let files = acme.storage().disk("s3").files("invoices").await?; // ["invoices/1001.pdf"]
+/// # Ok(()) }
+/// ```
+///
+/// For a disk method it doesn't wrap, give the disk [`path`](Self::path).
+#[derive(Clone, Debug)]
+pub struct OrganizationStorage {
+    /// The disk's name, or `None` for the default disk.
+    disk: Option<String>,
+    prefix: String,
+}
+
+impl OrganizationStorage {
+    /// The same organization's directory on another disk.
+    ///
+    /// ```no_run
+    /// # fn example(acme: laravel_organization::Organization) {
+    /// let backups = acme.storage().disk("s3");
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn disk(&self, name: impl Into<String>) -> Self {
+        Self {
+            disk: Some(name.into()),
+            prefix: self.prefix.clone(),
+        }
+    }
+
+    /// `path` as the disk has it, as `organizations/42/logo.png`.
+    ///
+    /// ```no_run
+    /// # fn example(acme: laravel_organization::Organization) {
+    /// let path = acme.storage().path("logo.png");
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn path(&self, path: &str) -> String {
+        format!("{}/{path}", self.prefix)
+    }
+
+    fn resolve(&self) -> laravel::Result<Disk> {
+        match &self.disk {
+            Some(name) => laravel::storage::disk(name),
+            None => laravel::storage::default_disk(),
+        }
+    }
+
+    /// Writes `contents` to `path`, replacing any file there.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// acme.storage().put("notes.txt", "Hello").await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The disk's, such as an invalid path.
+    pub async fn put(&self, path: &str, contents: impl Contents) -> laravel::Result<()> {
+        self.resolve()?.put(&self.path(path), contents).await
+    }
+
+    /// The file at `path`.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let notes = acme.storage().get("notes.txt").await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The disk's, such as a missing file.
+    pub async fn get(&self, path: &str) -> laravel::Result<Bytes> {
+        self.resolve()?.get(&self.path(path)).await
+    }
+
+    /// Whether a file is at `path`.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let uploaded = acme.storage().exists("logo.png").await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The disk's.
+    pub async fn exists(&self, path: &str) -> laravel::Result<bool> {
+        self.resolve()?.exists(&self.path(path)).await
+    }
+
+    /// Deletes the file at `path`.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// acme.storage().delete("logo.png").await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The disk's.
+    pub async fn delete(&self, path: &str) -> laravel::Result<()> {
+        self.resolve()?.delete(&self.path(path)).await
+    }
+
+    /// The file's URL, on a disk that has URLs.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let url = acme.storage().disk("public").url("logo.png").await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The disk's.
+    pub async fn url(&self, path: &str) -> laravel::Result<String> {
+        self.resolve()?.url(&self.path(path)).await
+    }
+
+    /// The files in the directory at `path`, `""` for the organization's own, relative to the
+    /// organization.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let invoices = acme.storage().files("invoices").await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The disk's.
+    pub async fn files(&self, path: &str) -> laravel::Result<Vec<String>> {
+        let files = self.resolve()?.files(&self.path(path));
+        Ok(self.relative(files.try_collect().await?))
+    }
+
+    /// The files in the directory at `path` and every directory below it, relative to the
+    /// organization.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let everything = acme.storage().all_files("").await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The disk's.
+    pub async fn all_files(&self, path: &str) -> laravel::Result<Vec<String>> {
+        let files = self.resolve()?.all_files(&self.path(path));
+        Ok(self.relative(files.try_collect().await?))
+    }
+
+    /// Deletes the directory at `path` and everything in it; `""` deletes all of the
+    /// organization's files, as an [`OrganizationPurged`](crate::OrganizationPurged) listener
+    /// might.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// acme.storage().delete_directory("").await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The disk's.
+    pub async fn delete_directory(&self, path: &str) -> laravel::Result<()> {
+        self.resolve()?.delete_directory(&self.path(path)).await
+    }
+
+    fn relative(&self, files: Vec<String>) -> Vec<String> {
+        let prefix = format!("{}/", self.prefix);
+        files
+            .into_iter()
+            .filter_map(|file| file.strip_prefix(&prefix).map(str::to_owned))
+            .collect()
+    }
+}

@@ -120,6 +120,23 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `Isolation` | `connection(&Organization) -> Option<String>`, `scopes_rows() -> bool` | How tenants are kept apart |
 | `SharedDatabase` | `Isolation` | One database, rows scoped by their tenant column; the only mode so far |
 
+## Beyond the database
+
+| Item | Signature | Does |
+| --- | --- | --- |
+| `cache()` | `-> Result<OrganizationCache>` | The current organization's cache; `NoCurrentOrganization` without one |
+| `Organization` | `.cache() -> OrganizationCache` | Its cache: keys under `organization:{id}:` in the default store |
+| `OrganizationCache` | `.store(name)`, `.key(key) -> String` | Another store; the key as stored |
+| | `.get`, `.has`, `.put`, `.add`, `.remember`, `.pull`, `.forget`, `.increment`, `.lock` | The framework's `Repository` methods, with the organization in the key |
+| `storage()` | `-> Result<OrganizationStorage>` | The current organization's files |
+| `Organization` | `.storage() -> OrganizationStorage` | Its files: paths under `organizations/{id}/` on the default disk |
+| `OrganizationStorage` | `.disk(name)`, `.path(path) -> String` | Another disk; the path as stored |
+| | `.put`, `.get`, `.exists`, `.delete`, `.url`, `.files`, `.all_files`, `.delete_directory` | The framework's `Disk` methods, paths relative to the organization |
+| `Organization` | `.channel(name) -> Result<Channel>` | The private channel `organizations.{slug}.{name}` |
+| | `.broadcast(name) -> PendingChannel` | A one-off broadcast on it |
+| `OrganizationChannels` | `channel.organizations()` | On `Channels`: members may subscribe to `organizations.{slug}` and `organizations.{slug}.{name}` |
+| Log context | `organization_id`, `project_id` | Added while an organization or project is current; an `organization` span wraps requests and `execute` |
+
 ## Policies
 
 | Item | Abilities |

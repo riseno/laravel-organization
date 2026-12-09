@@ -149,6 +149,9 @@ fn base(provider: OrganizationServiceProvider<User>) -> ApplicationBuilder {
         })
         .with_routing(|routing, _| {
             routing.web(routes);
+            routing.channels(|channel| {
+                channel.organizations();
+            });
         })
         .refresh_database()
 }
@@ -183,6 +186,7 @@ fn routes(route: &mut Router) {
             route.get("/bound/{invoice}", bound_invoice);
             route.get("/current", current_organization);
             route.get("/view", whoami_view);
+            route.get("/log-context", log_context);
             #[cfg(feature = "inertia")]
             route.get("/page", page);
         });
@@ -197,6 +201,11 @@ pub async fn whoami() -> Json<Value> {
         "organization": Organization::current().map(|organization| organization.slug),
         "project": Project::current().map(|project| project.slug),
     }))
+}
+
+/// The organization the request's log lines carry.
+pub async fn log_context() -> Json<Value> {
+    Json(json!({ "organization_id": laravel::context::get::<i64>("organization_id") }))
 }
 
 pub async fn whoami_view() -> laravel::Result<laravel::view::View> {

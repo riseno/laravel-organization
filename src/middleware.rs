@@ -1,5 +1,6 @@
 use laravel::http::{Middleware, Next, Request, Response};
 use laravel::session::Session;
+use tracing::Instrument;
 
 use crate::service_provider::tenancy;
 use crate::{Error, Organization, OrganizationConfig, Project, Resolver, current, membership};
@@ -87,7 +88,10 @@ impl Middleware for IdentifyOrganization {
         #[cfg(feature = "inertia")]
         share_props(&organization, project.as_ref());
 
-        Ok(crate::isolation::within(&organization, next.run(request)).await)
+        let span = current::span(&organization, project.as_ref());
+        Ok(crate::isolation::within(&organization, next.run(request))
+            .instrument(span)
+            .await)
     }
 }
 
