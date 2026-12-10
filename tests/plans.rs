@@ -4,8 +4,9 @@
 mod common;
 
 use common::{error, organization, user};
-use laravel::model::create;
+use laravel::model::{create, update};
 use laravel::testing::prelude::*;
+use laravel::time::Timestamp;
 use laravel_organization::prelude::*;
 use laravel_organization::{
     Error, OrganizationServiceProvider, Plan, PlanProvider, Unlimited, async_trait,
@@ -147,4 +148,207 @@ async fn a_provider_of_the_applications_own_decides_each_plan() {
         limit_reached(&refused),
         ("personal".into(), "projects".into(), 0)
     );
+}
+
+#[laravel::test(app = free_and_pro)]
+async fn a_change_of_plan_counts_the_projects_there_are() {
+    let taylor = user("Taylor").await;
+    let mut acme = organization("Acme", &taylor).await;
+    acme.settings_mut().set("plan", "pro").await.unwrap();
+    let mut website = create!(acme.projects() { name: "Website" }).await.unwrap();
+    let mut docs = create!(acme.projects() { name: "Docs" }).await.unwrap();
+    let blog = create!(acme.projects() { name: "Blog" }).await.unwrap();
+
+    // Down to one project: the three there are count, whatever their places in the bigger plan...
+    acme.settings_mut().set("plan", "free").await.unwrap();
+    let refused = create!(acme.projects() { name: "Shop" }).await.unwrap_err();
+    assert_eq!(
+        limit_reached(&refused),
+        ("free".into(), "projects".into(), 1)
+    );
+    website.trash().await.unwrap();
+    docs.trash().await.unwrap();
+    let refused = create!(acme.projects() { name: "Shop" }).await.unwrap_err();
+    assert_eq!(limit_reached(&refused).1, "projects");
+
+    // A deleted project frees its place too, and a trashed one takes one again to come back...
+    blog.delete().await.unwrap();
+    create!(acme.projects() { name: "Shop" }).await.unwrap();
+    assert_eq!(
+        limit_reached(&website.restore().await.unwrap_err()).1,
+        "projects"
+    );
+
+    // Back up to three: the places the smaller plan used are taken, the rest are free...
+    acme.settings_mut().set("plan", "pro").await.unwrap();
+    website.restore().await.unwrap();
+    docs.restore().await.unwrap();
+    let refused = create!(acme.projects() { name: "Blog" }).await.unwrap_err();
+    assert_eq!(
+        limit_reached(&refused),
+        ("pro".into(), "projects".into(), 3)
+    );
+}
+
+#[laravel::test(app = free_and_pro)]
+async fn trashing_or_restoring_with_update_keeps_to_the_plan_too() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let mut website = create!(acme.projects() { name: "Website" }).await.unwrap();
+
+    update!(website {
+        deleted_at: laravel::now()
+    })
+    .await
+    .unwrap();
+    create!(acme.projects() { name: "Docs" }).await.unwrap();
+    let refused = update!(website {
+        deleted_at: None::<Timestamp>
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        limit_reached(&refused),
+        ("free".into(), "projects".into(), 1)
+    );
+    assert!(website.trashed());
+}
+
+/// Three projects, and no limit for an organization whose `plan` setting says `unlimited`.
+fn three_projects() -> OrganizationServiceProvider<common::User> {
+    OrganizationServiceProvider::new()
+        .plans([Plan::new("three").max("projects", 3), Plan::unlimited()])
+}
+
+/// Ten servers create a project each at once in an organization whose plan allows three, one of
+/// which it has from before the plan had a limit, so it has no place in the plan: the database
+/// refuses a create past the limit, so two more are made. A create that lost the race for a place
+/// tries again, as the README says, and takes another place or fails with `PlanLimitReached`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_creating_projects_at_once_keep_to_the_plan() {
+    let servers = common::servers_with(10, three_projects).await;
+    let acme = servers
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            let mut acme = organization("Acme", &taylor).await;
+            acme.settings_mut().set("plan", "unlimited").await.unwrap();
+            create!(acme.projects() { name: "Legacy" }).await.unwrap();
+            acme.settings_mut().set("plan", "three").await.unwrap();
+            acme
+        })
+        .await;
+    warm_up(&servers, &acme).await;
+
+    let creates: Vec<_> = (0..servers.apps.len())
+        .map(|server| {
+            let app = servers.apps[server].clone();
+            let acme = acme.clone();
+            tokio::spawn(async move {
+                app.scope(async || {
+                    for _ in 0..10 {
+                        let name = format!("Project {server}");
+                        match create!(acme.projects() { name: name }).await {
+                            Ok(_) => return true,
+                            Err(lost) if laravel::db::is_unique_violation(&lost) => {}
+                            Err(refused) => {
+                                assert_eq!(limit_reached(&refused).2, 3);
+                                return false;
+                            }
+                        }
+                    }
+                    panic!("server {server} lost every race for a place");
+                })
+                .await
+            })
+        })
+        .collect();
+    let mut made = 0;
+    for create in creates {
+        made += usize::from(create.await.unwrap());
+    }
+
+    let projects = not_trashed(&servers, &acme).await;
+    assert_eq!((made, projects), (2, 3));
+}
+
+/// Ten servers restore a trashed project each at once, with one place left in the plan: one is
+/// restored, and the others, whose restore looks again after losing the race, fail with
+/// `PlanLimitReached`. All but two restore inside a transaction, as a request with row-level
+/// security does, which losing the race doesn't end; but not on MySQL, whose transaction reads
+/// keep to its snapshot, so looking again there finds the same place free (the decisions' limits).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_restoring_projects_at_once_keep_to_the_plan() {
+    let servers = common::servers_with(10, three_projects).await;
+    let (acme, trashed) = servers
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            let acme = organization("Acme", &taylor).await;
+            let mut trashed = Vec::new();
+            while trashed.len() < servers.apps.len() {
+                let name = format!("Project {}", trashed.len());
+                let mut project = create!(acme.projects() { name: name }).await.unwrap();
+                project.trash().await.unwrap();
+                trashed.push(project);
+            }
+            create!(acme.projects() { name: "Api" }).await.unwrap();
+            create!(acme.projects() { name: "App" }).await.unwrap();
+            (acme, trashed)
+        })
+        .await;
+    warm_up(&servers, &acme).await;
+
+    let mysql = common::database_url().starts_with("mysql:");
+    let restores: Vec<_> = trashed
+        .into_iter()
+        .enumerate()
+        .map(|(server, mut project)| {
+            let app = servers.apps[server].clone();
+            tokio::spawn(async move {
+                app.scope(async || {
+                    let restored = if server > 1 && !mysql {
+                        laravel::db::transaction(async |_| project.restore().await).await
+                    } else {
+                        project.restore().await
+                    };
+                    restored.map_err(|refused| limit_reached(&refused))
+                })
+                .await
+            })
+        })
+        .collect();
+    let mut restored = 0;
+    for restore in restores {
+        match restore.await.unwrap() {
+            Ok(()) => restored += 1,
+            Err(refused) => assert_eq!(refused, ("three".into(), "projects".into(), 3)),
+        }
+    }
+
+    let projects = not_trashed(&servers, &acme).await;
+    assert_eq!((restored, projects), (1, 3));
+}
+
+/// How many of the organization's projects aren't trashed, as another server reads them.
+async fn not_trashed(servers: &common::Servers, acme: &Organization) -> u64 {
+    servers
+        .on(1, async || {
+            acme.projects()
+                .filter(Project::deleted_at.is_null())
+                .count()
+                .await
+                .unwrap()
+        })
+        .await
+}
+
+/// Has every server read the organization, so none is still opening its first connection when
+/// the race starts.
+async fn warm_up(servers: &common::Servers, acme: &Organization) {
+    for server in 0..servers.apps.len() {
+        servers
+            .on(server, async || {
+                Organization::find_or_fail(acme.id).await.unwrap()
+            })
+            .await;
+    }
 }

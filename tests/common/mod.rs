@@ -195,6 +195,14 @@ enum Database {
 
 /// `n` servers on a new, migrated database.
 pub async fn servers(n: usize) -> Servers {
+    servers_with(n, OrganizationServiceProvider::new).await
+}
+
+/// `n` servers, each with the provider `provider` makes, on a new, migrated database.
+pub async fn servers_with(
+    n: usize,
+    provider: fn() -> OrganizationServiceProvider<User>,
+) -> Servers {
     static DATABASES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let name = format!(
         "organization_servers_{}_{}",
@@ -220,7 +228,7 @@ pub async fn servers(n: usize) -> Servers {
     };
     let apps: Vec<Application> = (0..n)
         .map(|_| {
-            on_database(OrganizationServiceProvider::new(), &url)
+            on_database(provider(), &url)
                 .with_migrations(project_migrations())
                 .create()
         })

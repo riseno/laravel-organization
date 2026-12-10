@@ -37,10 +37,10 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.transfer_ownership(&user)` | Make a member the owner; the old owner becomes the highest role below owner |
 | | `.invite(email) -> PendingInvitation` | Start an email invitation |
 | | `.invite_link() -> PendingInviteLink` | Start an invitation link |
-| `Project` | `#[model]`, `#[belongs_to_organization]`: `id, organization_id, owner_id, name, slug, settings, deleted_at, created_at, updated_at` | Created with `create!(org.projects() { name })`; slug unique in the organization, lowercase letters, digits and dashes; owner defaults to the organization's |
+| `Project` | `#[model]`, `#[belongs_to_organization]`: `id, organization_id, owner_id, name, slug, settings, plan_slot, deleted_at, created_at, updated_at` | Created with `create!(org.projects() { name })`; slug unique in the organization, lowercase letters, digits and dashes; owner defaults to the organization's; `plan_slot` is its place in the plan's `projects`, unique in the organization (`None` while trashed or without a limit) |
 | | `Project::current() -> Option<Project>` | The current project |
 | | `.execute(\|\| work).await -> Result<T>` | Run `work` with this project and its organization current, as `Organization::execute` does |
-| | `.trash()`, `.restore()`, `.trashed()` | Soft deletes |
+| | `.trash()`, `.restore()`, `.trashed()` | Soft deletes: trashing frees the project's place in the plan, and restoring takes one, else `PlanLimitReached` |
 | | `.organization()` | Relation query |
 | `HasSettings` | `.settings() -> Settings`, `.settings_mut() -> SettingsMut` | On `Organization` and `Project`: to read from `&self`, and to change from `&mut self` |
 | `Settings` | `.get::<T>(key) -> Option<T>`, `.get_or(key, default) -> T`, `.has(key) -> bool` | Read the `settings` column by dot path, as `billing.currency` |

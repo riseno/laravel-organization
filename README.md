@@ -503,6 +503,7 @@ plan.authorize("invoices", count + 1)?;       // Err(PlanLimitReached) past `max
 ```
 
 - The package checks `seats` when a member joins, by invitation, link, `add_member` or `join`, and `projects` when a project is created or restored, counting those not trashed.
+- The `projects` limit holds across servers: each project not trashed takes a place in the plan, unique in its organization, so of two creates at once for the last place the database refuses one, with a unique violation, and trying it again fails with `PlanLimitReached`. A restore that loses the race looks again itself.
 - Past a limit, it fails with `PlanLimitReached` (`SeatLimitReached` for seats), a `403` that names the plan and the limit.
 - With no plans, every organization is on `Plan::unlimited()`.
 - The `plan` setting sits beside the organization's other settings: if your app lets its admins change settings, they could pick their own plan, so keep plans in a `PlanProvider` of your own, as below.
