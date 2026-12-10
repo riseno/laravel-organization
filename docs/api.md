@@ -13,7 +13,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.plans(impl PlanProvider)` | Seats and limits: a list, `[Plan, ..]`, or a provider of your own; `Unlimited` by default |
 | | `.isolation(impl Isolation)` | How tenants are kept apart: `SharedDatabase` by default, or `DatabasePerOrganization` |
 | | `.dns(impl Dns)` | Where custom domains' TXT records are looked up; `SystemDns` by default |
-| | `.row_level_security()` | Run requests in a transaction that sets the organization for PostgreSQL's row-level security |
+| | `.row_level_security()` | Run requests, jobs with `InOrganization` and `execute` in a transaction that sets the organization for PostgreSQL's row-level security |
 | `HasOrganizations` | `impl HasOrganizations for User {}` | The user as a member; its key is a `UserKey`: the `u64` that `laravel new` generates, or an `i64` |
 | `UserKey` | `u64`, `i64`; `.to_i64()`, `from_i64(key)` | A user model's key, which the package keeps as an `i64` |
 | `OrganizationConfig` | section | `resolvers`, `header`, `project_header`, `domain`, `projects`, `personal`, `invitation_lifetime`, `invitation_url`, `purge_after_days`, `roles` |
@@ -30,7 +30,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.execute(\|\| work).await -> Result<T>` | Run `work`, which returns a `laravel::Result<T>`, as this organization, for `work` alone: `execute`s at once each see their own; a task `work` spawns doesn't |
 | | `.trash()`, `.restore()`, `.trashed() -> bool` | Soft deletes, purged after `ORGANIZATION_PURGE_AFTER_DAYS`; `delete()` removes for good |
 | | `.suspend()`, `.unsuspend()`, `.suspended() -> bool` | `IdentifyOrganization` refuses a suspended organization with a `403` page |
-| | `.purge()` | Delete it with its memberships, invitations, projects and every scoped model's rows |
+| | `.purge()` | Delete it with its memberships, invitations, projects, every scoped model's rows, its files on the default disk and, with the `database` feature store, its and its projects' flag values |
 | | `.export() -> Export` | Await for every row as JSON, keyed by table |
 | `Export` | `.store(path)`, `.disk(name)` | Write it to a file too: the default disk, `exports/{slug}.json` |
 | | `.transfer_ownership(&user)` | Make a member the owner; the old owner becomes the highest role below owner |
@@ -43,7 +43,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.organization()` | Relation query |
 | `HasSettings` | `.settings() -> Settings`, `.settings_mut() -> SettingsMut` | On `Organization` and `Project`: to read from `&self`, and to change from `&mut self` |
 | `Settings` | `.get::<T>(key) -> Option<T>`, `.get_or(key, default) -> T`, `.has(key) -> bool` | Read the `settings` column by dot path, as `billing.currency` |
-| `SettingsMut` | `.set(key, value)`, `.forget(key)` | Change it and save the model |
+| `SettingsMut` | `.set(key, value)`, `.forget(key)` | Change it as the database has it, with the row locked, save it, and refresh the model |
 | `HasFeatures` (the framework's) | `.features().active(flag)`, `.activate(flag)`, .. | Implemented for `Organization` (`Organization\|{id}`) and `Project` (`Project\|{id}`) |
 | `Tenant` | trait: `LEVEL`, `organization_id()`, `owner_id()`, `parents()` | A level with members; implemented by `Organization`, `Project`, and an app's own level, such as an `Environment` marked `#[belongs_to_project]` and bound with `Scoped<Environment>` |
 | | `.members() -> Members` | Everyone with a role here, owner first; await it for `Vec<Member>` |
@@ -129,6 +129,8 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `Current<T>` | extractor for `Organization` and `Project` | The current one, or `NoCurrentOrganization` / `NoCurrentProject` |
 | `without_organization_scope(future).await` | fn | Run `future` with the tenant checks off |
 | `InOrganization` | job middleware | Return it from a job's `middleware`: each attempt reloads the organization and project it was dispatched in and makes them current, and fails the job for good with `TenantGone` or `Suspended`. A job without it runs in none |
+| | `.delete_when_missing()` | Delete the job instead when its organization or project is trashed or deleted, as `$deleteWhenMissingModels` |
+| | `.release_when_suspended(delay)` | Put the job back on the queue for `delay` instead while its organization is suspended; counts toward its tries |
 
 ## Scoped models
 
@@ -197,7 +199,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | --- | --- | --- |
 | `OrganizationCreated` | `organization` | After every create of the model |
 | `ProjectCreated` | `project` | After every create of the model |
-| `OrganizationTrashed`, `OrganizationRestored` | `organization` | `trash()` and `restore()` |
+| `OrganizationTrashed`, `OrganizationRestored` | `organization` | `trash()` and `restore()`; deleting a user trashes the organizations they own |
 | `ProjectTrashed`, `ProjectRestored` | `project` | `trash()` and `restore()` |
 | `MemberInvited` | `organization, invitation` | An email invitation is sent or a link created |
 | `InvitationDeclined`, `InvitationRevoked` | `invitation` | `decline()` and `revoke()` |

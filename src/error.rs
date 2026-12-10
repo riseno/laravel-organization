@@ -21,13 +21,13 @@ pub enum Error {
     )]
     NoCurrentOrganization,
     /// A queued job dispatched inside an organization ran in none, since its `middleware`
-    /// doesn't return [`InOrganization`](crate::InOrganization).
+    /// doesn't return [`InOrganization`](struct@crate::InOrganization).
     #[error(
         "This job was dispatched inside an organization, but it runs in none: return `laravel_organization::InOrganization` from the job's `middleware`, which reloads the organization and project it was dispatched in."
     )]
     JobNotInOrganization,
     /// The organization or project a queued job was dispatched in was trashed or deleted since,
-    /// so [`InOrganization`](crate::InOrganization) fails the job, as a job whose model is gone
+    /// so [`InOrganization`](struct@crate::InOrganization) fails the job, as a job whose model is gone
     /// fails.
     #[error(
         "The {level} this job was dispatched in, {id}, is trashed or deleted, so it won't run."

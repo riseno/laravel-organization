@@ -153,13 +153,6 @@ enum Owner<'a> {
 }
 
 impl SettingsMut<'_> {
-    fn json(&self) -> &Value {
-        match &self.0 {
-            Owner::Organization(organization) => &organization.settings,
-            Owner::Project(project) => &project.settings,
-        }
-    }
-
     /// Puts `value` at `key`, making the objects on the way, and saves the model.
     ///
     /// ```no_run
@@ -170,15 +163,20 @@ impl SettingsMut<'_> {
     /// # Ok(()) }
     /// ```
     ///
+    /// It changes the settings as the database has them, with the row locked, so a key another
+    /// request set meanwhile, on any server, stays, and the model is the row as saved.
+    ///
     /// # Errors
     ///
     /// [`Error::InvalidSetting`] when `value` doesn't serialize as JSON, and the model's update's
     /// errors.
     pub async fn set(self, key: &str, value: impl Serialize) -> laravel::Result<()> {
         let value = serde_json::to_value(value).map_err(|error| invalid(key, &error))?;
-        let mut settings = self.json().clone();
-        put(&mut settings, key, value);
-        self.save(settings).await
+        self.change(|settings| {
+            put(settings, key, value);
+            true
+        })
+        .await
     }
 
     /// Removes the value at `key`, and saves the model if there was one.
@@ -191,26 +189,58 @@ impl SettingsMut<'_> {
     /// # Ok(()) }
     /// ```
     ///
+    /// Like [`set`](Self::set), it changes the settings as the database has them.
+    ///
     /// # Errors
     ///
     /// The model's update's errors.
     pub async fn forget(self, key: &str) -> laravel::Result<()> {
-        let mut settings = self.json().clone();
-        if remove(&mut settings, key).is_none() {
-            return Ok(());
-        }
-        self.save(settings).await
+        self.change(|settings| remove(settings, key).is_some())
+            .await
     }
 
-    // ponytail: saves the whole document, so two concurrent `set`s of different keys can lose one;
-    // a per-model lock, or the drivers' `json_set`, if that matters.
-    async fn save(self, settings: Value) -> laravel::Result<()> {
+    /// Reads the row again in a transaction, after a write that locks it, applies `change` to its
+    /// settings, saves them if `change` changed them, and puts the row in the model. The write
+    /// comes first, since SQLite takes its lock only for a write.
+    async fn change(self, change: impl FnOnce(&mut Value) -> bool) -> laravel::Result<()> {
         match self.0 {
             Owner::Organization(organization) => {
-                central(|| update!(organization { settings: settings })).await
+                let id = organization.id;
+                let row = || Organization::query().filter(Organization::id.eq(id));
+                *organization = central(|| {
+                    laravel::db::transaction(async |_| {
+                        update!(row() { updated_at: laravel::now() }).await?;
+                        let mut row = row().first_or_fail().await?;
+                        let mut settings = row.settings.clone();
+                        if change(&mut settings) {
+                            update!(row { settings: settings }).await?;
+                        }
+                        Ok(row)
+                    })
+                })
+                .await?;
             }
-            Owner::Project(project) => central(|| update!(project { settings: settings })).await,
+            Owner::Project(project) => {
+                let (id, organization_id) = (project.id, project.organization_id);
+                let row = || {
+                    Project::query()
+                        .filter(Project::organization_id.eq(organization_id) & Project::id.eq(id))
+                };
+                *project = central(|| {
+                    laravel::db::transaction(async |_| {
+                        update!(row() { updated_at: laravel::now() }).await?;
+                        let mut row = row().first_or_fail().await?;
+                        let mut settings = row.settings.clone();
+                        if change(&mut settings) {
+                            update!(row { settings: settings }).await?;
+                        }
+                        Ok(row)
+                    })
+                })
+                .await?;
+            }
         }
+        Ok(())
     }
 }
 

@@ -185,3 +185,35 @@ async fn settings_read_from_a_shared_reference() {
     assert_eq!(theme(shared), "dark");
     assert!(shared.settings().has("theme"));
 }
+
+/// A copy of the organization read before another changed its settings, as another request's,
+/// changes them as the database has them: what the other set stays, and what it forgets goes.
+#[laravel::test(app = common::create)]
+async fn a_copy_read_earlier_keeps_what_another_set() {
+    let taylor = user("Taylor").await;
+    let mut acme = organization("Acme", &taylor).await;
+    let mut earlier = acme.clone();
+    let mut website = create!(acme.projects() { name: "Website" }).await.unwrap();
+    let mut earlier_website = website.clone();
+
+    acme.settings_mut().set("theme", "dark").await.unwrap();
+    earlier.settings_mut().set("locale", "fr").await.unwrap();
+    assert_eq!(earlier.settings, json!({ "theme": "dark", "locale": "fr" }));
+    website.settings_mut().set("theme", "dark").await.unwrap();
+    earlier_website
+        .settings_mut()
+        .set("locale", "fr")
+        .await
+        .unwrap();
+
+    // `acme` hasn't seen the locale, and forgets it anyway...
+    acme.settings_mut().forget("locale").await.unwrap();
+    let stored = Organization::find_or_fail(acme.id).await.unwrap();
+    assert_eq!(stored.settings, json!({ "theme": "dark" }));
+    assert_eq!(acme.settings, stored.settings);
+    let website = acme
+        .execute(|| Project::scoped().find_or_fail(website.id))
+        .await
+        .unwrap();
+    assert_eq!(website.settings, json!({ "theme": "dark", "locale": "fr" }));
+}

@@ -1,4 +1,7 @@
 use futures_util::future::BoxFuture;
+use laravel::config::features::Store;
+use laravel::db::col;
+use laravel::feature::HasFeatures;
 use laravel::model::update;
 use laravel::time::Timestamp;
 use serde_json::{Map, Value};
@@ -6,9 +9,9 @@ use serde_json::{Map, Value};
 use crate::models::membership::Membership;
 use crate::scoping::scope::{Level, ScopedTable};
 use crate::{
-    Audit, Domain, Invitation, Organization, OrganizationExported, OrganizationPurged,
-    OrganizationSuspended, OrganizationUnsuspended, central, scoping::isolation, service_provider,
-    without_organization_scope,
+    Audit, Domain, Invitation, Organization, OrganizationConfig, OrganizationExported,
+    OrganizationPurged, OrganizationSuspended, OrganizationUnsuspended, Project, central,
+    scoping::isolation, service_provider, without_organization_scope,
 };
 
 impl Organization {
@@ -69,7 +72,8 @@ impl Organization {
     }
 
     /// Deletes the organization for good, with its members, invitations, projects and every
-    /// scoped model's rows, as the daily `organization:purge` does once a
+    /// scoped model's rows, its files on the default disk and, with the `database` feature store,
+    /// its and its projects' feature flag values, as the daily `organization:purge` does once a
     /// [trashed](Self::trash) organization's grace period is over.
     ///
     /// ```no_run
@@ -80,12 +84,17 @@ impl Organization {
     ///
     /// The scoped tables don't need `cascade_on_delete`: their rows go first, project models'
     /// before the projects, and a table whose rows another's foreign key holds up again after it.
+    /// Files on other disks are the application's to delete, in an
+    /// [`OrganizationPurged`](crate::OrganizationPurged) listener.
     ///
     /// # Errors
     ///
     /// The first error that isn't a foreign key's, or the one that still stops a table after the
     /// others went. What was deleted stays deleted, and purging again picks up the rest.
     pub async fn purge(self) -> laravel::Result<()> {
+        // Before the row goes, so a purge that fails here finds the organization again...
+        purge_features(&self).await?;
+        self.storage().delete_directory("").await?;
         let isolation = &service_provider::tenancy().await?.isolation;
         if !isolation.scopes_rows() {
             // Its own database has every scoped row...
@@ -143,6 +152,40 @@ impl Organization {
             disk: None,
         }
     }
+}
+
+/// Deletes the feature flag values of the organization and its projects from the `database`
+/// store's table. Other stores keep theirs, under keys no organization has again.
+async fn purge_features(organization: &Organization) -> laravel::Result<()> {
+    let features = &laravel::config().features;
+    if features.store != Store::Database {
+        return Ok(());
+    }
+    let mut scopes = vec![organization.feature_key().as_str().to_owned()];
+    if laravel::config().section::<OrganizationConfig>().projects {
+        let projects = central(|| {
+            Project::query()
+                .filter(Project::organization_id.eq(organization.id))
+                .get()
+        })
+        .await?;
+        scopes.extend(
+            projects
+                .iter()
+                .map(|project| project.feature_key().as_str().to_owned()),
+        );
+    }
+    central(|| {
+        laravel::db::table(features.table.as_str())
+            .when_some(
+                features.connection.clone(),
+                laravel::db::Builder::connection,
+            )
+            .filter(col("scope").is_in(scopes))
+            .delete()
+    })
+    .await?;
+    Ok(())
 }
 
 /// The scoped models' tables on the default connection, which is the organization's own when it

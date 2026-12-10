@@ -177,6 +177,7 @@ acme.remove_member(&dana).await?;              // out of Acme and its projects
 - `user.organizations()` lists what the user owns or belongs to; `user.is_member_of(&acme)` and `user.owns(&acme)` answer the obvious.
 - The owner can't be removed, demoted or overridden. `acme.transfer_ownership(&dana)` makes a member the owner, and the previous owner becomes the highest role below owner.
 - A project role needs the user in the organization first.
+- Deleting a user trashes the organizations they own, their personal one too, as Jetstream's `DeleteUser` deletes their teams, with an `OrganizationTrashed` each, and removes their memberships of the others. A trashed one keeps its members and can be restored until it's [purged](#lifecycle).
 
 **Roles of your own.** The roles are `Role::Owner`, `Role::Admin` and `Role::Member` by default. List your own, highest first:
 
@@ -306,6 +307,7 @@ impl SendInvoices {
     }
 }
 ```
+- Instead of failing, `InOrganization.delete_when_missing()` deletes a job whose organization or project is trashed or deleted, as Laravel's `$deleteWhenMissingModels` does, and `InOrganization.release_when_suspended(10.minutes())` puts one back on the queue while its organization is suspended, counting toward its tries; a job may use both.
 - `execute`'s organization is current for its work alone: `execute`s at once, as `join_all` over organizations runs them, each see their own, and so do the jobs they dispatch and their log lines. Its work returns a `laravel::Result`, as `db::transaction`'s callback does, and `organization.execute` and `project.execute` both return it.
 - A task spawned with `laravel::task::spawn` shares the request's context, so it runs in the request's organization. One spawned inside `execute` doesn't run in `execute`'s: call `execute` inside the task. `without_organization_scope` doesn't carry into spawned tasks, nor into futures running beside it.
 
@@ -398,9 +400,9 @@ providers.add(OrganizationServiceProvider::<User>::new().row_level_security());
 ```
 
 - `rls::enable` adds a policy that keeps the rows of the organization the setting `laravel_organization.organization_id` names; a project model's are its organization's projects'.
-- With `row_level_security()`, each request behind `IdentifyOrganization` runs in a transaction that sets it first, so even a query inside `without_organization_scope` gets only the request's organization's rows, and a write of another's is refused.
+- With `row_level_security()`, each request behind `IdentifyOrganization` runs in a transaction that sets it first, so even a query inside `without_organization_scope` gets only the request's organization's rows, and a write of another's is refused. Each attempt of a job with `InOrganization`, and `execute`'s work, run in one too, and roll back when they fail.
 - `rls::disable` turns it off again. Both do nothing on MySQL and SQLite, so one migration serves every database.
-- It guards requests only; superusers and `BYPASSRLS` roles still see every row. The rest of its limits: [`docs/scoping.md`](docs/scoping.md#row-level-security).
+- It guards requests, jobs with `InOrganization` and `execute`; other commands and jobs, superusers and `BYPASSRLS` roles still see every row. The rest of its limits: [`docs/scoping.md`](docs/scoping.md#row-level-security).
 
 ## A database for each organization
 
@@ -490,6 +492,7 @@ website.settings_mut().set("theme", "dark").await?;                 // a project
 ```
 
 - `settings()` reads from a shared reference; `settings_mut()` borrows the model mutably, since `set` and `forget` save it.
+- `set` and `forget` change the settings as the database has them, with the row locked, so requests on any servers that set different keys at once keep every one, and the model is then the row as saved.
 - A value that doesn't decode as the type asked for fails with `InvalidSetting`, naming the key.
 
 **Feature flags.** Organizations and projects are scopes for the framework's feature flags, as a team is in its guide: a `#[flag]` that takes `&Organization` is checked and changed per organization, and kept as `Organization|{id}` in the application's `FEATURE_STORE`:
@@ -525,7 +528,7 @@ acme.purge().await?;        // now
 
 - **Suspended:** `IdentifyOrganization` refuses its members with the framework's `403` page, which shows the error's message, so it reads the same with MiniJinja and Inertia; `resources/views/errors/403.html` restyles it. Someone who isn't a member gets `NotAMember`, as before, and doesn't learn that it's suspended.
 - **Trashed:** soft deleted, so it resolves to no request and lists in no user's organizations. `delete()` instead removes the row and, through foreign keys, everything that belongs to it.
-- **Purged:** deleted with its memberships, invitations, projects and every scoped model's rows, project models' first. A scoped table doesn't need `cascade_on_delete`: a table whose rows another table's foreign key holds up is purged again after that one. The provider schedules `organization:purge` daily, on one runner.
+- **Purged:** deleted with its memberships, invitations, projects and every scoped model's rows, project models' first, its files on the default disk, and, with the `database` feature store, its and its projects' feature flag values. A scoped table doesn't need `cascade_on_delete`: a table whose rows another table's foreign key holds up is purged again after that one. The provider schedules `organization:purge` daily, on one runner.
 - **Exported:** the organization, its `memberships` and `invitations`, and each scoped model's table, every row serialized through its model, so `#[serde(skip)]` columns, such as an invitation's token hash, stay out.
 
 ## Custom domains
@@ -566,7 +569,7 @@ acme.storage().disk("s3").files("invoices").await?;                             
 - `cache()` and `storage()` fail with `NoCurrentOrganization` outside an organization.
 - Paths go in and come out relative to the organization, and can't leave its directory, since the disk refuses `..`.
 - Neither wraps every method of the framework's: `acme.cache().key("stats")` and `acme.storage().path("logo.png")` give the key and path for the rest.
-- A purge leaves files and cache entries: delete the files in an `OrganizationPurged` listener with `event.organization.storage().delete_directory("")`, and let the entries expire.
+- A purge deletes the organization's files on the default disk. Delete those on other disks in an `OrganizationPurged` listener, with `event.organization.storage().disk("s3").delete_directory("")`, and let cache entries expire.
 
 **Broadcasting.** Channels are under `organizations.{slug}`. `channel.organizations()` in `routes/channels.rs` lets the organization's members, and only them, subscribe to `organizations.{slug}` and `organizations.{slug}.{name}`; a trashed or suspended organization's channels refuse everyone:
 
@@ -763,7 +766,7 @@ What a package can't do on Laravel Rust 0.3.0, in short. Each one, the tests tha
 - **A queued job runs in its organization only with `InOrganization`** in its `middleware`, since a package can't act when a job starts; and it can't carry a scoped model, which the worker reloads by key alone: carry its key and read it with `scoped()`.
 - **Hook-less inserts are refused** inside a tenant: use `create!([..])`, or `without_organization_scope`.
 - **Raw SQL** must compare the tenant column, unqualified or qualified with the table's name; an alias, as `i.organization_id`, isn't recognized, and the query fails closed.
-- **Row-level security** is set per request, in a transaction, not per query.
+- **Row-level security** is set per request, job and `execute`, in a transaction, not per query.
 - **With a database for each organization**, code in an organization's request reaches the central tables with `central(|| ..)`.
 - **Files** are prefixed paths on the existing disks, not a custom disk.
 

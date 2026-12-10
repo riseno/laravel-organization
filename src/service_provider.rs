@@ -304,15 +304,7 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
             )
             .await
         });
-        events.listen(async |event: Event<Deleted<U>>| {
-            central(|| {
-                Membership::query()
-                    .filter(Membership::user_id.eq(event.model.user_id()))
-                    .delete()
-            })
-            .await
-            .map(drop)
-        });
+        events.listen(async |event: Event<Deleted<U>>| user_deleted(event.model.user_id()).await);
         if personal {
             events.listen(async |event: Event<Created<U>>| create_personal(&event.model).await);
         }
@@ -341,6 +333,28 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
         }
         Ok(())
     }
+}
+
+/// What a deleted user leaves: the organizations they own are trashed, as Jetstream's
+/// `DeleteUser` deletes their teams, so they can still be restored until the purge, and their
+/// memberships elsewhere are removed.
+async fn user_deleted(user: i64) -> laravel::Result<()> {
+    let owned = central(|| {
+        Organization::query()
+            .filter(Organization::owner_id.eq(user) & Organization::deleted_at.is_null())
+            .get()
+    })
+    .await?;
+    for mut organization in owned {
+        organization.trash().await?;
+    }
+    central(|| {
+        Membership::query()
+            .filter(Membership::user_id.eq(user))
+            .delete()
+    })
+    .await
+    .map(drop)
 }
 
 /// The personal organization a new user gets with `ORGANIZATION_PERSONAL=true`, named after

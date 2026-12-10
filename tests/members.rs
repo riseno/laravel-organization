@@ -9,8 +9,8 @@ use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel_organization::prelude::*;
 use laravel_organization::{
-    Error, MemberJoined, MemberRemoved, OrganizationServiceProvider, OwnershipTransferred,
-    RoleChanged,
+    Error, MemberJoined, MemberRemoved, OrganizationServiceProvider, OrganizationTrashed,
+    OwnershipTransferred, RoleChanged,
 };
 
 #[laravel::test(app = common::create)]
@@ -267,6 +267,49 @@ async fn deleting_a_user_removes_their_memberships() {
 
     dana.delete().await.unwrap();
     assert_eq!(acme.members().await.unwrap().len(), 1);
+}
+
+fn with_personal_organizations() -> Application {
+    common::configure()
+        .with_env("ORGANIZATION_PERSONAL", "true")
+        .create()
+}
+
+/// Deleting a user trashes the organizations they own, their personal one too, as Jetstream's
+/// `DeleteUser` deletes their teams, so each can be restored until it's purged; their memberships
+/// of the others go, and the members of theirs stay.
+#[laravel::test(app = with_personal_organizations)]
+async fn deleting_a_user_trashes_the_organizations_they_own() {
+    let taylor = user("Taylor").await;
+    let dana = user("Dana").await;
+    let sam = user("Sam").await;
+    let personal = taylor.organizations().await.unwrap().remove(0);
+    let acme = organization("Acme", &taylor).await;
+    let mut before = organization("Before", &taylor).await;
+    let globex = organization("Globex", &sam).await;
+    acme.add_member(&dana, Role::Member).await.unwrap();
+    globex.add_member(&taylor, Role::Admin).await.unwrap();
+    before.trash().await.unwrap();
+    let events = event::fake().only::<OrganizationTrashed>();
+
+    taylor.delete().await.unwrap();
+
+    let reload = async |organization: &Organization| {
+        Organization::find_or_fail(organization.id).await.unwrap()
+    };
+    let mut acme = reload(&acme).await;
+    assert!(reload(&personal).await.trashed() && acme.trashed());
+    assert_eq!(
+        reload(&before).await.deleted_at,
+        before.deleted_at,
+        "trashed once"
+    );
+    events.assert_dispatched_times::<OrganizationTrashed>(2);
+    assert!(!reload(&globex).await.trashed());
+    assert_eq!(globex.members().await.unwrap().len(), 1, "Sam alone");
+
+    acme.restore().await.unwrap();
+    assert!(dana.is_member_of(&acme).await.unwrap());
 }
 
 /// `with_users` gives each member's user beside their role, in the members' order, as Jetstream's

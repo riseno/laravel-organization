@@ -9,6 +9,7 @@ use common::{Invoice, Task, organization, user};
 use laravel::model::create;
 use laravel::queue::{Queueable, job};
 use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
 use laravel_organization::prelude::*;
 
 /// Creates an invoice in whatever organization is current when it runs.
@@ -477,4 +478,104 @@ async fn a_job_without_in_organization_runs_in_none(app: Application) {
         outside.len() == 1 && outside[0].contains("`laravel_organization::InOrganization`"),
         "{outside:?}"
     );
+}
+
+/// Records that it ran, or why it failed, with `InOrganization`'s options its fields name.
+#[derive(Queueable)]
+pub struct RecordWith {
+    pub tag: String,
+    pub delete_when_missing: bool,
+    pub release_when_suspended: bool,
+}
+
+#[job(tries = 3)]
+impl RecordWith {
+    fn middleware(&self) -> InOrganization {
+        let mut middleware = InOrganization;
+        if self.delete_when_missing {
+            middleware = middleware.delete_when_missing();
+        }
+        if self.release_when_suspended {
+            middleware = middleware.release_when_suspended(10.minutes());
+        }
+        middleware
+    }
+
+    async fn handle(self) {
+        record(self.tag, "ran".into());
+    }
+
+    async fn failed(self, error: &laravel::Error) {
+        record(self.tag, error.to_string());
+    }
+}
+
+/// A job may be deleted instead when its organization or project is trashed or deleted, and put
+/// back on the queue while its organization is suspended; what its options don't cover still
+/// fails for good.
+#[laravel::test(app = database_queue)]
+async fn a_job_may_be_deleted_when_its_tenant_is_missing_and_wait_out_a_suspension(
+    app: Application,
+) {
+    let taylor = user("Taylor").await;
+    let mut trashed = organization("Trashed", &taylor).await;
+    let mut suspended = organization("Suspended", &taylor).await;
+    let deleted = organization("Deleted", &taylor).await;
+    let kept = organization("Kept", &taylor).await;
+    let mut website = create!(kept.projects() { name: "Website" }).await.unwrap();
+
+    let dispatch = async |tenant: &Organization, tag: &str, delete: bool, release: bool| {
+        let job = RecordWith {
+            tag: tag.to_owned(),
+            delete_when_missing: delete,
+            release_when_suspended: release,
+        };
+        tenant.execute(|| job.dispatch()).await.unwrap();
+    };
+    dispatch(&trashed, "trashed, deleted", true, false).await;
+    dispatch(&deleted, "deleted, deleted", true, true).await;
+    dispatch(&suspended, "suspended, released", true, true).await;
+    dispatch(&suspended, "suspended, failed", true, false).await;
+    dispatch(&trashed, "trashed, failed", false, true).await;
+    let job = RecordWith {
+        tag: "project, deleted".into(),
+        delete_when_missing: true,
+        release_when_suspended: false,
+    };
+    website.execute(|| job.dispatch()).await.unwrap();
+    trashed.trash().await.unwrap();
+    suspended.suspend().await.unwrap();
+    deleted.clone().delete().await.unwrap();
+    website.trash().await.unwrap();
+    work(&app).await;
+
+    for tag in ["trashed, deleted", "deleted, deleted", "project, deleted"] {
+        assert!(recorded(tag).is_empty(), "{tag}: {:?}", recorded(tag));
+    }
+    assert!(recorded("suspended, released").is_empty());
+    let failed = recorded("suspended, failed");
+    assert!(
+        failed.len() == 1 && failed[0].starts_with("Suspended is suspended"),
+        "{failed:?}"
+    );
+    assert_eq!(
+        recorded("trashed, failed"),
+        [format!(
+            "The organization this job was dispatched in, {}, is trashed or deleted, so it won't run.",
+            trashed.id
+        )]
+    );
+    let failed_jobs = laravel::db::table("failed_jobs").count().await.unwrap();
+    assert_eq!(failed_jobs, 2, "only the two that failed");
+    assert_eq!(
+        laravel::db::table("jobs").count().await.unwrap(),
+        1,
+        "the released one waits"
+    );
+
+    suspended.unsuspend().await.unwrap();
+    app.travel(11.minutes());
+    work(&app).await;
+    assert_eq!(recorded("suspended, released"), ["ran"]);
+    assert_eq!(laravel::db::table("jobs").count().await.unwrap(), 0);
 }

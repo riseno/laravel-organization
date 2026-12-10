@@ -5,6 +5,7 @@ mod common;
 
 use common::{Invoice, InvoiceLine, Task, organization, user};
 use laravel::event;
+use laravel::feature::{HasFeatures, flag};
 use laravel::model::create;
 use laravel::storage;
 use laravel::testing::prelude::*;
@@ -247,4 +248,62 @@ async fn an_export_may_be_written_to_a_disk() {
     events.assert_dispatched_where::<OrganizationExported>(|event| {
         event.path.as_deref() == Some("exports/acme.json") && event.disk.as_deref() == Some("local")
     });
+}
+
+#[flag]
+pub fn new_billing(_organization: &Organization) -> bool {
+    false
+}
+
+#[flag]
+pub fn beta_editor(_project: &Project) -> bool {
+    false
+}
+
+/// The feature flag values kept for these scopes, in the `database` store's table.
+async fn flags(scopes: [String; 2]) -> u64 {
+    laravel::db::table("features")
+        .filter(laravel::db::col("scope").is_in(scopes))
+        .count()
+        .await
+        .unwrap()
+}
+
+fn database_features() -> Application {
+    common::configure()
+        .with_env("FEATURE_STORE", "database")
+        .create()
+}
+
+/// A purge deletes the organization's files on the default disk, and its and its projects'
+/// feature flag values; another organization's stay.
+#[laravel::test(app = database_features)]
+async fn purge_deletes_the_organizations_files_and_feature_flags() {
+    let local = storage::fake("local").unwrap();
+    let World { acme, globex, .. } = world().await;
+    // A file, and a flag for the organization and for its project, whose scopes it returns...
+    let fill = async |organization: &Organization| {
+        organization.storage().put("logo.png", "png").await.unwrap();
+        organization.features().activate(new_billing).await.unwrap();
+        let website = organization
+            .execute(|| Project::scoped().first_or_fail())
+            .await
+            .unwrap();
+        website.features().activate(beta_editor).await.unwrap();
+        [
+            organization.feature_key().to_string(),
+            website.feature_key().to_string(),
+        ]
+    };
+    let (ours, theirs) = (fill(&acme).await, fill(&globex).await);
+    assert_eq!(flags(ours.clone()).await, 2);
+
+    acme.clone().purge().await.unwrap();
+
+    local.assert_missing(&acme.storage().path("logo.png")).await;
+    local
+        .assert_exists(&globex.storage().path("logo.png"))
+        .await;
+    assert_eq!(flags(ours).await, 0);
+    assert_eq!(flags(theirs).await, 2);
 }

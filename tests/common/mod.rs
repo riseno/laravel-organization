@@ -144,14 +144,16 @@ pub fn organizations_only() -> ApplicationBuilder {
 }
 
 fn base(provider: OrganizationServiceProvider<User>) -> ApplicationBuilder {
+    on_database(provider, &database_url()).refresh_database()
+}
+
+/// The app on the database at `url`, without a test's transaction around it.
+fn on_database(provider: OrganizationServiceProvider<User>, url: &str) -> ApplicationBuilder {
     // No test asks the network: a test that verifies domains publishes records on `dns::fake()`...
     let provider = provider.dns(FakeDns::default());
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_envs([
-            ("DATABASE_URL", database_url()),
-            ("APP_URL", "http://example.test".into()),
-        ])
+        .with_envs([("DATABASE_URL", url), ("APP_URL", "http://example.test")])
         .with_providers(move |providers| {
             providers.add(provider);
         })
@@ -174,7 +176,110 @@ fn base(provider: OrganizationServiceProvider<User>) -> ApplicationBuilder {
                 channel.organizations();
             });
         })
-        .refresh_database()
+}
+
+/// Several servers of one application: an `Application` each, with its own pool and container,
+/// on one database of their own, which they commit to for real, as separate servers share theirs.
+/// It's a SQLite file, or a database on `TEST_DATABASE_URL`'s server, dropped afterwards.
+pub struct Servers {
+    pub apps: Vec<Application>,
+    database: Database,
+}
+
+/// Where the servers' database lives, to delete it afterwards.
+enum Database {
+    File(String),
+    /// The server's URL and the database's name.
+    Server(String, String),
+}
+
+/// `n` servers on a new, migrated database.
+pub async fn servers(n: usize) -> Servers {
+    static DATABASES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = format!(
+        "organization_servers_{}_{}",
+        std::process::id(),
+        DATABASES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let (url, database) = match std::env::var("TEST_DATABASE_URL") {
+        Ok(url) => {
+            let (server, _) = url.rsplit_once('/').expect("the URL names a database");
+            (
+                format!("{server}/{name}"),
+                Database::Server(server.to_owned(), name),
+            )
+        }
+        Err(_) => {
+            let file = std::env::temp_dir().join(format!("{name}.sqlite"));
+            let file = file.to_string_lossy().into_owned();
+            (
+                format!("sqlite://{file}?mode=rwc&journal_mode=wal&busy_timeout=20000"),
+                Database::File(file),
+            )
+        }
+    };
+    let apps: Vec<Application> = (0..n)
+        .map(|_| {
+            on_database(OrganizationServiceProvider::new(), &url)
+                .with_migrations(project_migrations())
+                .create()
+        })
+        .collect();
+    apps[0]
+        .command("migrate:fresh --force")
+        .await
+        .assert_successful();
+    Servers { apps, database }
+}
+
+impl Servers {
+    /// Runs `work` on server `i`, as a request to it would.
+    pub async fn on<T>(&self, i: usize, work: impl AsyncFnOnce() -> T) -> T {
+        self.apps[i].scope(work).await
+    }
+}
+
+impl Drop for Servers {
+    fn drop(&mut self) {
+        let (server, name) = match &self.database {
+            Database::File(file) => {
+                for suffix in ["", "-wal", "-shm"] {
+                    let _ = std::fs::remove_file(format!("{file}{suffix}"));
+                }
+                return;
+            }
+            Database::Server(server, name) => (server.clone(), name.clone()),
+        };
+        // On a runtime of its own, as `drop` can't await, and from the server's own database, as
+        // a database can't be dropped from inside it...
+        let dropped = std::thread::spawn(move || {
+            let (own, sql) = if server.starts_with("postgres") {
+                (
+                    "postgres",
+                    format!("drop database if exists \"{name}\" with (force)"),
+                )
+            } else {
+                ("mysql", format!("drop database if exists `{name}`"))
+            };
+            let app = Application::configure()
+                .for_testing(env!("CARGO_MANIFEST_DIR"))
+                .with_env("DATABASE_URL", format!("{server}/{own}"))
+                .create();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime to drop the database")
+                .block_on(app.scope(async || {
+                    laravel::db::default_connection()?
+                        .query(laravel::db::AssertSqlSafe(sql))
+                        .statement()
+                        .await
+                }))
+        });
+        if let Ok(Err(error)) = dropped.join() {
+            eprintln!("couldn't drop the servers' database: {error}");
+        }
+    }
 }
 
 /// SQLite in memory, or the server `TEST_DATABASE_URL` names, as CI's MySQL and PostgreSQL jobs

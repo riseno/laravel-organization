@@ -3,6 +3,17 @@
 ## Unreleased
 
 - Added the packages.atomesh.io page as the crate's homepage on crates.io.
+- `settings_mut().set(..)` and `.forget(..)` change the settings as the database has them, with the row locked, in a transaction, so two requests that set different keys at once, on any servers, keep both. The model is then the row as saved.
+- With `row_level_security()`, each attempt of a job with `InOrganization`, and `Organization::execute` and `Project::execute`'s work, run in a transaction that sets the organization for PostgreSQL's policies, as requests do. A failed one rolls back, and an `execute` inside another, or inside a request, puts the outer organization back when it ends.
+- `InOrganization.delete_when_missing()` deletes a job whose organization or project is trashed or deleted, as Laravel's `$deleteWhenMissingModels` does, and `InOrganization.release_when_suspended(delay)` puts one back on the queue while its organization is suspended. Failing for good stays the default.
+- `purge()` also deletes the organization's files on the default disk, and its and its projects' feature flag values in the `database` store.
+- Deleting a user trashes the organizations they own, their personal one too, as Jetstream's `DeleteUser` deletes their teams, with an `OrganizationTrashed` event each. Their memberships of other organizations are removed, as before.
+
+### Upgrading
+
+- **Purging deletes files and flag values.** `purge()` and the daily `organization:purge` now delete `organizations/{id}/` on the default disk, and the organization's and its projects' rows in the `database` feature store's table. An `OrganizationPurged` listener that deleted those files can go; keep one for files on other disks.
+- **Deleting a user trashes what they own.** Before, it removed only their memberships, and their organizations were left with an `owner_id` that named nobody. Now each organization they own is trashed and purged after `ORGANIZATION_PURGE_AFTER_DAYS`, unless it's restored first. Move ownership with `transfer_ownership` before deleting a user whose organizations should stay.
+- **Row-level security covers jobs and `execute`.** With `row_level_security()` on PostgreSQL, a job with `InOrganization` and `execute`'s work now hold a connection in a transaction while they run, roll back when they fail, and see only their organization's rows in the tables `rls::enable` secured, as requests do.
 
 ## 0.1.0
 

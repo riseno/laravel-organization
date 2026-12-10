@@ -1,12 +1,13 @@
 //! PostgreSQL row-level security, behind the guard: the policies `rls::enable` creates keep a
-//! request to its organization's rows even with the guard off, and a pooled connection goes back
-//! without the tenant. On MySQL and SQLite, it changes nothing.
+//! request, a job and `execute` to their organization's rows even with the guard off, and a
+//! pooled connection goes back without the tenant. On MySQL and SQLite, it changes nothing.
 
 mod common;
 
 use common::{Invoice, Task, User, organization, user};
 use laravel::db;
 use laravel::model::create;
+use laravel::queue::{Queueable, job};
 use laravel::testing::prelude::*;
 use laravel_organization::OrganizationServiceProvider;
 use laravel_organization::prelude::*;
@@ -210,4 +211,123 @@ async fn enabling_again_replaces_the_policy() {
     .await
     .unwrap();
     assert_eq!(policies, 1);
+}
+
+static SEEN: std::sync::Mutex<Vec<Vec<String>>> = std::sync::Mutex::new(Vec::new());
+
+/// Records the invoices the policy shows it, with the guard off.
+#[derive(Queueable)]
+pub struct RecordInvoices;
+
+#[job]
+impl RecordInvoices {
+    fn middleware(&self) -> InOrganization {
+        InOrganization
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        let numbers = common::rls_invoices().await?.0;
+        SEEN.lock().unwrap().push(numbers);
+        Ok(())
+    }
+}
+
+fn with_rls_and_a_queue() -> Application {
+    common::configure_with(OrganizationServiceProvider::new().row_level_security())
+        .with_env("QUEUE_CONNECTION", "database")
+        .create()
+}
+
+/// A job with `InOrganization` runs with its organization set, as a request does, so the policy
+/// keeps it to that organization's rows with the guard off.
+#[laravel::test(app = with_rls_and_a_queue)]
+async fn a_job_runs_with_its_organization_set(app: Application) {
+    if !postgres() {
+        return;
+    }
+    rls_role().await;
+    let (_, acme, globex) = world().await;
+
+    acme.execute(|| RecordInvoices.dispatch()).await.unwrap();
+    globex.execute(|| RecordInvoices.dispatch()).await.unwrap();
+    app.command("queue:work --stop-when-empty")
+        .await
+        .assert_successful();
+
+    assert_eq!(*SEEN.lock().unwrap(), [["A-1"], ["G-1"]]);
+}
+
+/// `execute`'s work runs with its organization set, an `execute` inside another's with its own and
+/// the outer one's again after, and a failed one's writes roll back.
+#[laravel::test(app = with_rls)]
+async fn execute_runs_with_its_organization_set() {
+    if !postgres() {
+        return;
+    }
+    rls_role().await;
+    let (_, acme, globex) = world().await;
+    let invoices = || async { Ok(common::rls_invoices().await?.0) };
+
+    let (outer, inner, again) = acme
+        .execute(|| async {
+            let outer = invoices().await?;
+            let inner = globex.execute(invoices).await?;
+            Ok((outer, inner, invoices().await?))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        (outer, inner, again),
+        (
+            vec!["A-1".to_owned()],
+            vec!["G-1".to_owned()],
+            vec!["A-1".to_owned()]
+        )
+    );
+
+    let failed = acme
+        .execute(|| async {
+            create!(Invoice { number: "A-2" }).await?;
+            Err::<(), _>(laravel::abort_with(500, "the work failed"))
+        })
+        .await;
+    assert!(failed.is_err());
+    let numbers = acme
+        .execute(|| Invoice::scoped().pluck(Invoice::number))
+        .await
+        .unwrap();
+    assert_eq!(numbers, ["A-1"]);
+    // ...and the connection is left without it...
+    let left = common::rls_setting().await.unwrap().0["setting"].clone();
+    assert!(left.as_str().is_none_or(str::is_empty), "{left}");
+}
+
+/// Inside a transaction, as a request's is with row-level security, `execute`s at once are two
+/// savepoints of it, so one fails: run them one at a time there.
+#[laravel::test(app = with_rls)]
+async fn executes_at_once_inside_a_transaction_fail() {
+    if !postgres() {
+        return;
+    }
+    let (_, acme, globex) = world().await;
+
+    let read = |organization: &Organization| {
+        let organization = organization.clone();
+        async move {
+            organization
+                .execute(|| async {
+                    laravel::task::sleep(std::time::Duration::from_millis(20)).await;
+                    Invoice::scoped().pluck(Invoice::number).await
+                })
+                .await
+        }
+    };
+    let (ours, theirs) = db::transaction(async |_| Ok(tokio::join!(read(&acme), read(&globex))))
+        .await
+        .unwrap();
+    let failed: Vec<_> = [ours, theirs].into_iter().filter_map(Result::err).collect();
+    assert!(
+        failed.len() == 1 && failed[0].to_string().contains("concurrently"),
+        "{failed:?}"
+    );
 }

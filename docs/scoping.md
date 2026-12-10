@@ -81,12 +81,17 @@ The provider registers a `before_executing` callback on every connection, and
 `rls::enable` enables and forces row-level security on the table. With `row_level_security()`,
 the first statement of each request's transaction sets `laravel_organization.organization_id`
 with `set_config(.., true)`, the same as `SET LOCAL`, so the policy sees it until the request ends.
+Each attempt of a job with `InOrganization`, and `execute`'s work, run in such a transaction too,
+which rolls back when they fail; an `execute` inside a request or another `execute` is a savepoint
+that puts the outer organization back when it ends.
 
-- The policy lets every row through when no organization is set, so commands, jobs, migrations
-  and the purge work as before: it guards requests, and the guard stays the first line everywhere.
-- A request holds its connection until it's done, a task it spawns with `laravel::task::spawn`
-  can't query, as in any transaction, and a statement that fails ends the transaction for the rest
-  of the request.
+- The policy lets every row through when no organization is set, so other commands and jobs,
+  migrations and the purge work as before: it guards requests, jobs with `InOrganization` and
+  `execute`, and the guard stays the first line everywhere.
+- A request, job or `execute` holds its connection until it's done, a task it spawns with
+  `laravel::task::spawn` can't query, as in any transaction, and a statement that fails ends the
+  transaction for the rest of it. Inside a request, run `execute`s one at a time: two at once, as
+  `join!` runs them, are two savepoints of one transaction, and fail.
 - Forcing the policy applies it to the table's owner, usually the application's role, but
   superusers and roles with `BYPASSRLS` still see every row.
 - Leave it off `organization_domains`: verifying a domain checks every organization's.

@@ -408,3 +408,55 @@ async fn two_executes_at_once_each_keep_their_own_organization() {
     );
     assert!(Organization::current().is_none());
 }
+
+/// Servers that each read Acme and its project once, as their requests did, then set keys of
+/// their own at once: each set changes the settings as the database has them, under the row's
+/// lock, so every key stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_setting_different_keys_at_once_keep_every_one() {
+    const KEYS: usize = 8;
+    let servers = common::servers(2).await;
+    let (acme, website) = servers
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            let acme = organization("Acme", &taylor).await;
+            let website = create!(acme.projects() { name: "Website" }).await.unwrap();
+            (acme, website)
+        })
+        .await;
+
+    let sets: Vec<_> = (0..servers.apps.len())
+        .flat_map(|server| (0..KEYS).map(move |key| (server, format!("server{server}.key{key}"))))
+        .map(|(server, key)| {
+            let app = servers.apps[server].clone();
+            let (mut acme, mut website) = (acme.clone(), website.clone());
+            tokio::spawn(async move {
+                app.scope(async || {
+                    acme.settings_mut().set(&key, true).await.unwrap();
+                    website.settings_mut().set(&key, true).await.unwrap();
+                })
+                .await;
+            })
+        })
+        .collect();
+    for set in sets {
+        set.await.unwrap();
+    }
+
+    let (acme, website) = servers
+        .on(1, async || {
+            let acme = Organization::find_or_fail(acme.id).await.unwrap();
+            let website = acme
+                .execute(|| Project::scoped().find_or_fail(website.id))
+                .await
+                .unwrap();
+            (acme, website)
+        })
+        .await;
+    for settings in [&acme.settings, &website.settings] {
+        for server in 0..2 {
+            let kept = settings[format!("server{server}")].as_object().unwrap();
+            assert_eq!(kept.len(), KEYS, "{settings}");
+        }
+    }
+}

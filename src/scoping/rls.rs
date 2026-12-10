@@ -22,8 +22,10 @@
 //! [`IdentifyOrganization`](crate::IdentifyOrganization) then runs each request in a transaction
 //! whose first statement sets `laravel_organization.organization_id` with
 //! `set_config(.., true)`, which lasts until the transaction ends, as `SET LOCAL` does, so a
-//! pooled connection goes back to the pool without a tenant. The policy lets every row through
-//! when no tenant is set, so commands, jobs, migrations and the purge work as before.
+//! pooled connection goes back to the pool without a tenant. Jobs with
+//! [`InOrganization`](struct@crate::InOrganization), and [`execute`](crate::Organization::execute)'s
+//! work, run in one too. The policy lets every row through when no tenant is set, so other
+//! commands and jobs, migrations and the purge work as before.
 
 use laravel::db::{AssertSqlSafe, Driver, Transaction};
 
@@ -116,16 +118,25 @@ pub async fn disable(tx: &mut Transaction<'_>, table: &str) -> laravel::Result<(
     Ok(())
 }
 
-/// Runs `work`, a request's, in a transaction that sets the organization for the policies, on
-/// PostgreSQL; elsewhere, it just runs it.
+/// Runs `work`, a request's, a job's or `execute`'s, in a transaction that sets the organization
+/// for the policies, on PostgreSQL; elsewhere, it just runs it. An error from `work` rolls the
+/// transaction back.
 pub(crate) async fn within<T>(
     organization_id: i64,
-    work: impl Future<Output = T>,
+    work: impl Future<Output = laravel::Result<T>>,
 ) -> laravel::Result<T> {
     if laravel::db::default_connection()?.driver() != Driver::Postgres {
-        return Ok(work.await);
+        return work.await;
     }
     laravel::db::transaction(async |tx| {
+        // An outer transaction's, as a request's around an `execute`, comes back after...
+        let rows = laravel::db::query!(
+            tx,
+            "select current_setting('laravel_organization.organization_id', true) as setting"
+        )
+        .select()
+        .await?;
+        let outer: Option<String> = rows[0].try_get("setting")?;
         let id = organization_id.to_string();
         laravel::db::query!(
             tx,
@@ -133,15 +144,16 @@ pub(crate) async fn within<T>(
         )
         .select()
         .await?;
-        let output = work.await;
+        let output = work.await?;
         // The transaction's end clears it, unless it's a savepoint of an outer one, which this
-        // clears it for; an aborted transaction clears it as it rolls back...
-        let _ = laravel::db::query!(
+        // puts the outer's back for; a rollback puts it back itself...
+        let outer = outer.unwrap_or_default();
+        laravel::db::query!(
             tx,
-            "select set_config('laravel_organization.organization_id', '', true)"
+            "select set_config('laravel_organization.organization_id', {outer}, true)"
         )
         .select()
-        .await;
+        .await?;
         Ok(output)
     })
     .await

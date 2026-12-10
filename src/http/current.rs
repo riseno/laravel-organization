@@ -173,7 +173,7 @@ pub(crate) fn organization() -> Option<Organization> {
 }
 
 /// The keys of the organization and project a queued job was dispatched in, which its context
-/// carries until [`InOrganization`](crate::InOrganization) reloads them: none once a tenant is
+/// carries until [`InOrganization`](struct@crate::InOrganization) reloads them: none once a tenant is
 /// current.
 pub(crate) fn dispatched_in() -> Option<(i64, Option<i64>)> {
     if current()?.organization.is_some() {
@@ -280,13 +280,22 @@ impl Drop for Polling {
 }
 
 /// Runs `work` as `execute` does, with `organization` and `project` current for it alone, on
-/// the organization's connection, in its span.
-pub(crate) async fn execute<F: Future>(
+/// the organization's connection, in its span, and with row-level security set when the
+/// application turned it on.
+pub(crate) async fn execute<T>(
     organization: &Organization,
     project: Option<&Project>,
-    work: F,
-) -> F::Output {
+    work: impl Future<Output = laravel::Result<T>>,
+) -> laravel::Result<T> {
+    let rls = crate::service_provider::tenancy().await?.rls;
     let work = crate::scoping::isolation::within(organization, work);
+    let work = async {
+        if rls {
+            crate::rls::within(organization.id, work).await
+        } else {
+            work.await
+        }
+    };
     executing(organization, project, work)
         .instrument(span(organization, project))
         .await

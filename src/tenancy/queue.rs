@@ -1,7 +1,8 @@
 use laravel::queue::{Attempt, Middleware, Next};
+use laravel::time::ZonedDateTimeArithmetic;
 use tracing::Instrument;
 
-use crate::{Error, Organization, Project, central, http::current};
+use crate::{Error, Organization, Project, central, http::current, service_provider};
 
 /// Runs a queued job in the organization and project it was dispatched in, as they are when the
 /// job runs. Return it from the job's `middleware`:
@@ -35,10 +36,84 @@ use crate::{Error, Organization, Project, central, http::current};
 /// [`Suspended`](Error::Suspended) when the organization is suspended. A job dispatched outside
 /// any organization runs as it is.
 ///
+/// Instead of failing, a job may be deleted when its tenant is missing, as Laravel's
+/// `$deleteWhenMissingModels` deletes one, and put back on the queue while the organization is
+/// suspended, as `$this->release()` does; a job may do both:
+///
+/// ```no_run
+/// # use laravel::queue::{Queueable, job};
+/// use laravel::time::ToSpan;
+/// use laravel_organization::InOrganization;
+/// # #[derive(Queueable)]
+/// # pub struct SendInvoices;
+///
+/// #[job]
+/// impl SendInvoices {
+///     fn middleware(&self) -> InOrganization {
+///         InOrganization
+///             .delete_when_missing()
+///             .release_when_suspended(10.minutes())
+///     }
+///     # async fn handle(self) {}
+/// }
+/// ```
+///
+/// With [`row_level_security`](crate::OrganizationServiceProvider::row_level_security), the
+/// attempt runs in a transaction that sets the organization for PostgreSQL's policies, as a
+/// request does, and rolls back when the job fails.
+///
 /// A job without it runs in no organization, and its scoped queries fail with
 /// [`JobNotInOrganization`](Error::JobNotInOrganization).
 #[derive(Clone, Copy, Debug, Default)]
-pub struct InOrganization;
+pub struct InOrganization {
+    delete_when_missing: bool,
+    release_when_suspended: Option<ZonedDateTimeArithmetic>,
+}
+
+/// The middleware that fails the job for good when its organization or project is gone or
+/// suspended; see [`InOrganization`](struct@InOrganization).
+// A value of the same name, so `InOrganization` alone still compiles, as when it was a unit struct...
+#[allow(non_upper_case_globals)]
+pub const InOrganization: InOrganization = InOrganization {
+    delete_when_missing: false,
+    release_when_suspended: None,
+};
+
+impl InOrganization {
+    /// Deletes the job, without failing it or running its `failed` hook, when its organization or
+    /// project has been trashed or deleted since it was dispatched, as Laravel's
+    /// `$deleteWhenMissingModels` does.
+    ///
+    /// ```no_run
+    /// # use laravel_organization::InOrganization;
+    /// fn middleware() -> InOrganization {
+    ///     InOrganization.delete_when_missing()
+    /// }
+    /// ```
+    #[must_use]
+    pub const fn delete_when_missing(mut self) -> Self {
+        self.delete_when_missing = true;
+        self
+    }
+
+    /// Puts the job back on its queue, to run again after `delay`, while its organization is
+    /// suspended, as `$this->release()` does. Each run counts toward the job's tries, so a job
+    /// still suspended after its last one fails.
+    ///
+    /// ```no_run
+    /// # use laravel_organization::InOrganization;
+    /// use laravel::time::ToSpan;
+    ///
+    /// fn middleware() -> InOrganization {
+    ///     InOrganization.release_when_suspended(10.minutes())
+    /// }
+    /// ```
+    #[must_use]
+    pub fn release_when_suspended(mut self, delay: impl Into<ZonedDateTimeArithmetic>) -> Self {
+        self.release_when_suspended = Some(delay.into());
+        self
+    }
+}
 
 impl Middleware for InOrganization {
     async fn handle(self, attempt: &Attempt, next: Next) -> laravel::Result<()> {
@@ -47,8 +122,12 @@ impl Middleware for InOrganization {
         };
         let (organization, project) = match reload(organization, project).await? {
             Ok(tenant) => tenant,
-            Err(gone) => {
-                attempt.fail(gone);
+            Err(refused) => {
+                match (&refused, self.release_when_suspended) {
+                    (Error::TenantGone { .. }, _) if self.delete_when_missing => attempt.delete(),
+                    (Error::Suspended { .. }, Some(delay)) => attempt.release(delay),
+                    _ => attempt.fail(refused),
+                }
                 return Ok(());
             }
         };
@@ -56,9 +135,11 @@ impl Middleware for InOrganization {
         current::set_organization(Some(&organization));
         current::set_project(project.as_ref());
         let span = current::span(&organization, project.as_ref());
-        crate::scoping::isolation::within(&organization, next.run())
-            .instrument(span)
-            .await
+        let work = crate::scoping::isolation::within(&organization, next.run()).instrument(span);
+        if service_provider::tenancy().await?.rls {
+            return crate::rls::within(organization.id, work).await;
+        }
+        work.await
     }
 }
 
