@@ -1,4 +1,5 @@
-//! Queued jobs keep the tenant they were dispatched in, and reload the scoped models they carry.
+//! Queued jobs with `InOrganization` run in the tenant they were dispatched in, reloaded when they
+//! run; a job without it runs in none.
 
 mod common;
 
@@ -18,6 +19,10 @@ pub struct CreateInvoice {
 
 #[job]
 impl CreateInvoice {
+    fn middleware(&self) -> InOrganization {
+        InOrganization
+    }
+
     async fn handle(self) -> laravel::Result<()> {
         create!(Invoice {
             number: self.number
@@ -35,6 +40,10 @@ pub struct PayInvoice {
 
 #[job]
 impl PayInvoice {
+    fn middleware(&self) -> InOrganization {
+        InOrganization
+    }
+
     async fn handle(self) -> laravel::Result<()> {
         let mut invoice = Invoice::scoped().find_or_fail(self.invoice_id).await?;
         laravel::model::update!(invoice { paid: true }).await?;
@@ -50,6 +59,10 @@ pub struct PayCarriedInvoice {
 
 #[job]
 impl PayCarriedInvoice {
+    fn middleware(&self) -> InOrganization {
+        InOrganization
+    }
+
     async fn handle(mut self) -> laravel::Result<()> {
         laravel::model::update!(self.invoice { paid: true }).await?;
         Ok(())
@@ -64,6 +77,10 @@ pub struct CreateTask {
 
 #[job]
 impl CreateTask {
+    fn middleware(&self) -> InOrganization {
+        InOrganization
+    }
+
     async fn handle(self) -> laravel::Result<()> {
         create!(Task { title: self.title }).await?;
         Ok(())
@@ -78,9 +95,72 @@ pub struct RecordTenant;
 
 #[job]
 impl RecordTenant {
+    fn middleware(&self) -> InOrganization {
+        InOrganization
+    }
+
     async fn handle(self) {
         let current = Organization::current().map(|organization| organization.slug);
         SEEN.lock().unwrap().push(current);
+    }
+}
+
+static RECORDED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// What the jobs tagged `tag` recorded, in order.
+fn recorded(tag: &str) -> Vec<String> {
+    RECORDED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(by, _)| by == tag)
+        .map(|(_, what)| what.clone())
+        .collect()
+}
+
+fn record(tag: String, what: String) {
+    RECORDED.lock().unwrap().push((tag, what));
+}
+
+/// Records the names of the organization and project current when it runs, or why it failed.
+#[derive(Queueable)]
+pub struct RecordNames {
+    pub tag: String,
+}
+
+#[job]
+impl RecordNames {
+    fn middleware(&self) -> InOrganization {
+        InOrganization
+    }
+
+    async fn handle(self) {
+        let organization = Organization::current().map(|organization| organization.name);
+        let project = Project::current().map(|project| project.name);
+        record(self.tag, format!("{organization:?} {project:?}"));
+    }
+
+    async fn failed(self, error: &laravel::Error) {
+        record(self.tag, error.to_string());
+    }
+}
+
+/// Counts the current organization's invoices, without `InOrganization`.
+#[derive(Queueable)]
+pub struct CountInvoices {
+    pub tag: String,
+}
+
+#[job]
+impl CountInvoices {
+    async fn handle(self) -> laravel::Result<()> {
+        let count = Invoice::scoped().count().await?;
+        record(self.tag, count.to_string());
+        Ok(())
+    }
+
+    async fn failed(self, error: &laravel::Error) {
+        record(self.tag, error.to_string());
     }
 }
 
@@ -229,7 +309,6 @@ async fn a_job_runs_in_the_project_it_was_dispatched_in(app: Application) {
             .dispatch()
         })
         .await
-        .unwrap()
         .unwrap();
     docs.execute(|| {
         CreateTask {
@@ -238,20 +317,17 @@ async fn a_job_runs_in_the_project_it_was_dispatched_in(app: Application) {
         .dispatch()
     })
     .await
-    .unwrap()
     .unwrap();
     work(&app).await;
 
     let launched = website
         .execute(|| Task::scoped().pluck(Task::title))
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(launched, ["Launch"]);
     let written = docs
         .execute(|| Task::scoped().pluck(Task::title))
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(written, ["Write"]);
 }
@@ -288,4 +364,117 @@ async fn jobs_dispatched_by_executes_at_once_run_in_their_own(app: Application) 
         .await
         .unwrap();
     assert_eq!(theirs, ["G-1"]);
+}
+
+/// The payload carries the organization's and project's keys alone, not their rows, and the job
+/// reads them again when it runs, so it sees a rename made after it was dispatched.
+#[laravel::test(app = database_queue)]
+async fn a_job_sees_its_organization_and_project_as_they_are_when_it_runs(app: Application) {
+    let taylor = user("Taylor").await;
+    let mut acme = organization("Acme", &taylor).await;
+    acme.settings_mut()
+        .set("billing.secret", "s3cret")
+        .await
+        .unwrap();
+    let mut website = create!(acme.projects() { name: "Website" }).await.unwrap();
+
+    let tag = "renamed".to_owned();
+    website
+        .execute(|| RecordNames { tag }.dispatch())
+        .await
+        .unwrap();
+    let payloads = laravel::db::table("jobs")
+        .pluck::<String>("payload")
+        .await
+        .unwrap();
+    assert!(
+        !payloads[0].contains("s3cret") && !payloads[0].contains("Acme"),
+        "{}",
+        payloads[0]
+    );
+    laravel::model::update!(acme {
+        name: "Acme Renamed"
+    })
+    .await
+    .unwrap();
+    laravel::model::update!(website { name: "Site" })
+        .await
+        .unwrap();
+    work(&app).await;
+
+    assert_eq!(
+        recorded("renamed"),
+        [r#"Some("Acme Renamed") Some("Site")"#]
+    );
+}
+
+/// A job whose organization was trashed, suspended or deleted since it was dispatched, or whose
+/// project was trashed, fails for good instead of running in it.
+#[laravel::test(app = database_queue)]
+async fn a_job_whose_tenant_is_gone_or_suspended_fails(app: Application) {
+    let taylor = user("Taylor").await;
+    let mut trashed = organization("Trashed", &taylor).await;
+    let mut suspended = organization("Suspended", &taylor).await;
+    let deleted = organization("Deleted", &taylor).await;
+    let kept = organization("Kept", &taylor).await;
+    let mut website = create!(kept.projects() { name: "Website" }).await.unwrap();
+
+    for (organization, tag) in [
+        (&trashed, "trashed"),
+        (&suspended, "suspended"),
+        (&deleted, "deleted"),
+    ] {
+        let tag = tag.to_owned();
+        organization
+            .execute(|| RecordNames { tag }.dispatch())
+            .await
+            .unwrap();
+    }
+    let tag = "project".to_owned();
+    website
+        .execute(|| RecordNames { tag }.dispatch())
+        .await
+        .unwrap();
+    trashed.trash().await.unwrap();
+    suspended.suspend().await.unwrap();
+    deleted.clone().delete().await.unwrap();
+    website.trash().await.unwrap();
+    work(&app).await;
+
+    let gone = |level: &str, id: i64| {
+        format!(
+            "The {level} this job was dispatched in, {id}, is trashed or deleted, so it won't run."
+        )
+    };
+    assert_eq!(recorded("trashed"), [gone("organization", trashed.id)]);
+    assert_eq!(recorded("deleted"), [gone("organization", deleted.id)]);
+    assert_eq!(recorded("project"), [gone("project", website.id)]);
+    let suspension = recorded("suspended");
+    assert!(
+        suspension.len() == 1 && suspension[0].starts_with("Suspended is suspended"),
+        "{suspension:?}"
+    );
+}
+
+/// Without `InOrganization`, a job dispatched inside an organization runs in none, and its scoped
+/// queries fail closed with an error that names the fix.
+#[laravel::test(app = database_queue)]
+async fn a_job_without_in_organization_runs_in_none(app: Application) {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    acme.execute(|| create!(Invoice { number: "A-1" }))
+        .await
+        .unwrap();
+
+    let tag = "outside".to_owned();
+    acme.execute(|| CountInvoices { tag }.dispatch())
+        .await
+        .unwrap();
+    work(&app).await;
+
+    let outside = recorded("outside");
+    assert!(
+        outside.len() == 1 && outside[0].contains("`laravel_organization::InOrganization`"),
+        "{outside:?}"
+    );
 }

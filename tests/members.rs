@@ -3,9 +3,10 @@
 
 mod common;
 
-use common::{error, organization, user};
+use common::{User, error, organization, user};
 use laravel::event;
 use laravel::model::create;
+use laravel::testing::prelude::*;
 use laravel_organization::prelude::*;
 use laravel_organization::{
     Error, MemberJoined, MemberRemoved, OrganizationServiceProvider, OwnershipTransferred,
@@ -266,4 +267,55 @@ async fn deleting_a_user_removes_their_memberships() {
 
     dana.delete().await.unwrap();
     assert_eq!(acme.members().await.unwrap().len(), 1);
+}
+
+/// `with_users` gives each member's user beside their role, in the members' order, as Jetstream's
+/// `$team->users` does.
+#[laravel::test(app = common::create)]
+async fn members_come_with_their_users() {
+    let taylor = user("Taylor").await;
+    let dana = user("Dana").await;
+    let acme = organization("Acme", &taylor).await;
+    let website = create!(acme.projects() { name: "Website" }).await.unwrap();
+    acme.add_member(&dana, Role::Member).await.unwrap();
+    website.add_member(&dana, Role::Admin).await.unwrap();
+
+    let named = |members: Vec<laravel_organization::MemberWithUser<User>>| {
+        members
+            .into_iter()
+            .map(|member| (member.user.name.clone(), member.role, member.inherited))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        named(acme.members().with_users::<User>().await.unwrap()),
+        [
+            ("Taylor".to_owned(), Role::Owner, false),
+            ("Dana".to_owned(), Role::Member, false)
+        ]
+    );
+    assert_eq!(
+        named(website.members().with_users().await.unwrap()),
+        [
+            ("Taylor".to_owned(), Role::Owner, true),
+            ("Dana".to_owned(), Role::Admin, false)
+        ]
+    );
+}
+
+/// A role is a form field: a configured role's name, never the owner's, and nothing else.
+#[laravel::test(app = app_with_billing)]
+async fn a_role_form_field_takes_the_configured_roles_but_the_owner(app: Application) {
+    for role in ["admin", "member", "billing"] {
+        app.post("/role-form")
+            .json(json!({ "role": role }))
+            .await
+            .assert_ok()
+            .assert_see(role);
+    }
+    for role in ["owner", "superuser", ""] {
+        app.post("/role-form")
+            .json(json!({ "role": role }))
+            .await
+            .assert_invalid(&["role"]);
+    }
 }

@@ -40,6 +40,9 @@ impl Level {
     }
 
     pub(crate) fn none_current(self) -> Error {
+        if current::dispatched_in().is_some() {
+            return Error::JobNotInOrganization;
+        }
         match self {
             Self::Organization => Error::NoCurrentOrganization,
             Self::Project => Error::NoCurrentProject,

@@ -143,7 +143,6 @@ async fn the_policy_refuses_writes_to_another_organization() {
         project
             .execute(|| create!(Task { title: "Launch" }))
             .await
-            .unwrap()
             .unwrap();
     }
 

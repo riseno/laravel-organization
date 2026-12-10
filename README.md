@@ -25,7 +25,7 @@ providers.add(OrganizationServiceProvider::<User>::new());
 impl HasOrganizations for User {}
 
 // Organizations and members
-let acme = create!(Organization { name: "Acme", owner_id: user.id }).await?;  // slug "acme"
+let acme = create!(Organization { name: "Acme", owner_id: user.user_id() }).await?;  // slug "acme"
 let website = create!(acme.projects() { name: "Website" }).await?;
 acme.add_member(&dana, Role::Member).await?;
 website.add_member(&dana, Role::Admin).await?;          // Dana's role in Website only
@@ -40,7 +40,8 @@ Invitation::find_by_token_or_fail(&token).await?.accept(&dana).await?;
 route.middleware((Authenticate, IdentifyOrganization)).group(|route| { /* .. */ });
 pub async fn dashboard(Current(organization): Current<Organization>) { /* .. */ }
 user.switch_to(&acme).await?;                           // kept in the session
-acme.execute(|| Invoice::scoped().get()).await?;        // in a command, job or test
+acme.execute(|| Invoice::scoped().get()).await?;        // in a command or test
+fn middleware(&self) -> InOrganization { InOrganization } // a job, in its organization
 
 // Scoped models
 #[belongs_to_organization]
@@ -78,11 +79,6 @@ use laravel_organization::OrganizationServiceProvider;
 
 ```rust
 // src/models/user.rs
-pub struct User {
-    pub id: i64, // `laravel new` generates `u64`
-    // ..
-}
-
 impl laravel_organization::HasOrganizations for User {}
 ```
 
@@ -91,7 +87,7 @@ laravel migrate
 ```
 
 - The provider adds the package's tables (`organizations`, `projects`, `memberships`, `invitations`, `organization_domains`, `organization_audit`), the `organization:*` commands, its views (the invitation email and the impersonation banner), and the guard that fails unscoped queries.
-- `HasOrganizations` needs `User`'s key to be an `i64`, as the package's own tables keep it. `laravel new` generates `pub id: u64`; with that, the `impl` fails to build with `type mismatch resolving <User as Model>::Key == i64`, so change the field to `i64` first. The column itself stays as it is.
+- `User`'s key may be the `u64` that `laravel new` generates, or an `i64`. The package keeps user keys as `i64`, so `user.user_id()` is the one to compare with a `Member`'s `user_id` or to give an organization's `owner_id`.
 - The package's migrations are named `0001_01_02_*`, so they run after the framework's `0001_01_01_*` ones and before the application's own, whatever their dates: a migration of yours can reference `organizations` or `projects` in a foreign key.
 - `use laravel_organization::prelude::*;` brings the traits and types into scope.
 - The default `database` feature is the whole package, through the application's driver, such as `laravel-rust`'s `database-postgres`. The `inertia` feature shares the current organization and project with Inertia pages.
@@ -105,11 +101,11 @@ laravel migrate
 use laravel::model::create;
 use laravel_organization::prelude::*;
 
-let acme = create!(Organization { name: "Acme", owner_id: user.id }).await?;
+let acme = create!(Organization { name: "Acme", owner_id: user.user_id() }).await?;
 let website = create!(acme.projects() { name: "Website" }).await?;
 
 assert_eq!((acme.slug.as_str(), website.slug.as_str()), ("acme", "website"));
-assert_eq!(website.owner_id, user.id); // the organization's owner unless the create names one
+assert_eq!(website.owner_id, user.user_id()); // the organization's owner unless the create names one
 ```
 
 - Each has a name, a slug made from the name, an owner, `settings` (a JSON object), soft deletes and timestamps.
@@ -177,7 +173,7 @@ acme.remove_member(&dana).await?;              // out of Acme and its projects
 ```
 
 - `has_role_in` asks for a role or a higher one, by the order of the roles.
-- `acme.members()` lists everyone with their role there, the owner first, and whether the role is inherited.
+- `acme.members()` lists everyone with their role there, the owner first, and whether the role is inherited. `acme.members().with_users::<User>()` gives each with their user, as Jetstream's `$team->users` does: `member.user.name`, `member.role`.
 - `user.organizations()` lists what the user owns or belongs to; `user.is_member_of(&acme)` and `user.owns(&acme)` answer the obvious.
 - The owner can't be removed, demoted or overridden. `acme.transfer_ownership(&dana)` makes a member the owner, and the previous owner becomes the highest role below owner.
 - A project role needs the user in the organization first.
@@ -191,6 +187,19 @@ OrganizationServiceProvider::<User>::new().roles([Role::Owner, Role::Admin, BILL
 ```
 
 An enum of your own works too, through `From<YourRole> for Role`. A role that isn't listed is refused with `UnknownRole`, and so is a list without `Role::Owner`, when the application starts.
+
+**A role in a form.** `Role` is a form field: it takes a configured role's name, never `owner`, which only `transfer_ownership` gives, and any other value fails the field:
+
+```rust
+#[laravel::input]
+#[validate(authenticated)]
+pub struct InviteMember {
+    #[validate(required, email)]
+    email: String,
+    #[validate(required)]
+    role: Role,
+}
+```
 
 ## Invitations
 
@@ -270,7 +279,7 @@ It tries each resolver in `ORGANIZATION_RESOLVERS` order, and the first that nam
 Organization::current();                   // the request's organization, or None
 Project::current();
 user.switch_to(&acme).await?;              // for the session resolver, on `web` routes
-acme.execute(|| async { /* .. */ }).await; // as Acme, then back
+acme.execute(|| async { /* .. */ Ok(()) }).await?; // as Acme, then back
 acme.make_current();                       // and Organization::forget_current()
 ```
 
@@ -282,8 +291,22 @@ acme.make_current();                       // and Organization::forget_current()
 - The route's `{project}` or the `X-Project` header names the current project, within the organization.
 - `Current<Organization>` fails closed, with `NoCurrentOrganization`.
 - Views get `organization` and `project`. With the `inertia` feature, Inertia pages get what names them as shared props: the organization's `id`, `name`, `slug` and `personal`, and the project's `id`, `name` and `slug`, not their settings.
-- A job dispatched inside an organization or project runs inside it: they travel in the job's context.
-- `execute`'s organization is current for its work alone: `execute`s at once, as `join_all` over organizations runs them, each see their own, and so do the jobs they dispatch and their log lines.
+- A queued job runs in the organization and project it was dispatched in when its `middleware` returns `InOrganization`. Its payload carries their keys alone, and each attempt reads them again, so the job sees them as they are when it runs. When either has been trashed or deleted since, the job fails for good with `TenantGone`, as a job whose model is gone fails, and with `Suspended` when the organization is suspended. A job without `InOrganization` runs in no organization, and its scoped queries fail with `JobNotInOrganization`.
+
+```rust
+#[job]
+impl SendInvoices {
+    fn middleware(&self) -> InOrganization {
+        InOrganization
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        for invoice in Invoice::scoped().get().await? { /* .. */ }
+        Ok(())
+    }
+}
+```
+- `execute`'s organization is current for its work alone: `execute`s at once, as `join_all` over organizations runs them, each see their own, and so do the jobs they dispatch and their log lines. Its work returns a `laravel::Result`, as `db::transaction`'s callback does, and `organization.execute` and `project.execute` both return it.
 - A task spawned with `laravel::task::spawn` shares the request's context, so it runs in the request's organization. One spawned inside `execute` doesn't run in `execute`'s: call `execute` inside the task. `without_organization_scope` doesn't carry into spawned tasks, nor into futures running beside it.
 
 ## Scoped models
@@ -420,7 +443,7 @@ OrganizationServiceProvider::<User>::new().plans([
     Plan::new("pro").seats(25).max("projects", 20),
 ])
 
-acme.settings().set("plan", "pro").await?;
+acme.settings_mut().set("plan", "pro").await?;
 ```
 
 Check your own limits the same way, as a `Gate` does:
@@ -454,19 +477,19 @@ OrganizationServiceProvider::<User>::new().plans(Billing)
 
 ## Settings and feature flags
 
-`settings()`, from `HasSettings` in the prelude, reads and changes an organization's or project's `settings` column by dot path, as the type you ask for, a struct of your own too:
+`settings()`, from `HasSettings` in the prelude, reads an organization's or project's `settings` column by dot path, as the type you ask for, a struct of your own too, and `settings_mut()` changes it:
 
 ```rust
-acme.settings().set("billing.currency", "EUR").await?;          // saves the organization
+acme.settings_mut().set("billing.currency", "EUR").await?;          // saves the organization
 let currency: Option<String> = acme.settings().get("billing.currency")?;
 let seats: u32 = acme.settings().get_or("billing.seats", 5)?;
 let billing: Billing = acme.settings().get("billing")?.unwrap_or_default();
 acme.settings().has("billing.currency");
-acme.settings().forget("billing.currency").await?;
-website.settings().set("theme", "dark").await?;                 // a project's own
+acme.settings_mut().forget("billing.currency").await?;
+website.settings_mut().set("theme", "dark").await?;                 // a project's own
 ```
 
-- `settings()` borrows the model mutably, since `set` and `forget` save it.
+- `settings()` reads from a shared reference; `settings_mut()` borrows the model mutably, since `set` and `forget` save it.
 - A value that doesn't decode as the type asked for fails with `InvalidSetting`, naming the key.
 
 **Feature flags.** Organizations and projects are scopes for the framework's feature flags, as a team is in its guide: a `#[flag]` that takes `&Organization` is checked and changed per organization, and kept as `Organization|{id}` in the application's `FEATURE_STORE`:
@@ -522,15 +545,7 @@ acme.domains().remove("app.acme.com").await?;
 
 - The provider schedules `organization:verify-domains` daily, which checks every domain again: one whose record is gone is unverified, and one whose lookup fails stays as it was.
 - Several organizations may add the same domain, so nobody can squat one and block its owner, but only one may have it verified: verifying a domain another organization holds fails with `DomainTaken` until that one's record is gone. A unique column holds it to one, even when several organizations verify the same domain at once, on several servers.
-- The lookup goes through the `Dns` trait, the system's resolver by default through hickory-resolver. Tests use `FakeDns`, which answers only with what they publish:
-
-```rust
-let dns = FakeDns::default();
-OrganizationServiceProvider::<User>::new().dns(dns.clone());
-
-dns.publish(domain.txt_record());
-assert!(domain.verify().await?);
-```
+- The lookup goes through the `Dns` trait, the system's resolver by default through hickory-resolver, or your own with the provider's `.dns(..)`. Tests fake it with `laravel_organization::dns::fake()`, under [Testing](#testing).
 
 ## Beyond the database
 
@@ -705,7 +720,17 @@ let switched = app.post("/organizations/globex/switch").acting_as(&user).await;
 app.get("/dashboard").with_cookies_from(&switched).acting_as(&user).await.assert_see("Globex");
 ```
 
-- Fake custom domains' lookups with [`FakeDns`](#custom-domains), and events with [`event::fake()`](#events).
+- Fake custom domains' lookups with `dns::fake()`, as `mail::fake()` fakes mail: it returns the fake, which answers only with the records the test publishes, for this application alone.
+
+```rust
+let dns = laravel_organization::dns::fake();
+let mut domain = acme.domains().add("app.acme.com").await?;
+
+dns.publish(domain.txt_record());
+assert!(domain.verify().await?);
+```
+
+- Fake events with [`event::fake()`](#events). A job dispatched on the `database` connection runs, through `InOrganization`, with `app.command("queue:work --stop-when-empty")`.
 - The package's own tests run with `cargo test` on SQLite in memory; `cargo test --all-features` adds the Inertia props.
 
 **Trying it out.** `examples/organization-demo` is a small JSON app: sign up with a personal organization, create an organization and a project, within a free plan of three members and one project, make an invitation link, accept it as a second user, switch organizations, and write and list notes, a scoped model whose text is unique in its organization. `tests/demo.rs` walks through it, and CI builds it.
@@ -735,7 +760,7 @@ curl -b taylor -X POST localhost:8000/invite-links                        # a li
 What a package can't do on Laravel Rust 0.3.0, in short. Each one, the tests that pin it down, and the upstream hook that would lift it are in [`docs/scoping.md`](docs/scoping.md):
 
 - **Model reads aren't scoped automatically:** `Invoice::all()`, `find`, `refresh` and plain route binding fail with `UnscopedQuery`. Use `scoped()`, `tenant_scope()` and `Scoped<M>`.
-- **A queued job can't carry a scoped model**, since the worker reloads it by key alone: carry its key and read it with `scoped()`.
+- **A queued job runs in its organization only with `InOrganization`** in its `middleware`, since a package can't act when a job starts; and it can't carry a scoped model, which the worker reloads by key alone: carry its key and read it with `scoped()`.
 - **Hook-less inserts are refused** inside a tenant: use `create!([..])`, or `without_organization_scope`.
 - **Raw SQL** must compare the tenant column, unqualified or qualified with the table's name; an alias, as `i.organization_id`, isn't recognized, and the query fails closed.
 - **Row-level security** is set per request, in a transaction, not per query.

@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{DNS, User, error, organization, user};
+use common::{User, error, organization, user};
 use laravel::event;
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
@@ -25,10 +25,11 @@ async fn person(name: &str, email: &str, verified: bool) -> User {
 
 /// Acme, owned by Taylor, with `domain` verified.
 async fn acme_at(domain: &str) -> (User, Organization) {
+    let dns = laravel_organization::dns::fake();
     let taylor = user("Taylor").await;
     let acme = organization("Acme", &taylor).await;
     let mut verified = acme.domains().add(domain).await.unwrap();
-    DNS.publish(verified.txt_record());
+    dns.publish(verified.txt_record());
     assert!(verified.verify().await.unwrap());
     (taylor, acme)
 }

@@ -66,8 +66,10 @@ async fn raw_sql_of_a_scoped_table_needs_the_tenant_column_too() {
                 .await
                 .unwrap();
         assert_eq!(numbers.len(), 1);
+        Ok(())
     })
-    .await;
+    .await
+    .unwrap();
 }
 
 #[laravel::test(app = common::create)]
@@ -84,8 +86,10 @@ async fn a_scoped_models_reloads_by_key_fail_as_the_readme_says() {
         // Reading it again through the scope works...
         let again = Invoice::scoped().find(invoice.id).await.unwrap().unwrap();
         assert_eq!(again.number, "A-1");
+        Ok(())
     })
-    .await;
+    .await
+    .unwrap();
 }
 
 #[laravel::test(app = common::create)]

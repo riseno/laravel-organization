@@ -56,7 +56,11 @@ The provider registers a `before_executing` callback on every connection, and
 - `invoice.refresh()`, `fresh()` and `update_values()` read by key alone, like `find`, so they fail
   on a scoped model: read it again with `Invoice::scoped().find(id)`.
 - A queued job that carries a scoped model fails, because the worker reloads it by key alone.
-  Carry its key and read it with `scoped()`, which works: the job runs in its organization.
+  Carry its key and read it with `scoped()`, which works once the job runs in its organization.
+- A job runs in the organization it was dispatched in only through `InOrganization` in its
+  `middleware`: the framework gives a package no hook when a job starts, so the package can't
+  reload the organization for every job. Its payload carries the organization's and project's
+  keys, and a job without the middleware runs in none, failing closed with `JobNotInOrganization`.
 - `insert` runs no hooks, and the guard sees its placeholders, not the values they bind, so it
   can't fill in or check the tenant: inside a tenant, it's refused rather than trusted.
 - A model with hooks of its own calls the package's last, with nothing awaited after them: what
@@ -117,3 +121,5 @@ let it:
   them there.
 - **A custom storage disk.** The framework has no custom-disk hook, so `storage()` prefixes paths
   on the existing disks.
+- **Acting when a job starts.** A `queue::before(|job| ..)` hook, as Laravel's `Queue::before`,
+  would let the package reload every job's organization, with no `InOrganization` to list.

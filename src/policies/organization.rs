@@ -153,6 +153,6 @@ impl OrganizationPolicy {
         organization: &Organization,
         member: &U,
     ) -> laravel::Result<bool> {
-        crate::tenancy::impersonation::allows(organization, user.__id(), member.__id()).await
+        crate::tenancy::impersonation::allows(organization, user.user_id(), member.user_id()).await
     }
 }

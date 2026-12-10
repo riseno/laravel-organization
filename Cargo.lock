@@ -1646,6 +1646,7 @@ dependencies = [
  "inventory",
  "laravel-organization-macros",
  "laravel-rust",
+ "laravel-rust-core",
  "laravel-rust-database",
  "serde",
  "serde_json",

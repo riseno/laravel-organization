@@ -127,12 +127,14 @@ async fn the_rules_work_outside_a_request_and_fail_closed_without_a_tenant() {
     let input = input.as_object().unwrap();
 
     let taken = acme
-        .execute(|| async { rules().validate(input).await })
-        .await;
+        .execute(|| async { Ok(rules().validate(input).await) })
+        .await
+        .unwrap();
     assert!(matches!(taken, Err(ValidationError::Invalid(_))));
     let free = globex
-        .execute(|| async { rules().validate(input).await })
-        .await;
+        .execute(|| async { Ok(rules().validate(input).await) })
+        .await
+        .unwrap();
     assert!(free.is_ok());
 
     let Err(ValidationError::Failed(no_tenant)) = rules().validate(input).await else {
@@ -148,12 +150,13 @@ async fn a_plain_rule_names_the_fix() {
 
     let unscoped = acme
         .execute(|| async {
-            Rules::new()
+            Ok(Rules::new()
                 .field("number", [Rule::unique(Invoice::number)])
                 .validate(input.as_object().unwrap())
-                .await
+                .await)
         })
-        .await;
+        .await
+        .unwrap();
     let Err(ValidationError::Failed(unscoped)) = unscoped else {
         panic!("a plain `unique` of a scoped table must fail");
     };

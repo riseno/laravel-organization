@@ -4,9 +4,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::rr::RData;
+use laravel::context::Context;
 use laravel::model::{create, model, update};
 use laravel::time::Timestamp;
+use laravel_core::context::Internals as _;
 
+use crate::service_provider::Tenancy;
 use crate::{
     DomainUnverified, DomainVerified, Error, Organization, Role, central, service_provider,
 };
@@ -129,9 +132,9 @@ impl Domain {
     /// lookup's own failure, which leaves the domain as it was.
     pub async fn verify(&mut self) -> laravel::Result<bool> {
         let record = self.txt_record();
-        let tenancy = service_provider::tenancy().await?;
-        let found = tenancy
-            .dns
+        let found = service_provider::tenancy()
+            .await?
+            .dns()
             .txt(&record.name)
             .await?
             .iter()
@@ -407,17 +410,12 @@ impl Dns for SystemDns {
 }
 
 /// A [`Dns`] for tests, which answers with the records [`publish`](Self::publish) gave it and
-/// nothing else, so no test asks the network:
+/// nothing else, so no test asks the network. [`dns::fake`](crate::dns::fake) gives the
+/// application one:
 ///
 /// ```no_run
-/// use laravel_organization::{FakeDns, OrganizationServiceProvider};
-/// # use laravel::model::model;
-/// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
-/// # impl laravel_organization::HasOrganizations for User {}
-///
 /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
-/// let dns = FakeDns::default();
-/// let provider = OrganizationServiceProvider::<User>::new().dns(dns.clone());
+/// let dns = laravel_organization::dns::fake();
 ///
 /// let mut domain = acme.domains().add("app.acme.com").await?;
 /// dns.publish(domain.txt_record());
@@ -461,6 +459,45 @@ impl Dns for FakeDns {
     async fn txt(&self, name: &str) -> laravel::Result<Vec<String>> {
         Ok(self.records().get(name).cloned().unwrap_or_default())
     }
+}
+
+/// Makes the application look custom domains' TXT records up in a [`FakeDns`], from now on, and
+/// returns it for the test to [`publish`](FakeDns::publish) records on, as `mail::fake()` returns
+/// the mail fake. Only this application's lookups use it, so tests running at once don't share
+/// records:
+///
+/// ```no_run
+/// use laravel::testing::prelude::*;
+///
+/// #[laravel::test]
+/// async fn a_published_record_verifies_the_domain(_app: Application) -> laravel::Result<()> {
+///     let dns = laravel_organization::dns::fake();
+///     # let acme: laravel_organization::Organization = todo!();
+///     let mut domain = acme.domains().add("app.acme.com").await?;
+///
+///     dns.publish(domain.txt_record());
+///     assert!(domain.verify().await?);
+///     Ok(())
+/// }
+/// ```
+///
+/// # Panics
+///
+/// Outside an application that registers the
+/// [`OrganizationServiceProvider`](crate::OrganizationServiceProvider).
+#[must_use = "publish records on the fake, as in `let dns = dns::fake();`"]
+pub fn fake() -> FakeDns {
+    let tenancy = Context::current()
+        .and_then(|context| context.services().built::<Tenancy>())
+        .expect(
+            "`laravel_organization::dns::fake()` needs an application that registers the OrganizationServiceProvider, as a `#[laravel::test]` does",
+        );
+    let fake = FakeDns::default();
+    *tenancy
+        .fake_dns
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(fake.clone());
+    fake
 }
 
 /// Checks every domain's TXT record again, for `organization:verify-domains`, and returns how

@@ -15,7 +15,53 @@ pub(crate) fn text_column<M: Model>(model: &M, column: &str) -> Option<String> {
     }
 }
 
-/// The application's user, as a member of organizations. Implement it with an empty `impl`:
+/// The key of a user model, `u64` as `laravel new` generates it, or `i64`. The package keeps it as
+/// an `i64`, as its tables' `user_id` columns do.
+///
+/// ```
+/// use laravel_organization::UserKey;
+///
+/// assert_eq!(42_u64.to_i64(), 42);
+/// assert_eq!(u64::from_i64(42), 42);
+/// ```
+pub trait UserKey: Copy + Send + Sync + 'static + private::Sealed {
+    /// The key as the package keeps it.
+    fn to_i64(self) -> i64;
+
+    /// The key the package kept, back as the model's.
+    fn from_i64(key: i64) -> Self;
+}
+
+impl UserKey for i64 {
+    fn to_i64(self) -> i64 {
+        self
+    }
+
+    fn from_i64(key: i64) -> Self {
+        key
+    }
+}
+
+// The cast is a bijection, so a key past `i64::MAX`, which no database's sequence reaches, still
+// names one user...
+impl UserKey for u64 {
+    fn to_i64(self) -> i64 {
+        self.cast_signed()
+    }
+
+    fn from_i64(key: i64) -> Self {
+        key.cast_unsigned()
+    }
+}
+
+mod private {
+    pub trait Sealed {}
+    impl Sealed for i64 {}
+    impl Sealed for u64 {}
+}
+
+/// The application's user, as a member of organizations. Implement it with an empty `impl`, for a
+/// user keyed by the `u64` that `laravel new` generates or by an `i64`:
 ///
 /// ```no_run
 /// use laravel::auth::Authenticatable;
@@ -25,7 +71,7 @@ pub(crate) fn text_column<M: Model>(model: &M, column: &str) -> Option<String> {
 /// #[model]
 /// #[derive(Authenticatable)]
 /// pub struct User {
-///     pub id: i64,
+///     pub id: u64,
 ///     pub email: String,
 ///     #[serde(skip)]
 ///     pub password: laravel::hash::PasswordHash,
@@ -35,7 +81,7 @@ pub(crate) fn text_column<M: Model>(model: &M, column: &str) -> Option<String> {
 ///
 /// impl HasOrganizations for User {}
 /// ```
-pub trait HasOrganizations: Model<Key = i64> {
+pub trait HasOrganizations: Model<Key: UserKey> {
     /// The address an email invitation must have been sent to for this user to accept it: the
     /// `email` column. Override it when the address lives elsewhere.
     ///
@@ -72,9 +118,20 @@ pub trait HasOrganizations: Model<Key = i64> {
             })
     }
 
-    #[doc(hidden)]
-    fn __id(&self) -> i64 {
-        *Self::META.key.get(self)
+    /// The user's key as the package keeps it, an `i64`, whether the model's is that or the `u64`
+    /// `laravel new` generates: what an organization's `owner_id`, a [`Member`]'s `user_id` and the
+    /// events' `user_id` hold.
+    ///
+    /// ```no_run
+    /// use laravel::model::create;
+    /// use laravel_organization::{HasOrganizations, Organization};
+    ///
+    /// # async fn example<U: HasOrganizations>(user: U) -> laravel::Result<()> {
+    /// let acme = create!(Organization { name: "Acme", owner_id: user.user_id() }).await?;
+    /// # Ok(()) }
+    /// ```
+    fn user_id(&self) -> i64 {
+        Self::META.key.get(self).to_i64()
     }
 
     /// The organizations the user may [join](Self::join) by their verified address's domain.
@@ -91,7 +148,7 @@ pub trait HasOrganizations: Model<Key = i64> {
         &self,
     ) -> impl Future<Output = laravel::Result<Vec<Organization>>> + Send {
         let domain = auto_join::verified_domain(self);
-        let user = self.__id();
+        let user = self.user_id();
         async move {
             let Some(domain) = domain else {
                 return Ok(Vec::new());
@@ -126,7 +183,11 @@ pub trait HasOrganizations: Model<Key = i64> {
         &self,
         organization: &Organization,
     ) -> impl Future<Output = laravel::Result<Member>> + Send {
-        auto_join::join(organization, self.__id(), auto_join::verified_domain(self))
+        auto_join::join(
+            organization,
+            self.user_id(),
+            auto_join::verified_domain(self),
+        )
     }
 
     /// The organizations the user owns or is a member of, oldest first, without trashed ones.
@@ -140,7 +201,7 @@ pub trait HasOrganizations: Model<Key = i64> {
     /// # Ok(()) }
     /// ```
     fn organizations(&self) -> impl Future<Output = laravel::Result<Vec<Organization>>> + Send {
-        membership::organizations_of(self.__id())
+        membership::organizations_of(self.user_id())
     }
 
     /// The user's role in an organization, a project or another level: the override set there,
@@ -159,7 +220,7 @@ pub trait HasOrganizations: Model<Key = i64> {
         &self,
         tenant: &T,
     ) -> impl Future<Output = laravel::Result<Option<Role>>> + Send {
-        membership::role_of(tenant, self.__id())
+        membership::role_of(tenant, self.user_id())
     }
 
     /// Whether the user's role there is `role` or ranks above it, as an owner does above an
@@ -177,7 +238,7 @@ pub trait HasOrganizations: Model<Key = i64> {
         role: impl Into<Role>,
     ) -> impl Future<Output = laravel::Result<bool>> + Send {
         let role = role.into();
-        let user = self.__id();
+        let user = self.user_id();
         async move {
             let actual = membership::role_of(tenant, user).await?;
             Ok(actual.is_some_and(|actual| actual.is_at_least(role)))
@@ -196,7 +257,7 @@ pub trait HasOrganizations: Model<Key = i64> {
         &self,
         tenant: &T,
     ) -> impl Future<Output = laravel::Result<bool>> + Send {
-        let user = self.__id();
+        let user = self.user_id();
         async move { Ok(membership::role_of(tenant, user).await?.is_some()) }
     }
 
@@ -209,7 +270,7 @@ pub trait HasOrganizations: Model<Key = i64> {
     /// # }
     /// ```
     fn owns(&self, organization: &Organization) -> bool {
-        organization.owner_id == self.__id()
+        organization.owner_id == self.user_id()
     }
 
     /// Makes `organization` the user's current one, for this request and, through the session,
@@ -239,7 +300,7 @@ pub trait HasOrganizations: Model<Key = i64> {
         &self,
         organization: &Organization,
     ) -> impl Future<Output = laravel::Result<()>> + Send {
-        let user = self.__id();
+        let user = self.user_id();
         async move {
             if organization.trashed() || membership::role_of(organization, user).await?.is_none() {
                 return Err(Error::NotAMember.into());

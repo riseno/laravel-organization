@@ -115,7 +115,6 @@ async fn a_task_in_the_current_project_needs_no_project() {
     let task = website
         .execute(|| async { create!(Task { title: "Launch" }).await })
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(task.project_id, website.id);
 }

@@ -1,6 +1,7 @@
 use laravel::model::Model;
 
-use crate::{HasOrganizations, Member, Role, models::membership};
+use crate::models::membership::{self, Members};
+use crate::{HasOrganizations, Member, Role};
 
 /// A level of the tenancy whose members have roles: [`Organization`](crate::Organization),
 /// [`Project`](crate::Project), or a level of the application's own.
@@ -64,7 +65,9 @@ pub trait Tenant: Model<Key = i64> {
         *Self::META.key.get(self)
     }
 
-    /// Everyone with a role here, the organization's owner first, with their role here.
+    /// Everyone with a role here, the organization's owner first, with their role here. Await it
+    /// for each [`Member`], or ask for their users too with
+    /// [`with_users`](crate::Members::with_users).
     ///
     /// ```no_run
     /// use laravel_organization::Tenant;
@@ -75,8 +78,8 @@ pub trait Tenant: Model<Key = i64> {
     /// }
     /// # Ok(()) }
     /// ```
-    fn members(&self) -> impl Future<Output = laravel::Result<Vec<Member>>> + Send {
-        membership::members(self)
+    fn members(&self) -> Members<'_, Self> {
+        Members(self)
     }
 
     /// In an organization, makes `user` a member with `role`, checked against the plan's seats.
@@ -103,7 +106,7 @@ pub trait Tenant: Model<Key = i64> {
         user: &impl HasOrganizations,
         role: impl Into<Role>,
     ) -> impl Future<Output = laravel::Result<Member>> + Send {
-        membership::add(self, user.__id(), role.into())
+        membership::add(self, user.user_id(), role.into())
     }
 
     /// Changes a member's role here. Below the organization, it sets the override as
@@ -126,7 +129,7 @@ pub trait Tenant: Model<Key = i64> {
         user: &impl HasOrganizations,
         role: impl Into<Role>,
     ) -> impl Future<Output = laravel::Result<Member>> + Send {
-        membership::update_role(self, user.__id(), role.into())
+        membership::update_role(self, user.user_id(), role.into())
     }
 
     /// In an organization, removes `user` and their roles in its projects. Below it, clears
@@ -148,6 +151,6 @@ pub trait Tenant: Model<Key = i64> {
         &self,
         user: &impl HasOrganizations,
     ) -> impl Future<Output = laravel::Result<()>> + Send {
-        membership::remove(self, user.__id())
+        membership::remove(self, user.user_id())
     }
 }

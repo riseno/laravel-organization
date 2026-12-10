@@ -6,8 +6,9 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use laravel::axum::extract::FromRequestParts;
 use laravel::axum::http::request::Parts;
 use laravel::context::{self, Context};
+use laravel_core::context::Internals as _;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use tracing::Instrument;
 
 use crate::{Error, Organization, Project};
 
@@ -87,39 +88,55 @@ fn grant_key() -> String {
     format!("{GRANT}.{}.{}", *PROCESS, task.unwrap_or_default())
 }
 
-/// The current organization and project as the context keeps them, hidden, with their keys for
-/// log lines. Jobs dispatched take them along.
-#[derive(Clone)]
+/// The current organization and project. The context keeps them in memory, for its own tasks
+/// alone, and their keys as hidden values, which are all that a queued job dispatched takes
+/// along, and as log context.
+#[derive(Clone, Default)]
 struct CurrentTenant {
-    organization: Option<Value>,
-    project: Option<Value>,
+    organization: Option<Organization>,
+    project: Option<Project>,
 }
+
+/// The context's own [`CurrentTenant`], which a queued job's context doesn't get.
+#[derive(Default)]
+struct InContext(Mutex<CurrentTenant>);
 
 impl CurrentTenant {
     fn of_context() -> Self {
-        Self {
-            organization: context::get_hidden(ORGANIZATION),
-            project: context::get_hidden(PROJECT),
-        }
+        Context::current()
+            .map(|context| lock(&context.local::<InContext>()).clone())
+            .unwrap_or_default()
     }
 
     fn put_in_context(&self) {
-        for (key, model, id) in [
-            (ORGANIZATION, &self.organization, "organization_id"),
-            (PROJECT, &self.project, "project_id"),
+        let Some(context) = Context::current() else {
+            return;
+        };
+        lock(&context.local::<InContext>()).clone_from(self);
+        for (key, id, logged) in [
+            (
+                ORGANIZATION,
+                self.organization.as_ref().map(|it| it.id),
+                "organization_id",
+            ),
+            (PROJECT, self.project.as_ref().map(|it| it.id), "project_id"),
         ] {
-            match model {
-                Some(model) => {
-                    context::add_hidden(key, model);
-                    context::add(id, &model["id"]);
+            match id {
+                Some(id) => {
+                    context::add_hidden(key, id);
+                    context::add(logged, id);
                 }
                 None => {
                     context::forget_hidden(key);
-                    context::forget(id);
+                    context::forget(logged);
                 }
             }
         }
     }
+}
+
+fn lock(tenant: &InContext) -> MutexGuard<'_, CurrentTenant> {
+    tenant.0.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The current tenant: `execute`'s, inside its work, else the context's.
@@ -152,32 +169,44 @@ fn change(change: impl FnOnce(&mut CurrentTenant)) {
 }
 
 pub(crate) fn organization() -> Option<Organization> {
-    serde_json::from_value(current()?.organization?).ok()
+    current()?.organization
+}
+
+/// The keys of the organization and project a queued job was dispatched in, which its context
+/// carries until [`InOrganization`](crate::InOrganization) reloads them: none once a tenant is
+/// current.
+pub(crate) fn dispatched_in() -> Option<(i64, Option<i64>)> {
+    if current()?.organization.is_some() {
+        return None;
+    }
+    Some((
+        context::get_hidden(ORGANIZATION)?,
+        context::get_hidden(PROJECT),
+    ))
 }
 
 pub(crate) fn project() -> Option<Project> {
-    serde_json::from_value(current()?.project?).ok()
+    current()?.project
 }
 
 /// Makes `organization` current, or none. A current project of another organization stops
 /// being current. Log lines carry `organization_id` and `project_id` while they're current.
 pub(crate) fn set_organization(organization: Option<&Organization>) {
-    let value = organization.and_then(|organization| serde_json::to_value(organization).ok());
     change(|tenant| {
-        let id = value
+        if tenant
+            .project
             .as_ref()
-            .map(|organization| organization["id"].clone());
-        let project_of = |project: &Value| project["organization_id"].clone();
-        if value.is_none() || tenant.project.as_ref().map(project_of) != id {
+            .map(|project| project.organization_id)
+            != organization.map(|organization| organization.id)
+        {
             tenant.project = None;
         }
-        tenant.organization = value;
+        tenant.organization = organization.cloned();
     });
 }
 
 pub(crate) fn set_project(project: Option<&Project>) {
-    let value = project.and_then(|project| serde_json::to_value(project).ok());
-    change(|tenant| tenant.project = value);
+    change(|tenant| tenant.project = project.cloned());
 }
 
 /// Runs `work` with `organization` and `project` current for it alone, as `execute` does: its
@@ -190,8 +219,8 @@ pub(crate) async fn executing<F: Future>(
     work: F,
 ) -> F::Output {
     let tenant = CurrentTenant {
-        organization: serde_json::to_value(organization).ok(),
-        project: project.and_then(|project| serde_json::to_value(project).ok()),
+        organization: Some(organization.clone()),
+        project: project.cloned(),
     };
     // Boxed, as `central`'s is, since it nests deep inside other futures...
     let mut work = Box::pin(work);
@@ -248,6 +277,19 @@ impl Drop for Polling {
             HOLDS_POLLING.set(false);
         }
     }
+}
+
+/// Runs `work` as `execute` does, with `organization` and `project` current for it alone, on
+/// the organization's connection, in its span.
+pub(crate) async fn execute<F: Future>(
+    organization: &Organization,
+    project: Option<&Project>,
+    work: F,
+) -> F::Output {
+    let work = crate::scoping::isolation::within(organization, work);
+    executing(organization, project, work)
+        .instrument(span(organization, project))
+        .await
 }
 
 /// A span with the organization and project, for a request's or `execute`'s work, so traces

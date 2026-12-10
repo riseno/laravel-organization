@@ -188,15 +188,16 @@ async fn log_lines_carry_the_organization_and_project() {
     let website = create!(acme.projects() { name: "Website" }).await.unwrap();
 
     let inside = acme
-        .execute(|| async { context::get::<i64>("organization_id") })
-        .await;
+        .execute(|| async { Ok(context::get::<i64>("organization_id")) })
+        .await
+        .unwrap();
     assert_eq!(inside, Some(acme.id));
     let both = website
         .execute(|| async {
-            (
+            Ok((
                 context::get::<i64>("organization_id"),
                 context::get::<i64>("project_id"),
-            )
+            ))
         })
         .await
         .unwrap();

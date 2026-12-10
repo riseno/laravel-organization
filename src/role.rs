@@ -24,6 +24,23 @@ use crate::{Error, OrganizationConfig};
 /// ```
 ///
 /// An application's own enum works wherever a role goes, through `From<YourRole> for Role`.
+///
+/// A role is a form field too: it accepts the name of a configured role, never `owner`, which only
+/// [`transfer_ownership`](crate::Organization::transfer_ownership) gives, and any other name fails
+/// the field as a value of the wrong type does:
+///
+/// ```no_run
+/// use laravel_organization::Role;
+///
+/// #[laravel::input]
+/// #[validate(authenticated)]
+/// pub struct InviteMember {
+///     #[validate(required, email)]
+///     email: String,
+///     #[validate(required)]
+///     role: Role,
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, Eq)]
 pub enum Role {
     /// Owns the organization: one per organization, changed by
@@ -156,10 +173,26 @@ impl Serialize for Role {
     }
 }
 
+/// Deserializes a role a caller may give, as from a form: a configured one, not the owner. The
+/// database's rows decode through [`Decode`], which takes the owner too.
 impl<'de> Deserialize<'de> for Role {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let name = String::deserialize(deserializer)?;
-        Self::from_name(&name).map_err(serde::de::Error::custom)
+        match Self::from_name(&name) {
+            Ok(Self::Owner) => Err(serde::de::Error::custom(Error::OwnerIsTransferred)),
+            role => role.map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+/// Validation's rules read a role field as its name.
+impl laravel::validation::__private::Project for Role {
+    fn project<'a>(
+        &'a self,
+        _: Option<&'a laravel::validation::InputValue>,
+        _: &laravel::validation::__private::ProjectContext,
+    ) -> laravel::validation::__private::Decoded<'a> {
+        laravel::validation::__private::project_enum(self)
     }
 }
 

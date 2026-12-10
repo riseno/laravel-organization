@@ -14,7 +14,8 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.isolation(impl Isolation)` | How tenants are kept apart: `SharedDatabase` by default, or `DatabasePerOrganization` |
 | | `.dns(impl Dns)` | Where custom domains' TXT records are looked up; `SystemDns` by default |
 | | `.row_level_security()` | Run requests in a transaction that sets the organization for PostgreSQL's row-level security |
-| `HasOrganizations` | `impl HasOrganizations for User {}` | The user as a member; needs `Model<Key = i64>`, so change the `pub id: u64` that `laravel new` generates to `i64` |
+| `HasOrganizations` | `impl HasOrganizations for User {}` | The user as a member; its key is a `UserKey`: the `u64` that `laravel new` generates, or an `i64` |
+| `UserKey` | `u64`, `i64`; `.to_i64()`, `from_i64(key)` | A user model's key, which the package keeps as an `i64` |
 | `OrganizationConfig` | section | `resolvers`, `header`, `project_header`, `domain`, `projects`, `personal`, `invitation_lifetime`, `invitation_url`, `purge_after_days`, `roles` |
 | `Resolver` | `Domain`, `Subdomain`, `Path`, `Header`, `Session` | `Resolver::ALL` is the default order; `.name()`; parses from its name |
 
@@ -26,7 +27,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.projects()`, `.invitations()` | Relation queries |
 | | `Organization::current() -> Option<Organization>` | The current organization |
 | | `.make_current()`, `Organization::forget_current()` | Set or clear it |
-| | `.execute(\|\| work).await -> output` | Run `work` as this organization, for `work` alone: `execute`s at once each see their own; a task `work` spawns doesn't |
+| | `.execute(\|\| work).await -> Result<T>` | Run `work`, which returns a `laravel::Result<T>`, as this organization, for `work` alone: `execute`s at once each see their own; a task `work` spawns doesn't |
 | | `.trash()`, `.restore()`, `.trashed() -> bool` | Soft deletes, purged after `ORGANIZATION_PURGE_AFTER_DAYS`; `delete()` removes for good |
 | | `.suspend()`, `.unsuspend()`, `.suspended() -> bool` | `IdentifyOrganization` refuses a suspended organization with a `403` page |
 | | `.purge()` | Delete it with its memberships, invitations, projects and every scoped model's rows |
@@ -37,32 +38,35 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.invite_link() -> PendingInviteLink` | Start an invitation link |
 | `Project` | `#[model]`, `#[belongs_to_organization]`: `id, organization_id, owner_id, name, slug, settings, deleted_at, created_at, updated_at` | Created with `create!(org.projects() { name })`; slug unique in the organization, lowercase letters, digits and dashes; owner defaults to the organization's |
 | | `Project::current() -> Option<Project>` | The current project |
-| | `.execute(\|\| work).await -> Result<output>` | Run `work` with this project and its organization current |
+| | `.execute(\|\| work).await -> Result<T>` | Run `work` with this project and its organization current, as `Organization::execute` does |
 | | `.trash()`, `.restore()`, `.trashed()` | Soft deletes |
 | | `.organization()` | Relation query |
-| `HasSettings` | `.settings() -> Settings` | On `Organization` and `Project`, from `&mut self` |
+| `HasSettings` | `.settings() -> Settings`, `.settings_mut() -> SettingsMut` | On `Organization` and `Project`: to read from `&self`, and to change from `&mut self` |
 | `Settings` | `.get::<T>(key) -> Option<T>`, `.get_or(key, default) -> T`, `.has(key) -> bool` | Read the `settings` column by dot path, as `billing.currency` |
-| | `.set(key, value)`, `.forget(key)` | Change it and save the model |
+| `SettingsMut` | `.set(key, value)`, `.forget(key)` | Change it and save the model |
 | `HasFeatures` (the framework's) | `.features().active(flag)`, `.activate(flag)`, .. | Implemented for `Organization` (`Organization\|{id}`) and `Project` (`Project\|{id}`) |
 | `Tenant` | trait: `LEVEL`, `organization_id()`, `owner_id()`, `parents()` | A level with members; implemented by `Organization`, `Project`, and an app's own level, such as an `Environment` marked `#[belongs_to_project]` and bound with `Scoped<Environment>` |
-| | `.members() -> Vec<Member>` | Everyone with a role here, owner first |
+| | `.members() -> Members` | Everyone with a role here, owner first; await it for `Vec<Member>` |
+| `Members` | `.with_users::<User>() -> Vec<MemberWithUser<User>>` | Each member with their user, in the same order |
 | | `.add_member(&user, role) -> Member` | Organization: join (checks seats). Below: set an override |
 | | `.update_role(&user, role) -> Member` | Change the role here |
 | | `.remove_member(&user)` | Organization: leave, with every override. Below: clear the override |
 | `Member` | `user_id, role, inherited, joined_at` | A member's role somewhere |
+| `MemberWithUser<U>` | `user, member`; derefs to `Member` | A member with their user, as `member.user.name` and `member.role` |
 
 ## Users and roles
 
 | Item | Signature | Does |
 | --- | --- | --- |
-| `HasOrganizations` | `.organizations() -> Vec<Organization>` | Owned or joined, not trashed, oldest first |
+| `HasOrganizations` | `.user_id() -> i64` | The key as the package keeps it, for `owner_id` and comparing with `Member::user_id` |
+| | `.organizations() -> Vec<Organization>` | Owned or joined, not trashed, oldest first |
 | | `.role_in(&tenant) -> Option<Role>` | Override here, else the nearest above, else the organization role |
 | | `.has_role_in(&tenant, role) -> bool` | That role or a higher one |
 | | `.is_member_of(&tenant) -> bool` | Any role there |
 | | `.owns(&organization) -> bool` | Is the owner |
 | | `.switch_to(&organization)` | Make it current and keep it in the session |
 | | `.invitation_email() -> Option<String>` | The `email` column; override for another source |
-| `Role` | `Owner`, `Admin`, `Member`, `Custom(&'static str)` | Compares and stores by name |
+| `Role` | `Owner`, `Admin`, `Member`, `Custom(&'static str)` | Compares and stores by name; a form field that takes a configured role but `owner` |
 | | `Role::custom(name)`, `.name()`, `Role::DEFAULT` | A role of your own, its name, the default list |
 
 ## Invitations
@@ -115,6 +119,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `Dns` | `async fn txt(&self, name) -> Result<Vec<String>>` | TXT lookups |
 | `SystemDns` | `Dns` | The system's resolver, through hickory-resolver |
 | `FakeDns` | `Dns`; `.publish(record)`, `.unpublish(name)` | For tests: answers with what was published |
+| `dns::fake()` | `-> FakeDns` | Make the application's lookups go to a new `FakeDns`, and return it, as `mail::fake()` does |
 
 ## The current tenant
 
@@ -123,6 +128,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `IdentifyOrganization` | middleware | Resolves the organization (and the project from `{project}` or `X-Project`), checks membership, makes them current, shares them with views and Inertia (`id`, `name`, `slug`, and the organization's `personal`). A route's `{organization}` must name the one resolved, and every resolver but the session that names one must name it too, whatever the order; a host that isn't a verified domain names nothing. An impersonation reaches only its own, and Inertia pages get it as `impersonation` (`impersonator_id`, `user_id`, `organization`) |
 | `Current<T>` | extractor for `Organization` and `Project` | The current one, or `NoCurrentOrganization` / `NoCurrentProject` |
 | `without_organization_scope(future).await` | fn | Run `future` with the tenant checks off |
+| `InOrganization` | job middleware | Return it from a job's `middleware`: each attempt reloads the organization and project it was dispatched in and makes them current, and fails the job for good with `TenantGone` or `Suspended`. A job without it runs in none |
 
 ## Scoped models
 
@@ -221,6 +227,8 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | Variant | Status | When |
 | --- | --- | --- |
 | `NoCurrentOrganization`, `NoCurrentProject` | 500 | Scoped code ran with no tenant current |
+| `JobNotInOrganization` | 500 | A job dispatched inside an organization ran scoped code without `InOrganization` |
+| `TenantGone { level, id }` | 500 | A job's organization or project was trashed or deleted after it was dispatched |
 | `UnscopedQuery { model, table, column, level }` | 500 | A query of a scoped table without its tenant column, or an upsert, `insert_or_ignore` or `REPLACE` of one |
 | `UnscopedInsert { model, table, column, level }` | 500 | An insert of a scoped table that ran no hooks, such as `Invoice::insert`, inside a tenant |
 | `CrossTenantWrite { model, level }` | 403 | A write to another tenant's row, or moving a row |
@@ -228,7 +236,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `NoOrganizationNamed` | 404 | No resolver found a name |
 | `Unauthenticated` | 401 | A guest on an organization's route |
 | `NotAMember` | 403 | Not a member; it doesn't name the organization |
-| `Suspended { organization }` | 403 | A member's request to a suspended organization |
+| `Suspended { organization }` | 403 | A member's request to a suspended organization, or a job of one |
 | `AlreadyAMember { organization }`, `AlreadyInvited { email, organization }` | 409 | Duplicate membership or invitation |
 | `SeatLimitReached { organization, seats }` | 403 | The plan is full |
 | `PlanLimitReached { plan, limit, allowed }` | 403 | A create past a plan's limit, such as `projects` |

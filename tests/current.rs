@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{DNS, User, organization, user};
+use common::{User, organization, user};
 use laravel::event;
 use laravel::model::create;
 use laravel::testing::prelude::*;
@@ -250,8 +250,9 @@ async fn current_is_the_resolved_organization(app: Application) {
     assert!(Organization::current().is_none());
 
     let inside = acme
-        .execute(|| async { Organization::current().map(|organization| organization.id) })
-        .await;
+        .execute(|| async { Ok(Organization::current().map(|organization| organization.id)) })
+        .await
+        .unwrap();
     assert_eq!(inside, Some(acme.id));
     assert!(
         Organization::current().is_none(),
@@ -301,12 +302,12 @@ async fn inertia_props_leave_the_settings_out(app: Application) {
     let World {
         taylor, mut acme, ..
     } = world().await;
-    acme.settings()
+    acme.settings_mut()
         .set("billing.secret", "s3cret")
         .await
         .unwrap();
     let mut website = create!(acme.projects() { name: "Website" }).await.unwrap();
-    website.settings().set("token", "t0ken").await.unwrap();
+    website.settings_mut().set("token", "t0ken").await.unwrap();
 
     app.get("/page")
         .header("x-organization", "acme")
@@ -422,9 +423,10 @@ fn path_first() -> Application {
 /// `404` too, and the session, which only falls back, isn't compared.
 #[laravel::test(app = path_first)]
 async fn every_resolver_after_the_path_names_its_organization_or_none(app: Application) {
+    let dns = laravel_organization::dns::fake();
     let World { taylor, globex, .. } = world().await;
     let mut domain = globex.domains().add("app.globex.com").await.unwrap();
-    DNS.publish(domain.txt_record());
+    dns.publish(domain.txt_record());
     assert!(domain.verify().await.unwrap());
 
     for host in ["app.globex.com", "globex.example.test"] {

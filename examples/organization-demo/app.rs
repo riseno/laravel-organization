@@ -42,7 +42,7 @@ pub fn configure() -> ApplicationBuilder {
 #[model]
 #[derive(Authenticatable)]
 pub struct User {
-    pub id: i64,
+    pub id: u64, // as `laravel new` generates it
     pub name: String,
     pub email: String,
     #[serde(skip)]
@@ -135,7 +135,7 @@ pub async fn create_organization(
     Ok(Json(
         create!(Organization {
             name: input.name,
-            owner_id: user.id
+            owner_id: user.user_id()
         })
         .await?,
     ))

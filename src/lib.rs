@@ -43,7 +43,7 @@
 //!     create!(Invoice { number: "1001" }).await?;
 //!     let invoices = Invoice::scoped().get().await?;
 //!     assert_eq!(invoices.len(), 1);
-//!     Ok::<_, laravel::Error>(())
+//!     Ok(())
 //! })
 //! .await?;
 //! # Ok(()) }
@@ -80,6 +80,11 @@ mod user;
 
 pub use scoping::{hooks, rls};
 
+/// Custom domains' DNS lookups, and the fake that tests look them up in.
+pub mod dns {
+    pub use crate::models::domains::{Dns, FakeDns, SystemDns, TxtRecord, fake};
+}
+
 pub use async_trait::async_trait;
 pub use config::{OrganizationConfig, Resolver};
 pub use error::Error;
@@ -97,7 +102,7 @@ pub use models::domains::{Dns, Domain, Domains, FakeDns, SystemDns, TxtRecord};
 pub use models::invitation::{
     Invitation, InvitationMail, NewInvitation, PendingInvitation, PendingInviteLink,
 };
-pub use models::membership::Member;
+pub use models::membership::{Member, MemberWithUser, Members};
 pub use models::organization::Organization;
 pub use models::project::Project;
 pub use models::tenant::Tenant;
@@ -115,9 +120,10 @@ pub use tenancy::impersonation::{
 };
 pub use tenancy::lifecycle::Export;
 pub use tenancy::plan::{Plan, PlanProvider, Unlimited};
-pub use tenancy::settings::{HasSettings, Settings};
+pub use tenancy::queue::InOrganization;
+pub use tenancy::settings::{HasSettings, Settings, SettingsMut};
 pub use tenancy::storage::{OrganizationStorage, storage};
-pub use user::HasOrganizations;
+pub use user::{HasOrganizations, UserKey};
 
 /// Scopes a model to the current organization. Put it above `#[model]`; the model needs a
 /// `pub organization_id: i64` field.
@@ -198,10 +204,10 @@ pub use laravel_organization_macros::belongs_to_project;
 pub mod prelude {
     pub use crate::{
         BelongsToProject, BelongsToTenant, Current, HasOrganizations, HasSettings,
-        IdentifyOrganization, Impersonate, Invitation, Organization, OrganizationChannels,
-        OrganizationPolicy, OrganizationRules, Project, ProjectPolicy, ProtectFromImpersonation,
-        Role, Scoped, Tenant, belongs_to_organization, belongs_to_project,
-        without_organization_scope,
+        IdentifyOrganization, Impersonate, InOrganization, Invitation, Organization,
+        OrganizationChannels, OrganizationPolicy, OrganizationRules, Project, ProjectPolicy,
+        ProtectFromImpersonation, Role, Scoped, Tenant, belongs_to_organization,
+        belongs_to_project, without_organization_scope,
     };
 }
 

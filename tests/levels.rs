@@ -29,7 +29,6 @@ async fn environment(
         })
         .await
         .unwrap()
-        .unwrap()
 }
 
 #[laravel::test(app = common::create)]
@@ -89,7 +88,6 @@ async fn a_third_levels_rows_belong_to_the_current_project() {
     let names = website
         .execute(|| Environment::scoped().pluck(Environment::name))
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(names, ["Production"]);
     let every = acme

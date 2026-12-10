@@ -27,11 +27,11 @@ async fn settings_are_typed_values_at_dotted_keys() {
         acme.settings().get::<String>("billing.currency").unwrap(),
         None
     );
-    acme.settings()
+    acme.settings_mut()
         .set("billing.currency", "EUR")
         .await
         .unwrap();
-    acme.settings().set("billing.seats", 5).await.unwrap();
+    acme.settings_mut().set("billing.seats", 5).await.unwrap();
 
     assert_eq!(
         acme.settings().get::<String>("billing.currency").unwrap(),
@@ -60,7 +60,11 @@ async fn settings_are_typed_values_at_dotted_keys() {
         stored.settings,
         json!({ "billing": { "currency": "EUR", "seats": 5 } })
     );
-    stored.settings().forget("billing.currency").await.unwrap();
+    stored
+        .settings_mut()
+        .forget("billing.currency")
+        .await
+        .unwrap();
     assert!(!stored.settings().has("billing.currency"));
     let stored = Organization::find_or_fail(acme.id).await.unwrap();
     assert_eq!(stored.settings, json!({ "billing": { "seats": 5 } }));
@@ -70,7 +74,10 @@ async fn settings_are_typed_values_at_dotted_keys() {
 async fn a_setting_read_as_another_type_names_its_key() {
     let taylor = user("Taylor").await;
     let mut acme = organization("Acme", &taylor).await;
-    acme.settings().set("billing.seats", "five").await.unwrap();
+    acme.settings_mut()
+        .set("billing.seats", "five")
+        .await
+        .unwrap();
 
     let failure = acme.settings().get::<u32>("billing.seats").unwrap_err();
     assert!(matches!(
@@ -83,11 +90,11 @@ async fn a_setting_read_as_another_type_names_its_key() {
 async fn each_organization_and_project_has_its_own_settings() {
     let taylor = user("Taylor").await;
     let mut acme = organization("Acme", &taylor).await;
-    let mut globex = organization("Globex", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
     let mut website = create!(acme.projects() { name: "Website" }).await.unwrap();
 
-    acme.settings().set("theme", "dark").await.unwrap();
-    website.settings().set("theme", "light").await.unwrap();
+    acme.settings_mut().set("theme", "dark").await.unwrap();
+    website.settings_mut().set("theme", "light").await.unwrap();
 
     assert!(!globex.settings().has("theme"));
     assert_eq!(
@@ -159,4 +166,22 @@ async fn a_project_has_flags_of_its_own() {
     website.features().activate(beta_editor).await.unwrap();
     assert!(website.features().active(beta_editor).await.unwrap());
     assert!(!docs.features().active(beta_editor).await.unwrap());
+}
+
+/// Reading settings needs only a shared reference; `settings_mut` changes them.
+#[laravel::test(app = common::create)]
+async fn settings_read_from_a_shared_reference() {
+    let taylor = user("Taylor").await;
+    let mut acme = organization("Acme", &taylor).await;
+    acme.settings_mut().set("theme", "dark").await.unwrap();
+
+    let theme = |organization: &Organization| -> String {
+        organization
+            .settings()
+            .get_or("theme", String::new())
+            .unwrap()
+    };
+    let shared = &acme;
+    assert_eq!(theme(shared), "dark");
+    assert!(shared.settings().has("theme"));
 }

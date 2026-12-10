@@ -1,12 +1,17 @@
 use std::any::Any;
+use std::collections::HashMap;
+use std::ops::Deref;
+
+use futures_util::future::BoxFuture;
 
 use laravel::model::{create, model, update};
 use laravel::time::Timestamp;
 use serde::Serialize;
 
+use crate::user::UserKey;
 use crate::{
-    Error, MemberJoined, MemberRemoved, Organization, Role, RoleChanged, Tenant, central,
-    service_provider,
+    Error, HasOrganizations, MemberJoined, MemberRemoved, Organization, Role, RoleChanged, Tenant,
+    central, service_provider,
 };
 
 /// A member's role at one level. The organization's row makes them a member, and a lower
@@ -69,6 +74,85 @@ pub struct Member {
     pub inherited: bool,
     /// When they joined the organization.
     pub joined_at: Timestamp,
+}
+
+/// The members of an organization or a project, which [`Tenant::members`] returns. Await it for
+/// each [`Member`], or ask for their users too with [`with_users`](Self::with_users).
+#[must_use = "await the members, or ask for `with_users()` first"]
+pub struct Members<'a, T>(pub(crate) &'a T);
+
+impl<'a, T: Tenant> IntoFuture for Members<'a, T> {
+    type Output = laravel::Result<Vec<Member>>;
+    type IntoFuture = BoxFuture<'a, Self::Output>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(members(self.0))
+    }
+}
+
+impl<T: Tenant> Members<'_, T> {
+    /// Each member with their user, in the same order, as Jetstream's `$team->users` gives them.
+    /// A member whose user row is gone is left out.
+    ///
+    /// ```no_run
+    /// use laravel_organization::Tenant;
+    /// # use laravel::model::model;
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: u64, pub name: String, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # impl laravel_organization::HasOrganizations for User {}
+    ///
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// for member in acme.members().with_users::<User>().await? {
+    ///     println!("{} is {}", member.user.name, member.role);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The database's errors.
+    pub async fn with_users<U: HasOrganizations>(self) -> laravel::Result<Vec<MemberWithUser<U>>> {
+        let members = members(self.0).await?;
+        let keys: Vec<U::Key> = members
+            .iter()
+            .map(|member| U::Key::from_i64(member.user_id))
+            .collect();
+        let users = central(|| {
+            laravel::model::__query::<U>()
+                .filter(U::META.key.is_in(keys))
+                .get()
+        })
+        .await?;
+        let mut users: HashMap<i64, U> = users
+            .into_iter()
+            .map(|user| (user.user_id(), user))
+            .collect();
+        Ok(members
+            .into_iter()
+            .filter_map(|member| {
+                let user = users.remove(&member.user_id)?;
+                Some(MemberWithUser { user, member })
+            })
+            .collect())
+    }
+}
+
+/// A [`Member`] with their user, which [`Members::with_users`] lists. It dereferences to the
+/// member, so `member.role` reads as on a [`Member`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MemberWithUser<U> {
+    /// The user.
+    pub user: U,
+    /// Their membership: their key, role, whether it's inherited, and when they joined.
+    #[serde(flatten)]
+    pub member: Member,
+}
+
+impl<U> Deref for MemberWithUser<U> {
+    type Target = Member;
+
+    fn deref(&self) -> &Member {
+        &self.member
+    }
 }
 
 /// The organization `tenant` is, or belongs to.

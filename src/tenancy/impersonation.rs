@@ -2,7 +2,7 @@ use laravel::auth::{Auth, Authenticatable};
 use laravel::http::{Middleware, Next, Redirect, Request, Response};
 use serde::{Deserialize, Serialize};
 
-use crate::user::text_column;
+use crate::user::{UserKey, text_column};
 use crate::{
     Error, HasOrganizations, ImpersonationStarted, ImpersonationStopped, Organization,
     OrganizationPolicy, Role, central, http::middleware, models::membership,
@@ -172,12 +172,12 @@ impl<U: HasOrganizations + Authenticatable> Impersonate<U> for Auth<U> {
         }
         let user = text_column(member, "name")
             .or_else(|| member.invitation_email())
-            .unwrap_or_else(|| member.__id().to_string());
+            .unwrap_or_else(|| member.user_id().to_string());
         session.put(
             SESSION_KEY,
             Impersonation {
-                impersonator_id: admin.__id(),
-                user_id: member.__id(),
+                impersonator_id: admin.user_id(),
+                user_id: member.user_id(),
                 user,
                 organization_id: organization.id,
                 organization: organization.name.clone(),
@@ -187,8 +187,8 @@ impl<U: HasOrganizations + Authenticatable> Impersonate<U> for Auth<U> {
         session.put(middleware::SESSION_KEY, organization.id);
         ImpersonationStarted {
             organization: organization.clone(),
-            impersonator_id: admin.__id(),
-            user_id: member.__id(),
+            impersonator_id: admin.user_id(),
+            user_id: member.user_id(),
         }
         .dispatch()
         .await
@@ -197,10 +197,13 @@ impl<U: HasOrganizations + Authenticatable> Impersonate<U> for Auth<U> {
     async fn leave_impersonation(&self) -> laravel::Result<()> {
         let session = middleware::session().ok_or(Error::NoSession)?;
         let impersonation = impersonation().ok_or(Error::NotImpersonating)?;
-        // `HasOrganizations` users are models keyed by `i64`, so the admin is found by key...
         let admin = central(|| {
             laravel::model::__query::<U>()
-                .filter(U::META.key.eq(impersonation.impersonator_id))
+                .filter(
+                    U::META
+                        .key
+                        .eq(U::Key::from_i64(impersonation.impersonator_id)),
+                )
                 .first()
         })
         .await?

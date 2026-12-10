@@ -192,8 +192,10 @@ async fn a_write_leaves_its_hooks_check_to_no_other_query() {
                 .unwrap();
         })
         .await;
+        Ok(())
     })
-    .await;
+    .await
+    .unwrap();
     // ...and for an organization that isn't there, at its insert.
     out_of_reach(id, || async {
         let missing = create!(Invoice {
@@ -285,18 +287,10 @@ async fn project_models_see_only_the_current_projects_rows() {
         (&docs, "Write"),
         (&elsewhere, "Theirs"),
     ] {
-        project
-            .execute(|| create!(Task { title }))
-            .await
-            .unwrap()
-            .unwrap();
+        project.execute(|| create!(Task { title })).await.unwrap();
     }
 
-    let tasks = website
-        .execute(|| Task::scoped().get())
-        .await
-        .unwrap()
-        .unwrap();
+    let tasks = website.execute(|| Task::scoped().get()).await.unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].title, "Launch");
 
@@ -424,8 +418,10 @@ async fn no_public_path_reaches_another_organizations_rows() {
                 .unwrap(),
             0
         );
+        Ok(())
     })
-    .await;
+    .await
+    .unwrap();
 
     let untouched = globex.execute(|| Invoice::scoped().get()).await.unwrap();
     assert_eq!(numbers(&untouched), ["G-1"]);
@@ -486,13 +482,14 @@ async fn validation_rules_that_read_a_scoped_table_are_refused() {
     let checked = acme
         .execute(|| async {
             use laravel::validation::Validate;
-            NewInvoice {
+            Ok(NewInvoice {
                 number: "A-9".into(),
             }
             .validate()
-            .await
+            .await)
         })
-        .await;
+        .await
+        .unwrap();
     let refused = checked.expect_err("the unscoped `unique` query ran");
     assert!(
         refused.to_string().contains("without `organization_id`"),
@@ -549,8 +546,10 @@ async fn a_union_or_a_join_doesnt_stand_in_for_the_scope() {
             .await
             .unwrap();
         assert_eq!(joined.len(), 2);
+        Ok(())
     })
-    .await;
+    .await
+    .unwrap();
 }
 
 /// A model built by hand, rather than read through `scoped()`, says it's Acme's whatever row its
@@ -576,8 +575,10 @@ async fn a_model_built_by_hand_cant_write_another_organizations_row() {
             ..ours
         };
         let _ = forged.delete().await;
+        Ok(())
     })
-    .await;
+    .await
+    .unwrap();
 
     let untouched = globex.execute(|| Invoice::scoped().get()).await.unwrap();
     assert_eq!(numbers(&untouched), ["G-1"]);

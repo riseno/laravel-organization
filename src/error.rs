@@ -20,6 +20,24 @@ pub enum Error {
         "No organization is current. Put `IdentifyOrganization` on the route, or run the code inside `organization.execute(..)`; read every organization's rows with `without_organization_scope()`."
     )]
     NoCurrentOrganization,
+    /// A queued job dispatched inside an organization ran in none, since its `middleware`
+    /// doesn't return [`InOrganization`](crate::InOrganization).
+    #[error(
+        "This job was dispatched inside an organization, but it runs in none: return `laravel_organization::InOrganization` from the job's `middleware`, which reloads the organization and project it was dispatched in."
+    )]
+    JobNotInOrganization,
+    /// The organization or project a queued job was dispatched in was trashed or deleted since,
+    /// so [`InOrganization`](crate::InOrganization) fails the job, as a job whose model is gone
+    /// fails.
+    #[error(
+        "The {level} this job was dispatched in, {id}, is trashed or deleted, so it won't run."
+    )]
+    TenantGone {
+        /// `organization` or `project`.
+        level: &'static str,
+        /// The organization's or project's key.
+        id: i64,
+    },
     /// Code that needs the current project ran without one.
     #[error(
         "No project is current. Name it in the route's `{{project}}` parameter or the `X-Project` header, or run the code inside `project.execute(..)`."
@@ -217,7 +235,7 @@ pub enum Error {
     NoEmail(&'static str),
     /// A setting doesn't decode as the type it's read as, or a value to set doesn't serialize.
     #[error(
-        "The `{key}` setting can't be read or written as asked: {reason}. Read it as the type it was saved as, or save it again with `settings().set(\"{key}\", ..)`."
+        "The `{key}` setting can't be read or written as asked: {reason}. Read it as the type it was saved as, or save it again with `settings_mut().set(\"{key}\", ..)`."
     )]
     InvalidSetting {
         /// The setting's dotted key, such as `billing.currency`.

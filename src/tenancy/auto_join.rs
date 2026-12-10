@@ -226,7 +226,7 @@ pub(crate) async fn at_signup<U: HasOrganizations>(user: &U) -> laravel::Result<
     if !rule.auto_join_at_signup {
         return Ok(());
     }
-    match join(&organization, user.__id(), Some(domain)).await {
+    match join(&organization, user.user_id(), Some(domain)).await {
         Ok(_) => Ok(()),
         Err(error) => match error.downcast_ref::<Error>() {
             Some(Error::SeatLimitReached { .. } | Error::AlreadyAMember { .. }) => {

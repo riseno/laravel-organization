@@ -47,7 +47,6 @@ async fn world() -> World {
         website
             .execute(|| create!(Task { title: "Launch" }))
             .await
-            .unwrap()
             .unwrap();
     }
     World {

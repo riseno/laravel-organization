@@ -3,7 +3,8 @@ use laravel::time::ZonedDateTimeArithmetic;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::{Error, Organization, http::current};
+use crate::scoping::scope::Level;
+use crate::{Organization, http::current};
 
 /// The current organization's cache: the default store's, with every key under
 /// `organization:{id}:`, so two organizations' `stats` are two entries.
@@ -21,10 +22,10 @@ use crate::{Error, Organization, http::current};
 ///
 /// # Errors
 ///
-/// [`Error::NoCurrentOrganization`] when none is current.
+/// [`Error::NoCurrentOrganization`](crate::Error::NoCurrentOrganization) when none is current.
 pub fn cache() -> laravel::Result<OrganizationCache> {
     Ok(current::organization()
-        .ok_or(Error::NoCurrentOrganization)?
+        .ok_or_else(|| Level::Organization.none_current())?
         .cache())
 }
 

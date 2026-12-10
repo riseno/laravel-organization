@@ -2,7 +2,6 @@ use laravel::feature::{HasFeatures, ScopeKey};
 use laravel::model::{BelongsTo, Changes, Draft, Hooks, model, update};
 use laravel::time::Timestamp;
 use serde::Deserialize;
-use tracing::Instrument;
 
 use crate::models::membership::Membership;
 use crate::models::organization::{check_slug, unique_slug};
@@ -126,7 +125,7 @@ impl Project {
     }
 
     /// Runs `work` with this project and its organization current, for `work` alone, as
-    /// [`Organization::execute`] does.
+    /// [`Organization::execute`] does, with the same shape:
     ///
     /// ```no_run
     /// use laravel_organization::prelude::*;
@@ -136,22 +135,19 @@ impl Project {
     /// # pub struct Task { pub id: i64, pub project_id: i64 }
     ///
     /// # async fn example(website: Project) -> laravel::Result<()> {
-    /// let tasks = website.execute(|| Task::scoped().get()).await??;
+    /// let tasks = website.execute(|| Task::scoped().get()).await?;
     /// # Ok(()) }
     /// ```
     ///
     /// # Errors
     ///
-    /// Fails when the project's organization can't be loaded.
-    pub async fn execute<F: IntoFuture>(
-        &self,
-        work: impl FnOnce() -> F,
-    ) -> laravel::Result<F::Output> {
+    /// `work`'s errors, and the database's when the project's organization can't be loaded.
+    pub async fn execute<T, F>(&self, work: impl FnOnce() -> F) -> laravel::Result<T>
+    where
+        F: IntoFuture<Output = laravel::Result<T>>,
+    {
         let organization = central(|| Organization::find_or_fail(self.organization_id)).await?;
-        let work = crate::scoping::isolation::within(&organization, async { work().await });
-        Ok(current::executing(&organization, Some(self), work)
-            .instrument(current::span(&organization, Some(self)))
-            .await)
+        current::execute(&organization, Some(self), Box::pin(async { work().await })).await
     }
 
     /// Whether the project is trashed.

@@ -1,5 +1,5 @@
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -21,7 +21,7 @@ use crate::models::membership::Membership;
 use crate::tenancy::plan::PlanProvider;
 use crate::user::text_column;
 use crate::{
-    Dns, Error, HasOrganizations, ImpersonationStarted, ImpersonationStopped, Isolation,
+    Dns, Error, FakeDns, HasOrganizations, ImpersonationStarted, ImpersonationStopped, Isolation,
     MemberRemoved, Organization, OrganizationConfig, OrganizationCreated, OwnershipTransferred,
     Project, ProjectCreated, Role, RoleChanged, SharedDatabase, SystemDns, Tenant, Unlimited,
     central, models::audit, role, scoping::scope, tenancy::auto_join,
@@ -137,7 +137,7 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
 
 impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
     /// Where custom domains' TXT records are looked up: the system's resolver by default, and a
-    /// [`FakeDns`](crate::FakeDns) in tests.
+    /// [`FakeDns`](crate::FakeDns), though tests take [`dns::fake`](crate::dns::fake).
     ///
     /// ```no_run
     /// # use laravel::model::model;
@@ -199,6 +199,7 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
             plans: Arc::clone(&self.plans),
             isolation: Arc::clone(&self.isolation),
             dns: Arc::clone(&self.dns),
+            fake_dns: Mutex::default(),
             rls: self.rls,
         });
         app.migrations().add(migrations());
@@ -306,7 +307,7 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
         events.listen(async |event: Event<Deleted<U>>| {
             central(|| {
                 Membership::query()
-                    .filter(Membership::user_id.eq(event.model.__id()))
+                    .filter(Membership::user_id.eq(event.model.user_id()))
                     .delete()
             })
             .await
@@ -353,7 +354,7 @@ async fn create_personal<U: HasOrganizations>(user: &U) -> laravel::Result<()> {
         .unwrap_or_else(|| "My".to_owned());
     create!(Organization {
         name: format!("{first}'s Organization"),
-        owner_id: user.__id(),
+        owner_id: user.user_id(),
         personal: true,
     })
     .await
@@ -366,8 +367,20 @@ pub(crate) struct Tenancy {
     pub(crate) plans: Arc<dyn PlanProvider>,
     pub(crate) isolation: Arc<dyn Isolation>,
     pub(crate) dns: Arc<dyn Dns>,
+    /// What [`dns::fake`](crate::dns::fake) gave the application's lookups instead of `dns`.
+    pub(crate) fake_dns: Mutex<Option<FakeDns>>,
     /// Whether requests set the organization for row-level security.
     pub(crate) rls: bool,
+}
+
+impl Tenancy {
+    /// Where the application looks custom domains' TXT records up.
+    pub(crate) fn dns(&self) -> Arc<dyn Dns> {
+        match &*self.fake_dns.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(fake) => Arc::new(fake.clone()),
+            None => Arc::clone(&self.dns),
+        }
+    }
 }
 
 pub(crate) async fn tenancy() -> laravel::Result<Inject<Tenancy>> {
@@ -388,7 +401,7 @@ impl Users {
     fn of<U: HasOrganizations + Authenticatable>() -> Self {
         Self {
             current: |request| {
-                Box::pin(async move { Ok(request.user::<U>().await?.map(|user| user.__id())) })
+                Box::pin(async move { Ok(request.user::<U>().await?.map(|user| user.user_id())) })
             },
             find_by_email: |email| {
                 Box::pin(async move {

@@ -180,7 +180,7 @@ impl Invitation {
             service_provider::check_seats(&organization, 1).await?;
             let row = central(|| {
                 laravel::db::transaction(async |_| {
-                    let row = membership::join(&organization, user.__id(), self.role).await?;
+                    let row = membership::join(&organization, user.user_id(), self.role).await?;
                     if invitation.is_link() {
                         update!(invitation { uses += 1 }).await?;
                     } else {
@@ -199,14 +199,14 @@ impl Invitation {
 
         MemberJoined {
             organization,
-            user_id: user.__id(),
+            user_id: user.user_id(),
             role: self.role,
             invitation: Some(invitation),
         }
         .dispatch()
         .await?;
         Ok(Member {
-            user_id: user.__id(),
+            user_id: user.user_id(),
             role: self.role,
             inherited: false,
             joined_at: row.created_at,
@@ -485,7 +485,7 @@ macro_rules! options {
             /// # }
             /// ```
             pub fn invited_by(mut self, user: &impl HasOrganizations) -> Self {
-                self.options.invited_by = Some(user.__id());
+                self.options.invited_by = Some(user.user_id());
                 self
             }
         }

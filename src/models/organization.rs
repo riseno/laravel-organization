@@ -3,7 +3,6 @@ use laravel::model::{Changes, Draft, HasMany, Hooks, model, update};
 use laravel::str::Str;
 use laravel::time::Timestamp;
 use serde::Deserialize;
-use tracing::Instrument;
 
 use crate::models::invitation::{PendingInvitation, PendingInviteLink};
 use crate::models::membership::Membership;
@@ -149,7 +148,7 @@ impl Organization {
 
     /// Runs `work` with this as the current organization, then puts back the one before, as a
     /// console command or a test does. `work` builds its queries once the organization is
-    /// current:
+    /// current, and returns a `laravel::Result`, as `db::transaction`'s callback does:
     ///
     /// ```no_run
     /// use laravel_organization::prelude::*;
@@ -162,20 +161,26 @@ impl Organization {
     /// let invoices = acme.execute(|| Invoice::scoped().get()).await?;
     /// acme.execute(|| async {
     ///     // ...
+    ///     Ok(())
     /// })
-    /// .await;
+    /// .await?;
     /// # Ok(()) }
     /// ```
     ///
     /// The organization is current for `work` alone: `execute`s at once, as `join_all` over
     /// organizations runs them, each see their own, and so do the jobs they dispatch. A task that
     /// `work` spawns with `laravel::task::spawn` doesn't run in it: call `execute` inside the task.
-    pub async fn execute<F: IntoFuture>(&self, work: impl FnOnce() -> F) -> F::Output {
-        // Built inside, so its queries resolve their connection there...
-        let work = crate::scoping::isolation::within(self, async { work().await });
-        current::executing(self, None, work)
-            .instrument(current::span(self, None))
-            .await
+    ///
+    /// # Errors
+    ///
+    /// `work`'s errors.
+    pub async fn execute<T, F>(&self, work: impl FnOnce() -> F) -> laravel::Result<T>
+    where
+        F: IntoFuture<Output = laravel::Result<T>>,
+    {
+        // Built inside, so its queries resolve their connection there, and boxed, since a
+        // command's or a test's work can be a large future that would nest a few times...
+        current::execute(self, None, Box::pin(async { work().await })).await
     }
 
     /// The organization's [`Plan`], from the application's
@@ -271,7 +276,7 @@ impl Organization {
         &mut self,
         user: &impl HasOrganizations,
     ) -> laravel::Result<()> {
-        let (from, to) = (self.owner_id, user.__id());
+        let (from, to) = (self.owner_id, user.user_id());
         if from == to {
             return Ok(());
         }

@@ -143,11 +143,9 @@ pub fn organizations_only() -> ApplicationBuilder {
     base(OrganizationServiceProvider::<User>::new()).with_env("ORGANIZATION_PROJECTS", "false")
 }
 
-/// The DNS every test app looks TXT records up in: what the tests publish, never the network.
-pub static DNS: std::sync::LazyLock<FakeDns> = std::sync::LazyLock::new(FakeDns::default);
-
 fn base(provider: OrganizationServiceProvider<User>) -> ApplicationBuilder {
-    let provider = provider.dns(DNS.clone());
+    // No test asks the network: a test that verifies domains publishes records on `dns::fake()`...
+    let provider = provider.dns(FakeDns::default());
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
@@ -224,6 +222,7 @@ fn routes(route: &mut Router) {
         .group(|route| {
             route.put("/user/password", me);
         });
+    route.post("/role-form", role_form);
     route.middleware(Authenticate).group(|route| {
         route.post("/organizations/{organization}/switch", switch);
         route.get("/me", me);
@@ -402,6 +401,18 @@ pub async fn update_invoice(
     })
     .await?;
     Ok(invoice.number)
+}
+
+/// A form with a role, as an invitation's or a role change's is.
+#[laravel::input]
+#[validate(anyone)]
+pub struct RoleForm {
+    #[validate(required)]
+    pub role: Role,
+}
+
+pub async fn role_form(Valid(input): Valid<RoleForm>) -> String {
+    input.role.to_string()
 }
 
 /// The framework's `unique` without the tenant scope, which the guard refuses.

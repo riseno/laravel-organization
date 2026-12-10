@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{DNS, User, error, organization, user};
+use common::{User, error, organization, user};
 use laravel::event;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
@@ -32,6 +32,7 @@ fn names(organization: &str) -> serde_json::Value {
 
 #[laravel::test(app = common::create)]
 async fn a_domain_names_its_organization_once_its_record_is_verified(app: Application) {
+    let dns = laravel_organization::dns::fake();
     let events = event::fake().only::<DomainVerified>();
     let (taylor, acme) = taylor_and_acme().await;
 
@@ -51,7 +52,7 @@ async fn a_domain_names_its_organization_once_its_record_is_verified(app: Applic
         .assert_json(names("first"));
     assert!(!domain.verify().await.unwrap());
 
-    DNS.publish(record);
+    dns.publish(record);
     assert!(domain.verify().await.unwrap());
     assert!(domain.verified() && domain.checked_at.is_some());
     dashboard(&app, "app.verified-acme.com", &taylor)
@@ -74,6 +75,7 @@ async fn a_domain_names_its_organization_once_its_record_is_verified(app: Applic
 
 #[laravel::test(app = common::create)]
 async fn another_organizations_record_doesnt_verify_a_domain() {
+    let dns = laravel_organization::dns::fake();
     let taylor = user("Taylor").await;
     let acme = organization("Acme", &taylor).await;
     let globex = organization("Globex", &taylor).await;
@@ -81,7 +83,7 @@ async fn another_organizations_record_doesnt_verify_a_domain() {
     // Globex claims Acme's domain, and publishes its own record, which isn't Acme's...
     let theirs = globex.domains().add("app.contested.com").await.unwrap();
     let mut ours = acme.domains().add("app.contested.com").await.unwrap();
-    DNS.publish(theirs.txt_record());
+    dns.publish(theirs.txt_record());
     assert!(!ours.verify().await.unwrap());
     assert!(
         acme.domains()
@@ -93,17 +95,18 @@ async fn another_organizations_record_doesnt_verify_a_domain() {
     // Once Globex has it verified, Acme can't take it too...
     let mut theirs = theirs;
     assert!(theirs.verify().await.unwrap());
-    DNS.publish(ours.txt_record());
+    dns.publish(ours.txt_record());
     let taken = ours.verify().await.unwrap_err();
     assert!(matches!(error(&taken), Error::DomainTaken { .. }));
 }
 
 #[laravel::test(app = common::create)]
 async fn the_daily_check_unverifies_a_domain_whose_record_is_gone(app: Application) {
+    let dns = laravel_organization::dns::fake();
     let events = event::fake().only::<DomainUnverified>();
     let (taylor, acme) = taylor_and_acme().await;
     let mut domain = acme.domains().add("app.lapsed-acme.com").await.unwrap();
-    DNS.publish(domain.txt_record());
+    dns.publish(domain.txt_record());
     domain.verify().await.unwrap();
 
     app.command("organization:verify-domains")
@@ -118,7 +121,7 @@ async fn the_daily_check_unverifies_a_domain_whose_record_is_gone(app: Applicati
             .verified()
     );
 
-    DNS.unpublish(&domain.txt_record().name);
+    dns.unpublish(&domain.txt_record().name);
     app.command("organization:verify-domains")
         .await
         .assert_successful();
@@ -162,12 +165,13 @@ async fn a_domain_must_be_a_host_name() {
 /// it verified for one, and the rest get `DomainTaken`.
 #[laravel::test(app = common::create)]
 async fn organizations_racing_to_verify_one_domain_leave_it_verified_for_one() {
+    let dns = laravel_organization::dns::fake();
     let taylor = user("Taylor").await;
     let mut domains = Vec::new();
     for name in ["Acme", "Globex", "Initech", "Umbrella", "Hooli", "Stark"] {
         let racer = organization(name, &taylor).await;
         let domain = racer.domains().add("app.raced.com").await.unwrap();
-        DNS.publish(domain.txt_record());
+        dns.publish(domain.txt_record());
         domains.push(domain);
     }
 

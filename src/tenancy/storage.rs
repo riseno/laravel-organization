@@ -1,7 +1,8 @@
 use futures_util::TryStreamExt;
 use laravel::storage::{Bytes, Contents, Disk};
 
-use crate::{Error, Organization, http::current};
+use crate::scoping::scope::Level;
+use crate::{Organization, http::current};
 
 /// The current organization's files: the default disk's, under `organizations/{id}/`, so paths
 /// never meet another organization's.
@@ -14,10 +15,10 @@ use crate::{Error, Organization, http::current};
 ///
 /// # Errors
 ///
-/// [`Error::NoCurrentOrganization`] when none is current.
+/// [`Error::NoCurrentOrganization`](crate::Error::NoCurrentOrganization) when none is current.
 pub fn storage() -> laravel::Result<OrganizationStorage> {
     Ok(current::organization()
-        .ok_or(Error::NoCurrentOrganization)?
+        .ok_or_else(|| Level::Organization.none_current())?
         .storage())
 }
 

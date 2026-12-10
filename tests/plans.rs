@@ -40,10 +40,10 @@ async fn an_organization_is_on_the_first_plan_until_its_setting_names_another() 
     assert_eq!(plan.limit("projects"), Some(1));
     assert!(!plan.allows("projects", 2));
 
-    acme.settings().set("plan", "pro").await.unwrap();
+    acme.settings_mut().set("plan", "pro").await.unwrap();
     assert_eq!(acme.plan().await.unwrap().limit("seats"), Some(10));
 
-    acme.settings().set("plan", "enterprise").await.unwrap();
+    acme.settings_mut().set("plan", "enterprise").await.unwrap();
     let unknown = acme.plan().await.unwrap_err();
     assert!(matches!(error(&unknown), Error::UnknownPlan { plan, .. } if plan == "enterprise"));
 }
@@ -68,7 +68,7 @@ async fn projects_are_limited_by_the_plan() {
     let restore = website.restore().await.unwrap_err();
     assert_eq!(limit_reached(&restore).1, "projects");
 
-    acme.settings().set("plan", "pro").await.unwrap();
+    acme.settings_mut().set("plan", "pro").await.unwrap();
     website.restore().await.unwrap();
     create!(acme.projects() { name: "Blog" }).await.unwrap();
 }
@@ -89,7 +89,7 @@ async fn seats_are_the_plans_seats() {
     let link = acme.invite_link().create().await.unwrap();
     assert!(link.accept(&sam).await.is_err());
 
-    acme.settings().set("plan", "pro").await.unwrap();
+    acme.settings_mut().set("plan", "pro").await.unwrap();
     acme.add_member(&sam, Role::Member).await.unwrap();
 }
 

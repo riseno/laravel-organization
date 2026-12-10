@@ -129,13 +129,11 @@ async fn a_project_models_insert_is_refused_inside_a_project() {
                 title: "Launch"
             }]))
         })
-        .await
-        .unwrap();
+        .await;
     assert!(unscoped_insert(inserted));
     let created = website
         .execute(|| create!(Task { title: "Launch" }))
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(created.project_id, website.id);
 }

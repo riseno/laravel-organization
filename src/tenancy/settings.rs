@@ -12,40 +12,59 @@ use crate::{Error, Organization, Project, central};
 /// use laravel_organization::prelude::*;
 ///
 /// # async fn example(mut acme: Organization) -> laravel::Result<()> {
-/// acme.settings().set("billing.currency", "EUR").await?;
+/// acme.settings_mut().set("billing.currency", "EUR").await?;
 /// let currency: Option<String> = acme.settings().get("billing.currency")?;
 /// # Ok(()) }
 /// ```
 ///
-/// `settings` borrows the model mutably, since [`set`](Settings::set) and
-/// [`forget`](Settings::forget) save it.
+/// Reading borrows the model as `&self`; [`set`](SettingsMut::set) and
+/// [`forget`](SettingsMut::forget), which save it, borrow it mutably.
 pub trait HasSettings {
-    /// The settings, to read and change.
+    /// The settings, to read.
+    ///
+    /// ```no_run
+    /// use laravel_organization::prelude::*;
+    ///
+    /// # fn example(website: &Project) -> laravel::Result<()> {
+    /// let theme: Option<String> = website.settings().get("theme")?;
+    /// # Ok(()) }
+    /// ```
+    fn settings(&self) -> Settings<'_>;
+
+    /// The settings, to change and save.
     ///
     /// ```no_run
     /// use laravel_organization::prelude::*;
     ///
     /// # async fn example(mut website: Project) -> laravel::Result<()> {
-    /// website.settings().set("theme", "dark").await?;
+    /// website.settings_mut().set("theme", "dark").await?;
     /// # Ok(()) }
     /// ```
-    fn settings(&mut self) -> Settings<'_>;
+    fn settings_mut(&mut self) -> SettingsMut<'_>;
 }
 
 impl HasSettings for Organization {
-    fn settings(&mut self) -> Settings<'_> {
-        Settings(Owner::Organization(self))
+    fn settings(&self) -> Settings<'_> {
+        Settings(&self.settings)
+    }
+
+    fn settings_mut(&mut self) -> SettingsMut<'_> {
+        SettingsMut(Owner::Organization(self))
     }
 }
 
 impl HasSettings for Project {
-    fn settings(&mut self) -> Settings<'_> {
-        Settings(Owner::Project(self))
+    fn settings(&self) -> Settings<'_> {
+        Settings(&self.settings)
+    }
+
+    fn settings_mut(&mut self) -> SettingsMut<'_> {
+        SettingsMut(Owner::Project(self))
     }
 }
 
-/// The settings of one organization or project, which [`HasSettings::settings`] returns. A key
-/// names a path through nested objects with dots, as `billing.currency` names
+/// The settings of one organization or project, to read, which [`HasSettings::settings`]
+/// returns. A key names a path through nested objects with dots, as `billing.currency` names
 /// `{"billing": {"currency": ..}}`, and a value reads as any type it decodes into, a struct of
 /// your own too:
 ///
@@ -60,33 +79,21 @@ impl HasSettings for Project {
 /// }
 ///
 /// # async fn example(mut acme: Organization) -> laravel::Result<()> {
-/// acme.settings().set("billing", Billing { currency: "EUR".into(), seats: 5 }).await?;
+/// acme.settings_mut().set("billing", Billing { currency: "EUR".into(), seats: 5 }).await?;
 /// let billing: Billing = acme.settings().get("billing")?.unwrap_or_default();
 /// let seats: u32 = acme.settings().get_or("billing.seats", 1)?;
 /// # Ok(()) }
 /// ```
-#[must_use = "settings do nothing until you read or change them"]
-pub struct Settings<'a>(Owner<'a>);
-
-enum Owner<'a> {
-    Organization(&'a mut Organization),
-    Project(&'a mut Project),
-}
+#[must_use = "settings do nothing until you read them"]
+pub struct Settings<'a>(&'a Value);
 
 impl Settings<'_> {
-    fn json(&self) -> &Value {
-        match &self.0 {
-            Owner::Organization(organization) => &organization.settings,
-            Owner::Project(project) => &project.settings,
-        }
-    }
-
     /// The value at `key`, as `T`, or `None` when there's none.
     ///
     /// ```no_run
     /// use laravel_organization::prelude::*;
     ///
-    /// # fn example(mut acme: Organization) -> laravel::Result<()> {
+    /// # fn example(acme: &Organization) -> laravel::Result<()> {
     /// let currency: Option<String> = acme.settings().get("billing.currency")?;
     /// # Ok(()) }
     /// ```
@@ -95,7 +102,7 @@ impl Settings<'_> {
     ///
     /// [`Error::InvalidSetting`] when the value doesn't decode as `T`.
     pub fn get<T: DeserializeOwned>(&self, key: &str) -> laravel::Result<Option<T>> {
-        let Some(value) = lookup(self.json(), key) else {
+        let Some(value) = lookup(self.0, key) else {
             return Ok(None);
         };
         T::deserialize(value)
@@ -108,7 +115,7 @@ impl Settings<'_> {
     /// ```no_run
     /// use laravel_organization::prelude::*;
     ///
-    /// # fn example(mut acme: Organization) -> laravel::Result<()> {
+    /// # fn example(acme: &Organization) -> laravel::Result<()> {
     /// let currency = acme.settings().get_or("billing.currency", "USD".to_owned())?;
     /// # Ok(()) }
     /// ```
@@ -125,13 +132,32 @@ impl Settings<'_> {
     /// ```no_run
     /// use laravel_organization::prelude::*;
     ///
-    /// # fn example(mut acme: Organization) {
+    /// # fn example(acme: &Organization) {
     /// let configured = acme.settings().has("billing.currency");
     /// # }
     /// ```
     #[must_use]
     pub fn has(&self, key: &str) -> bool {
-        lookup(self.json(), key).is_some()
+        lookup(self.0, key).is_some()
+    }
+}
+
+/// The settings of one organization or project, to change, which
+/// [`HasSettings::settings_mut`] returns. Each change saves the model.
+#[must_use = "settings do nothing until you change them"]
+pub struct SettingsMut<'a>(Owner<'a>);
+
+enum Owner<'a> {
+    Organization(&'a mut Organization),
+    Project(&'a mut Project),
+}
+
+impl SettingsMut<'_> {
+    fn json(&self) -> &Value {
+        match &self.0 {
+            Owner::Organization(organization) => &organization.settings,
+            Owner::Project(project) => &project.settings,
+        }
     }
 
     /// Puts `value` at `key`, making the objects on the way, and saves the model.
@@ -140,7 +166,7 @@ impl Settings<'_> {
     /// use laravel_organization::prelude::*;
     ///
     /// # async fn example(mut acme: Organization) -> laravel::Result<()> {
-    /// acme.settings().set("billing.currency", "EUR").await?;
+    /// acme.settings_mut().set("billing.currency", "EUR").await?;
     /// # Ok(()) }
     /// ```
     ///
@@ -161,7 +187,7 @@ impl Settings<'_> {
     /// use laravel_organization::prelude::*;
     ///
     /// # async fn example(mut acme: Organization) -> laravel::Result<()> {
-    /// acme.settings().forget("billing.currency").await?;
+    /// acme.settings_mut().forget("billing.currency").await?;
     /// # Ok(()) }
     /// ```
     ///

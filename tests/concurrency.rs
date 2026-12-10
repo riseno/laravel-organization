@@ -77,8 +77,10 @@ async fn a_create_dropped_after_its_hooks_leaves_their_check_to_no_query() {
                 .await
                 .map(drop),
         );
+        Ok(())
     })
-    .await;
+    .await
+    .unwrap();
 }
 
 /// Tasks that share a context, as `laravel::task::spawn`'s do, each have their own: one can't use
@@ -106,9 +108,11 @@ async fn one_tasks_checked_write_is_never_anothers() {
         .await
         .unwrap();
         probes.into_iter().for_each(refused);
-        assert_eq!(create.await.unwrap().organization_id, acme.id);
+        assert_eq!(create.await?.organization_id, acme.id);
+        Ok(())
     })
-    .await;
+    .await
+    .unwrap();
 }
 
 #[laravel::test(app = common::create)]
@@ -162,7 +166,7 @@ async fn the_opt_out_stays_inside_its_own_future() {
 
     let (across, beside) = acme
         .execute(|| async {
-            tokio::join!(
+            Ok(tokio::join!(
                 without_organization_scope(async {
                     pause().await;
                     Invoice::all().await
@@ -171,9 +175,10 @@ async fn the_opt_out_stays_inside_its_own_future() {
                     pause().await;
                     Invoice::all().await
                 },
-            )
+            ))
         })
-        .await;
+        .await
+        .unwrap();
 
     assert_eq!(across.unwrap().len(), 1);
     assert!(matches!(
@@ -224,9 +229,10 @@ async fn a_task_spawned_inside_execute_executes_again() {
                 acme.execute(|| Invoice::scoped().pluck(Invoice::number))
                     .await
             });
-            (outside.await.unwrap(), inside.await.unwrap())
+            Ok((outside.await.unwrap(), inside.await.unwrap()))
         })
-        .await;
+        .await
+        .unwrap();
     assert_eq!(outside.0, None);
     assert_eq!(error(&outside.1.unwrap_err()), Error::NoCurrentOrganization);
     assert_eq!(inside.unwrap(), ["A-1"]);
