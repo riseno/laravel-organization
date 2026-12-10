@@ -96,7 +96,7 @@ pub use events::{
     OwnershipTransferred, ProjectCreated, ProjectRestored, ProjectTrashed, RoleChanged,
 };
 pub use http::current::{Current, without_organization_scope};
-pub use http::middleware::IdentifyOrganization;
+pub use http::middleware::{IdentifyOrganization, RequirePermission, RequireRole};
 pub use models::audit::Audit;
 pub use models::domains::{Dns, Domain, Domains, FakeDns, SystemDns, TxtRecord};
 pub use models::invitation::{
@@ -206,8 +206,8 @@ pub mod prelude {
         BelongsToProject, BelongsToTenant, Current, HasOrganizations, HasSettings,
         IdentifyOrganization, Impersonate, InOrganization, Invitation, Organization,
         OrganizationChannels, OrganizationPolicy, OrganizationRules, Project, ProjectPolicy,
-        ProtectFromImpersonation, Role, Scoped, Tenant, belongs_to_organization,
-        belongs_to_project, without_organization_scope,
+        ProtectFromImpersonation, RequirePermission, RequireRole, Role, Scoped, Tenant,
+        belongs_to_organization, belongs_to_project, without_organization_scope,
     };
 }
 

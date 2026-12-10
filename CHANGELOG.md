@@ -8,6 +8,8 @@
 - `InOrganization.delete_when_missing()` deletes a job whose organization or project is trashed or deleted, as Laravel's `$deleteWhenMissingModels` does, and `InOrganization.release_when_suspended(delay)` puts one back on the queue while its organization is suspended. Failing for good stays the default.
 - `purge()` also deletes the organization's files on the default disk, and its and its projects' feature flag values in the `database` store.
 - Deleting a user trashes the organizations they own, their personal one too, as Jetstream's `DeleteUser` deletes their teams, with an `OrganizationTrashed` event each. Their memberships of other organizations are removed, as before.
+- Permissions per role, as Jetstream's: `OrganizationServiceProvider::permissions(role, [..])` lists what members with a role may do, as `invoices:update`, with `*` for any one part and, last, for the rest (`invoices:*`, `*:create`, `*`). `user.has_permission_in(&tenant, "invoices:update")` checks it by the user's role there, a project's override or inherited role too, so a policy can ask for a permission, and `user.permissions_in(&tenant)` lists them. The owner has every permission; without a list, no other role has any.
+- `RequireRole(Role::Admin)` and `RequirePermission("invoices:update")`, route middleware as spatie's `role:` and `permission:`, go after `IdentifyOrganization` and refuse a member without the role, or a higher one, or the permission, in the current project, else the organization, with a `403` that names it (`MissingRole`, `MissingPermission`).
 
 ### Upgrading
 

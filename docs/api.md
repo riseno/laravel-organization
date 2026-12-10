@@ -10,6 +10,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | --- | --- | --- |
 | `OrganizationServiceProvider<U>` | `::<User>::new()` | Registers migrations, commands, the invitation view, events, the session the switcher uses, and the guard |
 | | `.roles([Role, ..])` | The roles, highest first; must include `Role::Owner` |
+| | `.permissions(role, [permission, ..])` | What members with `role` may do, as `invoices:update`; a `*` part is any one part, a last `*` the rest. The owner has every permission, a role without a list none |
 | | `.plans(impl PlanProvider)` | Seats and limits: a list, `[Plan, ..]`, or a provider of your own; `Unlimited` by default |
 | | `.isolation(impl Isolation)` | How tenants are kept apart: `SharedDatabase` by default, or `DatabasePerOrganization` |
 | | `.dns(impl Dns)` | Where custom domains' TXT records are looked up; `SystemDns` by default |
@@ -62,6 +63,8 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.organizations() -> Vec<Organization>` | Owned or joined, not trashed, oldest first |
 | | `.role_in(&tenant) -> Option<Role>` | Override here, else the nearest above, else the organization role |
 | | `.has_role_in(&tenant, role) -> bool` | That role or a higher one |
+| | `.has_permission_in(&tenant, permission) -> bool` | Their role there has the permission, as `invoices:*` covers `invoices:update`; the owner has every one |
+| | `.permissions_in(&tenant) -> Vec<String>` | Their role's permissions there: `["*"]` for the owner, none for someone who isn't a member |
 | | `.is_member_of(&tenant) -> bool` | Any role there |
 | | `.owns(&organization) -> bool` | Is the owner |
 | | `.switch_to(&organization)` | Make it current and keep it in the session |
@@ -126,6 +129,8 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | Item | Signature | Does |
 | --- | --- | --- |
 | `IdentifyOrganization` | middleware | Resolves the organization (and the project from `{project}` or `X-Project`), checks membership, makes them current, shares them with views and Inertia (`id`, `name`, `slug`, and the organization's `personal`). A route's `{organization}` must name the one resolved, and every resolver but the session that names one must name it too, whatever the order; a host that isn't a verified domain names nothing. An impersonation reaches only its own, and Inertia pages get it as `impersonation` (`impersonator_id`, `user_id`, `organization`) |
+| `RequireRole(role)` | route middleware | After `IdentifyOrganization`: lets through members whose role in the current project, else the organization, is `role` or higher; `MissingRole` otherwise |
+| `RequirePermission(permission)` | route middleware | After `IdentifyOrganization`: lets through members whose role in the current project, else the organization, has the permission; `MissingPermission` otherwise |
 | `Current<T>` | extractor for `Organization` and `Project` | The current one, or `NoCurrentOrganization` / `NoCurrentProject` |
 | `without_organization_scope(future).await` | fn | Run `future` with the tenant checks off |
 | `InOrganization` | job middleware | Return it from a job's `middleware`: each attempt reloads the organization and project it was dispatched in and makes them current, and fails the job for good with `TenantGone` or `Suspended`. A job without it runs in none |
@@ -191,7 +196,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `OrganizationPolicy` | `view` (members), `update`, `invite`, `manage_members`, `create_project` (admins), `impersonate` with `(&organization, &member)` (admins, of members below them), `delete`, `transfer_ownership` (owner) |
 | `ProjectPolicy` | `view` (members), `update`, `delete`, `manage_members` (admins, by the role in the project) |
 
-Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`.
+Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`. They check roles; a policy of the application's checks permissions with `user.has_permission_in(project, "tasks:create").await`.
 
 ## Events
 
@@ -238,6 +243,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `NoOrganizationNamed` | 404 | No resolver found a name |
 | `Unauthenticated` | 401 | A guest on an organization's route |
 | `NotAMember` | 403 | Not a member; it doesn't name the organization |
+| `MissingRole { role, level }`, `MissingPermission { permission, level }` | 403 | A route behind `RequireRole` or `RequirePermission` for a member without it |
 | `Suspended { organization }` | 403 | A member's request to a suspended organization, or a job of one |
 | `AlreadyAMember { organization }`, `AlreadyInvited { email, organization }` | 409 | Duplicate membership or invitation |
 | `SeatLimitReached { organization, seats }` | 403 | The plan is full |

@@ -1,6 +1,7 @@
 use laravel::db::Value;
 use laravel::model::Model;
 
+use crate::service_provider::tenancy;
 use crate::{
     Error, Member, Organization, OrganizationSwitched, Role, Tenant, http::middleware,
     models::membership, tenancy::auto_join,
@@ -242,6 +243,63 @@ pub trait HasOrganizations: Model<Key: UserKey> {
         async move {
             let actual = membership::role_of(tenant, user).await?;
             Ok(actual.is_some_and(|actual| actual.is_at_least(role)))
+        }
+    }
+
+    /// Whether the user's role there has `permission`, as Jetstream's `hasTeamPermission` asks:
+    /// the permissions [`OrganizationServiceProvider::permissions`](crate::OrganizationServiceProvider::permissions)
+    /// lists for it, where `invoices:*` covers `invoices:update`. The owner has every permission,
+    /// and someone who isn't a member none. Policies check abilities with it:
+    ///
+    /// ```no_run
+    /// use laravel::auth::policy;
+    /// use laravel_organization::{HasOrganizations, Project};
+    /// # use laravel::model::model;
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # impl HasOrganizations for User {}
+    ///
+    /// pub struct TaskPolicy;
+    ///
+    /// #[policy]
+    /// impl TaskPolicy {
+    ///     pub async fn create(user: &User, project: &Project) -> laravel::Result<bool> {
+    ///         user.has_permission_in(project, "tasks:create").await
+    ///     }
+    /// }
+    /// ```
+    fn has_permission_in<T: Tenant>(
+        &self,
+        tenant: &T,
+        permission: &str,
+    ) -> impl Future<Output = laravel::Result<bool>> + Send {
+        let user = self.user_id();
+        async move {
+            let Some(role) = membership::role_of(tenant, user).await? else {
+                return Ok(false);
+            };
+            Ok(tenancy().await?.grants(role, permission))
+        }
+    }
+
+    /// The permissions the user's role there has, as Jetstream's `teamPermissions` lists them:
+    /// `["*"]` for the owner, none for someone who isn't a member.
+    ///
+    /// ```no_run
+    /// # use laravel_organization::{HasOrganizations, Project};
+    /// # async fn example<U: HasOrganizations>(user: U, website: Project) -> laravel::Result<()> {
+    /// let permissions = user.permissions_in(&website).await?; // ["invoices:view", "tasks:create"]
+    /// # Ok(()) }
+    /// ```
+    fn permissions_in<T: Tenant>(
+        &self,
+        tenant: &T,
+    ) -> impl Future<Output = laravel::Result<Vec<String>>> + Send {
+        let user = self.user_id();
+        async move {
+            let Some(role) = membership::role_of(tenant, user).await? else {
+                return Ok(Vec::new());
+            };
+            Ok(tenancy().await?.permissions_of(role))
         }
     }
 

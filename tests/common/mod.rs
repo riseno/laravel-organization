@@ -300,6 +300,21 @@ fn routes(route: &mut Router) {
             route.get("/{organization}/dashboard", whoami);
             route.get("/{organization}/settings", settings);
             route.get("/{organization}/projects/{project}", whoami);
+            route
+                .get("/{organization}/members", whoami)
+                .middleware(RequireRole(Role::Admin));
+            route
+                .get("/{organization}/audits", whoami)
+                .middleware(RequireRole(Role::custom("auditor")));
+            route
+                .get("/{organization}/invoices/edit", whoami)
+                .middleware(RequirePermission("invoices:update"));
+            route
+                .get("/{organization}/projects/{project}/settings", whoami)
+                .middleware(RequireRole(Role::Admin));
+            route
+                .get("/{organization}/projects/{project}/tasks/new", whoami)
+                .middleware(RequirePermission("tasks:create"));
             route.get(
                 "/{organization}/projects/{project}/environments/{environment}",
                 environment,
@@ -328,6 +343,9 @@ fn routes(route: &mut Router) {
             route.put("/user/password", me);
         });
     route.post("/role-form", role_form);
+    route
+        .get("/{organization}/unidentified", whoami)
+        .middleware((Authenticate, RequireRole(Role::Admin)));
     route.middleware(Authenticate).group(|route| {
         route.post("/organizations/{organization}/switch", switch);
         route.get("/me", me);

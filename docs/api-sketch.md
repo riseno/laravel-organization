@@ -414,3 +414,52 @@ before any organization is current.
 empty, and `connection` becomes async. The framework adds connections at runtime
 (`DatabaseManager::add_connection`), so connections needn't be named in config; what it lacks is a
 way to keep a model on the central connection while the default is a tenant's.
+
+# 0.2
+
+Each feature's API, drafted before its code, as in pass 2.
+
+## Permissions per role
+
+```rust
+// src/app.rs: each role's permissions, beside the roles; the owner has every one
+OrganizationServiceProvider::<User>::new()
+    .roles([Role::Owner, Role::Admin, BILLING, Role::Member])
+    .permissions(Role::Admin, ["*"])
+    .permissions(BILLING, ["invoices:*", "plan:update"])
+    .permissions(Role::Member, ["invoices:view", "tasks:create"]);
+
+dana.has_permission_in(&acme, "invoices:update").await?;   // bool, by Dana's role in Acme
+dana.has_permission_in(&website, "tasks:create").await?;   // by her role in Website: its override, else inherited
+dana.permissions_in(&website).await?;                       // Vec<String>: ["invoices:view", "tasks:create"]; the owner's ["*"]
+
+// A policy of the application's
+#[policy]
+impl TaskPolicy {
+    pub async fn create(user: &User, project: &Project) -> laravel::Result<bool> {
+        user.has_permission_in(project, "tasks:create").await
+    }
+}
+
+// Route middleware, behind IdentifyOrganization: by the role in the current project, else the organization
+route.middleware((Authenticate, IdentifyOrganization)).group(|route| {
+    route.get("/settings", settings).middleware(RequireRole(Role::Admin));     // admin or higher
+    route.put("/invoices/{invoice}", update).middleware(RequirePermission("invoices:update"));
+});
+// 403 MissingRole { role, level }: "This page needs the `admin` role, or a higher one, in this organization. .."
+// 403 MissingPermission { permission, level }
+```
+
+Jetstream's `Jetstream::role('editor', 'Editor', ['read', 'create'])` and
+`$user->hasTeamPermission($team, 'server:create')`, and spatie's `hasPermissionTo` and its `role:`
+and `permission:` middleware, in this package's words: `.permissions(role, [..])` sits beside
+`.roles([..])` and takes an application enum through `From<AppRole> for Role`, as `.roles` does.
+A permission is a string whose parts are separated by `:`; a `*` part stands for any one part, and
+a last `*` for all the rest, so `invoices:*` covers `invoices:update`, `*:create` covers each
+`..:create` (Jetstream's form), and `*` every permission. A role has the permissions listed for it,
+not those of the roles below it, as in Jetstream. Without `.permissions(..)`, only the owner has
+any, so an application that never lists them behaves as before: nothing checked them. A list for a
+role `.roles` doesn't have, for `Role::Owner`, or with an empty part stops the application from
+booting, as a role list without the owner does. The package's own `OrganizationPolicy` and
+`ProjectPolicy` keep checking roles. `RequireRole` asks for a role or a higher one, as
+`has_role_in` does.

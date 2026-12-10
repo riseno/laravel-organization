@@ -2,10 +2,10 @@ use laravel::http::{Middleware, Next, Request, Response};
 use laravel::session::Session;
 use tracing::Instrument;
 
-use crate::service_provider::tenancy;
+use crate::service_provider::{Tenancy, tenancy};
 use crate::{
-    Domain, Error, Organization, OrganizationConfig, Project, Resolver, http::current,
-    models::membership,
+    Domain, Error, Organization, OrganizationConfig, Project, Resolver, Role, Tenant,
+    http::current, models::membership,
 };
 
 /// The session key that keeps the organization the user switched to.
@@ -262,6 +262,108 @@ fn app_host() -> String {
     let host = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
     let host = host.split(['/', ':']).next().unwrap_or_default();
     host.to_owned()
+}
+
+/// Lets through only members whose role in the current project, else the current organization,
+/// is `role` or a higher one, as [`has_role_in`](crate::HasOrganizations::has_role_in) asks, like
+/// spatie's `role:` middleware. Put it after [`IdentifyOrganization`], on a route or a group:
+///
+/// ```no_run
+/// use laravel::auth::Authenticate;
+/// use laravel::routing::Router;
+/// use laravel_organization::{IdentifyOrganization, RequireRole, Role};
+///
+/// # async fn settings() {}
+/// pub fn routes(route: &mut Router) {
+///     route.middleware((Authenticate, IdentifyOrganization)).group(|route| {
+///         route.get("/settings", settings).middleware(RequireRole(Role::Admin));
+///     });
+/// }
+/// ```
+///
+/// A role of an application's own enum works too, through `From<YourRole> for Role`.
+///
+/// # Errors
+///
+/// [`MissingRole`](Error::MissingRole), a `403` that names the role, for a member below it,
+/// [`UnknownRole`](Error::UnknownRole) for a role that isn't configured, and
+/// [`NoCurrentOrganization`](Error::NoCurrentOrganization) without `IdentifyOrganization` before
+/// it.
+#[derive(Clone, Copy, Debug)]
+pub struct RequireRole<R = Role>(pub R);
+
+impl<R: Into<Role> + Clone + Send + Sync + 'static> Middleware for RequireRole<R> {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let required = Role::from_name(self.0.clone().into().name())?;
+        let (role, level) = role_here(&*tenancy().await?, &request).await?;
+        if !role.is_at_least(required) {
+            return Err(Error::MissingRole {
+                role: required.name(),
+                level,
+            }
+            .into());
+        }
+        Ok(next.run(request).await)
+    }
+}
+
+/// Lets through only members whose role in the current project, else the current organization,
+/// has the permission, as [`has_permission_in`](crate::HasOrganizations::has_permission_in) asks,
+/// like spatie's `permission:` middleware. Put it after [`IdentifyOrganization`], on a route or a
+/// group:
+///
+/// ```no_run
+/// use laravel::auth::Authenticate;
+/// use laravel::routing::Router;
+/// use laravel_organization::{IdentifyOrganization, RequirePermission};
+///
+/// # async fn update() {}
+/// pub fn routes(route: &mut Router) {
+///     route.middleware((Authenticate, IdentifyOrganization)).group(|route| {
+///         route.put("/invoices/{invoice}", update).middleware(RequirePermission("invoices:update"));
+///     });
+/// }
+/// ```
+///
+/// # Errors
+///
+/// [`MissingPermission`](Error::MissingPermission), a `403` that names the permission, for a
+/// member whose role doesn't have it, and
+/// [`NoCurrentOrganization`](Error::NoCurrentOrganization) without `IdentifyOrganization` before
+/// it.
+#[derive(Clone, Copy, Debug)]
+pub struct RequirePermission(pub &'static str);
+
+impl Middleware for RequirePermission {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let tenancy = tenancy().await?;
+        let (role, level) = role_here(&tenancy, &request).await?;
+        if !tenancy.grants(role, self.0) {
+            return Err(Error::MissingPermission {
+                permission: self.0,
+                level,
+            }
+            .into());
+        }
+        Ok(next.run(request).await)
+    }
+}
+
+/// The signed-in user's role in the current project, else the current organization, and that
+/// level's name.
+async fn role_here(tenancy: &Tenancy, request: &Request) -> laravel::Result<(Role, &'static str)> {
+    let user = (tenancy.users.current)(request)
+        .await?
+        .ok_or(Error::Unauthenticated)?;
+    let (role, level) = match Project::current() {
+        Some(project) => (membership::role_of(&project, user).await?, Project::LEVEL),
+        None => {
+            let organization = Organization::current().ok_or(Error::NoCurrentOrganization)?;
+            let role = membership::role_of(&organization, user).await?;
+            (role, Organization::LEVEL)
+        }
+    };
+    Ok((role.ok_or(Error::NotAMember)?, level))
 }
 
 tokio::task_local! {

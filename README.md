@@ -30,6 +30,7 @@ let website = create!(acme.projects() { name: "Website" }).await?;
 acme.add_member(&dana, Role::Member).await?;
 website.add_member(&dana, Role::Admin).await?;          // Dana's role in Website only
 dana.has_role_in(&website, Role::Admin).await?;         // true: that role or higher
+dana.has_permission_in(&website, "tasks:create").await?; // by her role's permissions there
 
 // Invitations
 acme.invite("dana@example.com").as_role(Role::Admin).send().await?;
@@ -38,6 +39,7 @@ Invitation::find_by_token_or_fail(&token).await?.accept(&dana).await?;
 
 // The current organization
 route.middleware((Authenticate, IdentifyOrganization)).group(|route| { /* .. */ });
+route.get("/billing", billing).middleware(RequirePermission("billing:view")); // in it: 403 without
 pub async fn dashboard(Current(organization): Current<Organization>) { /* .. */ }
 user.switch_to(&acme).await?;                           // kept in the session
 acme.execute(|| Invoice::scoped().get()).await?;        // in a command or test
@@ -59,7 +61,7 @@ Invoice::without_organization_scope().get().await?;    // every organization's, 
 
 ## Contents
 
-- **Start:** [Setup](#setup) · [Organizations and projects](#organizations-and-projects) · [Members and roles](#members-and-roles) · [Invitations](#invitations)
+- **Start:** [Setup](#setup) · [Organizations and projects](#organizations-and-projects) · [Members and roles](#members-and-roles) · [Permissions](#permissions) · [Invitations](#invitations)
 - **Tenancy:** [The current organization](#the-current-organization) · [Scoped models](#scoped-models) · [Row-level security](#row-level-security) · [A database for each organization](#a-database-for-each-organization)
 - **Running a SaaS:** [Plans](#plans) · [Settings and feature flags](#settings-and-feature-flags) · [Lifecycle](#lifecycle) · [Custom domains](#custom-domains) · [Beyond the database](#beyond-the-database) · [Impersonation and the audit log](#impersonation-and-the-audit-log)
 - **Reference:** [Policies](#policies) · [Events](#events) · [Commands](#commands) · [Configuration](#configuration) · [Testing](#testing) · [Limits](#limits)
@@ -91,7 +93,7 @@ laravel migrate
 - The package's migrations are named `0001_01_02_*`, so they run after the framework's `0001_01_01_*` ones and before the application's own, whatever their dates: a migration of yours can reference `organizations` or `projects` in a foreign key.
 - `use laravel_organization::prelude::*;` brings the traits and types into scope.
 - The default `database` feature is the whole package, through the application's driver, such as `laravel-rust`'s `database-postgres`. The `inertia` feature shares the current organization and project with Inertia pages.
-- The provider's builder turns on the rest, each in its section: [`roles`](#members-and-roles), [`plans`](#plans), [`isolation`](#a-database-for-each-organization), [`row_level_security`](#row-level-security) and [`dns`](#custom-domains).
+- The provider's builder turns on the rest, each in its section: [`roles`](#members-and-roles), [`permissions`](#permissions), [`plans`](#plans), [`isolation`](#a-database-for-each-organization), [`row_level_security`](#row-level-security) and [`dns`](#custom-domains).
 
 ## Organizations and projects
 
@@ -187,7 +189,7 @@ const BILLING: Role = Role::custom("billing");
 OrganizationServiceProvider::<User>::new().roles([Role::Owner, Role::Admin, BILLING, Role::Member])
 ```
 
-An enum of your own works too, through `From<YourRole> for Role`. A role that isn't listed is refused with `UnknownRole`, and so is a list without `Role::Owner`, when the application starts.
+An enum of your own works too, through `From<YourRole> for Role`. A role that isn't listed is refused with `UnknownRole`, and so is a list without `Role::Owner`, when the application starts. What each role may do is under [Permissions](#permissions).
 
 **A role in a form.** `Role` is a form field: it takes a configured role's name, never `owner`, which only `transfer_ownership` gives, and any other value fails the field:
 
@@ -201,6 +203,49 @@ pub struct InviteMember {
     role: Role,
 }
 ```
+
+## Permissions
+
+Each role may do what its permissions say, as Jetstream's roles do. List them beside the roles; the owner has every one:
+
+```rust
+OrganizationServiceProvider::<User>::new()
+    .roles([Role::Owner, Role::Admin, BILLING, Role::Member])
+    .permissions(Role::Admin, ["*"])
+    .permissions(BILLING, ["invoices:*", "plan:update"])
+    .permissions(Role::Member, ["invoices:view", "tasks:create"])
+
+dana.has_permission_in(&acme, "invoices:update").await?;   // by Dana's role in Acme
+dana.has_permission_in(&website, "tasks:create").await?;   // by her role in Website: its override, else Acme's
+dana.permissions_in(&website).await?;                      // ["invoices:view", "tasks:create"]
+```
+
+- A permission is parts separated by `:`, as `invoices:update`. A `*` part stands for any one part, and a last `*` for all the rest: `invoices:*` covers `invoices:update` and `invoices:lines:delete`, `*:create` each `..:create`, as in Jetstream, and `*` every permission.
+- The owner has every permission, so `permissions_in` gives them `["*"]`, and someone who isn't a member has none. A role has the permissions listed for it, not those of the roles below it.
+- Without `.permissions(..)`, only the owner has any. A list for a role that `.roles` doesn't have, for `Role::Owner`, or with an empty part, as `invoices:`, stops the application from booting.
+
+**In a policy**, ask for the permission rather than a role:
+
+```rust
+#[policy]
+impl TaskPolicy {
+    pub async fn create(user: &User, project: &Project) -> laravel::Result<bool> {
+        user.has_permission_in(project, "tasks:create").await
+    }
+}
+```
+
+**On a route**, `RequireRole` and `RequirePermission`, as spatie's `role:` and `permission:` middleware, go after `IdentifyOrganization` and ask about the current project when the request names one, else the organization:
+
+```rust
+route.middleware((Authenticate, IdentifyOrganization)).group(|route| {
+    route.get("/settings", settings).middleware(RequireRole(Role::Admin));   // admin or higher
+    route.put("/invoices/{invoice}", update).middleware(RequirePermission("invoices:update"));
+});
+```
+
+- A member without it gets a `403` that names what's missing, `MissingRole` or `MissingPermission`: "This page needs the `invoices:update` permission in this organization, which your role doesn't have. Ask one of its admins for a role that has it."
+- Without `IdentifyOrganization` before them, nothing is current to ask about, and they fail with `NoCurrentOrganization`.
 
 ## Invitations
 
@@ -644,7 +689,7 @@ user.authorize(OrganizationPolicy::invite, &acme).await?;
 let may_edit = user.can(ProjectPolicy::update, &website).await?;
 ```
 
-Members may `view`, admins may manage, and the owner may `delete` and `transfer_ownership`: [every ability](docs/api.md#policies). With roles of your own, write the policy with `has_role_in`:
+Members may `view`, admins may manage, and the owner may `delete` and `transfer_ownership`: [every ability](docs/api.md#policies). With roles of your own, write the policy with `has_role_in`, or with `has_permission_in` [by permission](#permissions):
 
 ```rust
 #[policy]

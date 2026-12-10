@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -47,6 +48,7 @@ laravel::db::migrations!(fn project_migrations = "database/projects");
 /// ```
 pub struct OrganizationServiceProvider<U> {
     roles: Option<Vec<Role>>,
+    permissions: HashMap<Role, Vec<String>>,
     plans: Arc<dyn PlanProvider>,
     isolation: Arc<dyn Isolation>,
     dns: Arc<dyn Dns>,
@@ -67,6 +69,7 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
     pub fn new() -> Self {
         Self {
             roles: None,
+            permissions: HashMap::new(),
             plans: Arc::new(Unlimited),
             isolation: Arc::new(SharedDatabase),
             dns: Arc::new(SystemDns),
@@ -92,6 +95,43 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
     #[must_use]
     pub fn roles(mut self, roles: impl IntoIterator<Item = impl Into<Role>>) -> Self {
         self.roles = Some(roles.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// What members with `role` may do, as Jetstream's `Jetstream::role` lists it, for
+    /// [`has_permission_in`](HasOrganizations::has_permission_in) and
+    /// [`RequirePermission`](crate::RequirePermission). A permission is parts separated by `:`,
+    /// such as `invoices:update`; a `*` part stands for any one part, and a last `*` for all the
+    /// rest, so `invoices:*` covers every invoice permission and `*` every permission.
+    ///
+    /// ```no_run
+    /// use laravel_organization::{OrganizationServiceProvider, Role};
+    /// # use laravel::model::model;
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # impl laravel_organization::HasOrganizations for User {}
+    ///
+    /// const BILLING: Role = Role::custom("billing");
+    ///
+    /// let provider = OrganizationServiceProvider::<User>::new()
+    ///     .roles([Role::Owner, Role::Admin, BILLING, Role::Member])
+    ///     .permissions(Role::Admin, ["*"])
+    ///     .permissions(BILLING, ["invoices:*", "plan:update"])
+    ///     .permissions(Role::Member, ["invoices:view", "tasks:create"]);
+    /// ```
+    ///
+    /// The owner has every permission, and a role has those listed for it, not those of the roles
+    /// below it. A role without a list has none, so without this, only the owner has any. A second
+    /// list for the same role replaces the first. A list for a role [`roles`](Self::roles)
+    /// doesn't have, for `Role::Owner`, or with an empty part, as `invoices:`, stops the
+    /// application from booting.
+    #[must_use]
+    pub fn permissions(
+        mut self,
+        role: impl Into<Role>,
+        permissions: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let permissions = permissions.into_iter().map(Into::into).collect();
+        self.permissions.insert(role.into(), permissions);
         self
     }
 
@@ -196,6 +236,7 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
         let (personal, projects) = (config.personal, config.projects);
         app.instance(Tenancy {
             users: Users::of::<U>(),
+            permissions: self.permissions.clone(),
             plans: Arc::clone(&self.plans),
             isolation: Arc::clone(&self.isolation),
             dns: Arc::clone(&self.dns),
@@ -322,7 +363,10 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
     }
 
     async fn boot(&self, _app: &Container) -> laravel::Result<()> {
-        role::check(&laravel::config().section::<OrganizationConfig>().roles)
+        let config = laravel::config();
+        let roles = &config.section::<OrganizationConfig>().roles;
+        role::check(roles)
+            .and_then(|()| role::check_permissions(roles, &self.permissions))
             .map_err(|message| laravel::abort_with(500, message))?;
         self.isolation
             .check()
@@ -375,9 +419,12 @@ async fn create_personal<U: HasOrganizations>(user: &U) -> laravel::Result<()> {
     .map(drop)
 }
 
-/// What the package needs from the application: its user type, plans and isolation.
+/// What the package needs from the application: its user type, its roles' permissions, plans
+/// and isolation.
 pub(crate) struct Tenancy {
     pub(crate) users: Users,
+    /// Each role's permissions, but the owner's.
+    pub(crate) permissions: HashMap<Role, Vec<String>>,
     pub(crate) plans: Arc<dyn PlanProvider>,
     pub(crate) isolation: Arc<dyn Isolation>,
     pub(crate) dns: Arc<dyn Dns>,
@@ -388,6 +435,21 @@ pub(crate) struct Tenancy {
 }
 
 impl Tenancy {
+    /// The permissions members with `role` have: every one for the owner.
+    pub(crate) fn permissions_of(&self, role: Role) -> Vec<String> {
+        if role == Role::Owner {
+            return vec!["*".to_owned()];
+        }
+        self.permissions.get(&role).cloned().unwrap_or_default()
+    }
+
+    /// Whether members with `role` have `permission`.
+    pub(crate) fn grants(&self, role: Role, permission: &str) -> bool {
+        self.permissions_of(role)
+            .iter()
+            .any(|granted| role::covers(granted, permission))
+    }
+
     /// Where the application looks custom domains' TXT records up.
     pub(crate) fn dns(&self) -> Arc<dyn Dns> {
         match &*self.fake_dns.lock().unwrap_or_else(PoisonError::into_inner) {

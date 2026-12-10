@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
@@ -149,6 +150,48 @@ pub(crate) fn check(roles: &[Role]) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks the permissions an application lists for its roles, when it starts.
+pub(crate) fn check_permissions(
+    roles: &[Role],
+    permissions: &HashMap<Role, Vec<String>>,
+) -> Result<(), String> {
+    for (role, permissions) in permissions {
+        if *role == Role::Owner {
+            return Err("OrganizationServiceProvider::permissions lists permissions for Role::Owner, who has every permission already: list them for the other roles".to_owned());
+        }
+        if !roles.contains(role) {
+            return Err(format!(
+                "OrganizationServiceProvider::permissions names `{role}`, which OrganizationServiceProvider::roles doesn't list: it lists {}",
+                list(roles)
+            ));
+        }
+        if let Some(empty) = permissions
+            .iter()
+            .find(|permission| permission.split(':').any(str::is_empty))
+        {
+            return Err(format!(
+                "OrganizationServiceProvider::permissions gives `{role}` the permission `{empty}`, which has an empty part: name each part, as `invoices:update` or `invoices:*`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the permission a role has, such as `invoices:*`, covers the one asked for, such as
+/// `invoices:update`. Parts are separated by `:`; a `*` part stands for any one part, and a last
+/// `*` for all the rest.
+pub(crate) fn covers(granted: &str, wanted: &str) -> bool {
+    let (mut granted, mut wanted) = (granted.split(':'), wanted.split(':'));
+    loop {
+        match (granted.next(), wanted.next()) {
+            (None, None) => return true,
+            (Some("*"), Some(_)) if granted.clone().next().is_none() => return true,
+            (Some(granted), Some(wanted)) if granted == "*" || granted == wanted => {}
+            _ => return false,
+        }
+    }
+}
+
 impl PartialEq for Role {
     fn eq(&self, other: &Self) -> bool {
         self.name() == other.name()
@@ -248,5 +291,29 @@ mod tests {
         );
         assert!(check(&[Role::Owner]).is_err());
         assert!(check(&[Role::Owner, Role::Member, Role::custom("member")]).is_err());
+    }
+
+    #[test]
+    fn a_star_covers_one_part_or_at_the_end_the_rest() {
+        for (granted, wanted, covered) in [
+            ("invoices:update", "invoices:update", true),
+            ("invoices:update", "invoices:delete", false),
+            ("invoices:*", "invoices:update", true),
+            ("invoices:*", "invoices:lines:update", true),
+            ("invoices:*", "invoices", false),
+            ("invoices", "invoices:update", false),
+            ("*:create", "invoices:create", true),
+            ("*:create", "invoices:update", false),
+            ("*:create", "invoices:lines:create", false),
+            ("*", "invoices:update", true),
+            ("*", "billing", true),
+            ("invoices:update", "invoices:*", false),
+        ] {
+            assert_eq!(
+                covers(granted, wanted),
+                covered,
+                "{granted} covers {wanted}"
+            );
+        }
     }
 }

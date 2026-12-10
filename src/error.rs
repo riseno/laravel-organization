@@ -114,6 +114,29 @@ pub enum Error {
     )]
     #[status(403)]
     NotAMember,
+    /// A route behind [`RequireRole`](crate::RequireRole) for a member whose role is below it.
+    #[error(
+        "This page needs the `{role}` role, or a higher one, in this {level}. Ask one of its admins to give you that role."
+    )]
+    #[status(403)]
+    MissingRole {
+        /// The role the route asks for.
+        role: &'static str,
+        /// `organization` or `project`.
+        level: &'static str,
+    },
+    /// A route behind [`RequirePermission`](crate::RequirePermission) for a member whose role
+    /// doesn't have the permission.
+    #[error(
+        "This page needs the `{permission}` permission in this {level}, which your role doesn't have. Ask one of its admins for a role that has it."
+    )]
+    #[status(403)]
+    MissingPermission {
+        /// The permission the route asks for, such as `invoices:update`.
+        permission: &'static str,
+        /// `organization` or `project`.
+        level: &'static str,
+    },
     /// The organization is suspended, so its pages are closed until it's unsuspended.
     #[error(
         "{organization} is suspended. Ask its owner, or support, to restore it; nothing in it was deleted."
