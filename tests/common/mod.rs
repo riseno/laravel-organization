@@ -195,6 +195,7 @@ fn routes(route: &mut Router) {
         .group(|route| {
             route.get("/dashboard", whoami);
             route.get("/{organization}/dashboard", whoami);
+            route.get("/{organization}/settings", settings);
             route.get("/{organization}/projects/{project}", whoami);
             route.get(
                 "/{organization}/projects/{project}/environments/{environment}",
@@ -217,6 +218,11 @@ fn routes(route: &mut Router) {
             route.post("/members/{member}/remove", remove_member);
             #[cfg(feature = "inertia")]
             route.get("/page", page);
+        });
+    route
+        .middleware((Authenticate, ProtectFromImpersonation))
+        .group(|route| {
+            route.put("/user/password", me);
         });
     route.middleware(Authenticate).group(|route| {
         route.post("/organizations/{organization}/switch", switch);
@@ -424,6 +430,11 @@ pub async fn bound_invoice(invoice: Invoice) -> String {
 }
 
 pub async fn current_organization(Current(organization): Current<Organization>) -> String {
+    organization.name
+}
+
+/// The organization the route names, bound by its slug, as a settings page might take it.
+pub async fn settings(organization: Organization) -> String {
     organization.name
 }
 

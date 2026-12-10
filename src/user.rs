@@ -232,7 +232,8 @@ pub trait HasOrganizations: Model<Key = i64> {
     ///
     /// # Errors
     ///
-    /// [`NotAMember`](Error::NotAMember), and [`NoSession`](Error::NoSession) on a route
+    /// [`NotAMember`](Error::NotAMember), [`CannotImpersonate`](Error::CannotImpersonate) while
+    /// impersonating in another organization, and [`NoSession`](Error::NoSession) on a route
     /// without a session.
     fn switch_to(
         &self,
@@ -246,6 +247,7 @@ pub trait HasOrganizations: Model<Key = i64> {
                 }
                 .into());
             }
+            crate::tenancy::impersonation::check_reach(organization).await?;
             let session = middleware::session().ok_or(Error::NoSession)?;
             session.put(middleware::SESSION_KEY, organization.id);
             organization.make_current();

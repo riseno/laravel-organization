@@ -103,5 +103,6 @@ async fn member(organization: Organization, request: Request) -> laravel::Result
     };
     Ok(!organization.trashed()
         && !organization.suspended()
-        && membership::role_of(&organization, user).await?.is_some())
+        && membership::role_of(&organization, user).await?.is_some()
+        && crate::tenancy::impersonation::reaches(&organization).await?)
 }

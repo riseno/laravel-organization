@@ -110,7 +110,9 @@ pub use service_provider::OrganizationServiceProvider;
 pub use tenancy::auto_join::AutoJoin;
 pub use tenancy::broadcast::OrganizationChannels;
 pub use tenancy::cache::{OrganizationCache, cache};
-pub use tenancy::impersonation::{Impersonate, Impersonation, impersonation, leave_impersonation};
+pub use tenancy::impersonation::{
+    Impersonate, Impersonation, ProtectFromImpersonation, impersonation, leave_impersonation,
+};
 pub use tenancy::lifecycle::Export;
 pub use tenancy::plan::{Plan, PlanProvider, Unlimited};
 pub use tenancy::settings::{HasSettings, Settings};
@@ -197,8 +199,9 @@ pub mod prelude {
     pub use crate::{
         BelongsToProject, BelongsToTenant, Current, HasOrganizations, HasSettings,
         IdentifyOrganization, Impersonate, Invitation, Organization, OrganizationChannels,
-        OrganizationPolicy, OrganizationRules, Project, ProjectPolicy, Role, Scoped, Tenant,
-        belongs_to_organization, belongs_to_project, without_organization_scope,
+        OrganizationPolicy, OrganizationRules, Project, ProjectPolicy, ProtectFromImpersonation,
+        Role, Scoped, Tenant, belongs_to_organization, belongs_to_project,
+        without_organization_scope,
     };
 }
 

@@ -202,28 +202,71 @@ async fn a_task_spawned_inside_the_opt_out_is_scoped_again() {
     ));
 }
 
-/// A task spawned with `laravel::task::spawn` shares its context, so it runs in the organization
-/// that `execute` made current, as long as it runs before `execute` returns.
+/// `execute`'s organization is its work's alone: a task the work spawns with
+/// `laravel::task::spawn` runs in the one outside, none here, so it fails closed until it
+/// executes as the organization itself.
 #[laravel::test(app = common::create)]
-async fn a_task_spawned_inside_execute_runs_in_its_organization() {
+async fn a_task_spawned_inside_execute_executes_again() {
     let taylor = user("Taylor").await;
     let acme = organization("Acme", &taylor).await;
     acme.execute(|| create!(Invoice { number: "A-1" }))
         .await
         .unwrap();
 
-    let (current, invoices) = acme
+    let (outside, inside) = acme
         .execute(|| async {
-            laravel::task::spawn(async {
+            let outside = laravel::task::spawn(async {
                 let current = Organization::current().map(|organization| organization.id);
                 (current, Invoice::scoped().pluck(Invoice::number).await)
-            })
-            .await
-            .unwrap()
+            });
+            let acme = acme.clone();
+            let inside = laravel::task::spawn(async move {
+                acme.execute(|| Invoice::scoped().pluck(Invoice::number))
+                    .await
+            });
+            (outside.await.unwrap(), inside.await.unwrap())
         })
         .await;
-    assert_eq!(current, Some(acme.id));
-    assert_eq!(invoices.unwrap(), ["A-1"]);
+    assert_eq!(outside.0, None);
+    assert_eq!(error(&outside.1.unwrap_err()), Error::NoCurrentOrganization);
+    assert_eq!(inside.unwrap(), ["A-1"]);
+    assert!(Organization::current().is_none());
+}
+
+/// `execute`s in tasks that share a context, as spawned ones do, each see their own.
+#[laravel::test(app = common::create)]
+async fn executes_in_spawned_tasks_each_keep_their_own_organization() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+    acme.execute(|| create!(Invoice { number: "A-1" }))
+        .await
+        .unwrap();
+    globex
+        .execute(|| create!(Invoice { number: "G-1" }))
+        .await
+        .unwrap();
+
+    let tasks: Vec<_> = (0..8)
+        .map(|index| {
+            let organization = if index % 2 == 0 { &acme } else { &globex }.clone();
+            laravel::task::spawn(async move {
+                let numbers = organization
+                    .execute(|| async {
+                        pause().await;
+                        Invoice::scoped().pluck(Invoice::number).await
+                    })
+                    .await
+                    .unwrap();
+                (organization.slug, numbers)
+            })
+        })
+        .collect();
+    for task in tasks {
+        let (slug, numbers) = task.await.unwrap();
+        let expected = if slug == "acme" { "A-1" } else { "G-1" };
+        assert_eq!(numbers, [expected], "{slug}");
+    }
     assert!(Organization::current().is_none());
 }
 
@@ -323,4 +366,39 @@ async fn an_email_invitation_accepted_twice_at_once_joins_once() {
     );
     let refused = first.err().or(second.err()).unwrap();
     assert_eq!(error(&refused), Error::InvitationClosed("accepted"));
+}
+
+/// Two `execute`s at once in one task, as `join_all` over organizations runs them, each read
+/// their own organization's rows, and leave none current after.
+#[laravel::test(app = common::create)]
+async fn two_executes_at_once_each_keep_their_own_organization() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+    acme.execute(|| create!(Invoice { number: "A-1" }))
+        .await
+        .unwrap();
+    globex
+        .execute(|| create!(Invoice { number: "G-1" }))
+        .await
+        .unwrap();
+
+    let read = |organization: &Organization| {
+        let organization = organization.clone();
+        async move {
+            organization
+                .execute(|| async {
+                    pause().await;
+                    Invoice::scoped().pluck(Invoice::number).await
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let (ours, theirs) = tokio::join!(read(&acme), read(&globex));
+    assert_eq!(
+        (ours, theirs),
+        (vec!["A-1".to_owned()], vec!["G-1".to_owned()])
+    );
+    assert!(Organization::current().is_none());
 }

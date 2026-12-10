@@ -1,11 +1,11 @@
 use laravel::auth::{Auth, Authenticatable};
-use laravel::http::Redirect;
+use laravel::http::{Middleware, Next, Redirect, Request, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::user::text_column;
 use crate::{
     Error, HasOrganizations, ImpersonationStarted, ImpersonationStopped, Organization,
-    OrganizationPolicy, central, http::middleware,
+    OrganizationPolicy, Role, central, http::middleware, models::membership,
 };
 
 /// The session key that keeps an impersonation.
@@ -43,6 +43,53 @@ pub fn impersonation() -> Option<Impersonation> {
     middleware::session()?.get(SESSION_KEY)
 }
 
+/// Whether `impersonator` may impersonate `member` in `organization`, as
+/// [`OrganizationPolicy::impersonate`] decides.
+pub(crate) async fn allows(
+    organization: &Organization,
+    impersonator: i64,
+    member: i64,
+) -> laravel::Result<bool> {
+    if impersonator == member || organization.owner_id == member {
+        return Ok(false);
+    }
+    let (Some(actor), Some(target)) = (
+        membership::role_of(organization, impersonator).await?,
+        membership::role_of(organization, member).await?,
+    ) else {
+        return Ok(false);
+    };
+    Ok(actor.is_at_least(Role::Admin) && actor.is_at_least(target) && actor != target)
+}
+
+/// Whether the session's impersonation, if there's one, may reach `organization`: only its own,
+/// and only while its admin may still impersonate the member there. Signed in as a member, the
+/// admin reaches nothing of the member's elsewhere.
+pub(crate) async fn reaches(organization: &Organization) -> laravel::Result<bool> {
+    let Some(impersonation) = impersonation() else {
+        return Ok(true);
+    };
+    Ok(impersonation.organization_id == organization.id
+        && allows(
+            organization,
+            impersonation.impersonator_id,
+            impersonation.user_id,
+        )
+        .await?)
+}
+
+/// Refuses `organization` with [`Error::CannotImpersonate`] unless the session's impersonation
+/// [`reaches`] it.
+pub(crate) async fn check_reach(organization: &Organization) -> laravel::Result<()> {
+    if !reaches(organization).await? {
+        return Err(Error::CannotImpersonate {
+            organization: organization.name.clone(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Impersonation through the framework's [`Auth`], on `web` routes. The prelude imports it:
 ///
 /// ```no_run
@@ -71,7 +118,9 @@ pub fn impersonation() -> Option<Impersonation> {
 pub trait Impersonate<U> {
     /// Signs in as `member` of `organization`, which becomes the session's organization, if
     /// [`OrganizationPolicy::impersonate`] lets the signed-in user. The session remembers who
-    /// they were, for [`leave_impersonation`](Self::leave_impersonation).
+    /// they were, for [`leave_impersonation`](Self::leave_impersonation). The impersonation
+    /// reaches that organization alone, while the policy still lets them, and
+    /// [`ProtectFromImpersonation`] keeps it off the member's account routes.
     ///
     /// ```no_run
     /// # use laravel::auth::Auth;
@@ -192,4 +241,43 @@ pub async fn leave_impersonation<U: HasOrganizations + Authenticatable>(
 ) -> laravel::Result<Redirect> {
     auth.leave_impersonation().await?;
     Ok(Redirect::to("/"))
+}
+
+/// Refuses its routes with a `403` while an admin is signed in as a member: the member's own
+/// account, as their password, email address, two-factor settings, API tokens or account
+/// deletion, which an impersonation must not change. [`IdentifyOrganization`] keeps an
+/// impersonation to its organization; this keeps it off the rest. Put it on those routes, in the
+/// `web` group:
+///
+/// ```no_run
+/// use laravel::auth::Authenticate;
+/// use laravel::routing::Router;
+/// use laravel_organization::ProtectFromImpersonation;
+///
+/// # async fn update_password() {}
+/// pub fn routes(route: &mut Router) {
+///     route.middleware((Authenticate, ProtectFromImpersonation)).group(|route| {
+///         route.put("/user/password", update_password);
+///     });
+/// }
+/// ```
+///
+/// [`IdentifyOrganization`]: crate::IdentifyOrganization
+///
+/// # Errors
+///
+/// [`Error::ProtectedFromImpersonation`] while an impersonation is in progress.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProtectFromImpersonation;
+
+impl Middleware for ProtectFromImpersonation {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let impersonating = request
+            .session()
+            .is_ok_and(|session| session.get::<Impersonation>(SESSION_KEY).is_some());
+        if impersonating {
+            return Err(Error::ProtectedFromImpersonation.into());
+        }
+        Ok(next.run(request).await)
+    }
 }

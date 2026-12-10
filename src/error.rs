@@ -244,6 +244,13 @@ pub enum Error {
     #[error("Nobody is being impersonated in this session.")]
     #[status(409)]
     NotImpersonating,
+    /// A route behind [`ProtectFromImpersonation`](crate::ProtectFromImpersonation), such as the
+    /// member's password, while an admin is signed in as them.
+    #[error(
+        "This page is closed while you're signed in as someone else. Go back to your own account first."
+    )]
+    #[status(403)]
+    ProtectedFromImpersonation,
     /// Not a domain name, such as a URL.
     #[error("`{domain}` isn't a domain name: give the host alone, as `app.acme.com`.")]
     #[status(422)]

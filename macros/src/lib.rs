@@ -119,11 +119,11 @@ fn scope(mut item: ItemStruct, level: Level, central: bool) -> syn::Result<Token
                 }
 
                 async fn updating(&mut self, changes: &::laravel::model::Changes<Self>) -> ::laravel::Result<()> {
-                    ::laravel_organization::hooks::updating(self, changes)
+                    ::laravel_organization::hooks::updating(self, changes).await
                 }
 
                 async fn deleting(&self) -> ::laravel::Result<()> {
-                    ::laravel_organization::hooks::deleting(self)
+                    ::laravel_organization::hooks::deleting(self).await
                 }
             }
         }

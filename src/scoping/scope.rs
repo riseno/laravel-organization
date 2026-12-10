@@ -190,7 +190,7 @@ fn rows_of<M: BelongsToTenant>(organization_id: i64) -> Builder<M> {
 }
 
 /// Whether each organization has a database of its own.
-fn own_databases() -> bool {
+pub(crate) fn own_databases() -> bool {
     laravel::context::Context::current().is_some()
         && laravel::config()
             .section::<OrganizationConfig>()
@@ -226,7 +226,7 @@ pub(crate) fn guard(query: &QueryInfo) -> laravel::Result<()> {
         grant.as_ref(),
         query.location,
         returns_rows(query.driver),
-        inventory::iter::<ScopedTable>,
+        inventory::iter::<ScopedTable>.into_iter(),
     )?)
 }
 
@@ -254,41 +254,58 @@ fn check<'a>(
     grant: Option<&Grant>,
     at: &Location<'_>,
     returning: bool,
-    tables: impl IntoIterator<Item = &'a ScopedTable>,
+    tables: impl Iterator<Item = &'a ScopedTable> + Clone,
 ) -> Result<(), Error> {
     let sql = normalize(sql);
-    let statement = sql.split(' ').next().unwrap_or_default();
-    if statement == "insert" {
-        return check_insert(&sql, grant, returning, tables);
+    // A union's queries are in parentheses, on every database but SQLite...
+    let statement = sql
+        .trim_start_matches('(')
+        .split(' ')
+        .next()
+        .unwrap_or_default();
+    match statement {
+        "insert" | "replace" => check_insert(&sql, grant, returning, tables),
+        "update" | "delete" => {
+            // A write's tenant column counts only in its condition, not in what it sets...
+            let (changes, condition) = sql.split_once(" where ").unwrap_or((&sql, ""));
+            check_tables(&sql, changes, condition, grant, statement, at, tables)
+        }
+        // A union returns each of its queries' rows, so each one needs the scope...
+        "select" | "with" => sql.split(" union ").try_for_each(|query| {
+            check_tables(query, "", query, grant, statement, at, tables.clone())
+        }),
+        _ => Ok(()),
     }
-    let writes = matches!(statement, "update" | "delete");
-    if !writes && !matches!(statement, "select" | "with") {
-        return Ok(());
-    }
-    // A write's tenant column counts only in its condition, not in what it sets...
-    let (changes, condition) = match sql.split_once(" where ") {
-        Some((changes, condition)) if writes => (changes, condition),
-        None if writes => (sql.as_str(), ""),
-        _ => ("", sql.as_str()),
-    };
+}
 
+/// Fails `sql`, a statement or one query of a union, if it reads or changes a scoped table
+/// without its tenant column in `condition`, or sets the column in `changes`.
+fn check_tables<'a>(
+    sql: &str,
+    changes: &str,
+    condition: &str,
+    grant: Option<&Grant>,
+    statement: &str,
+    at: &Location<'_>,
+    tables: impl Iterator<Item = &'a ScopedTable>,
+) -> Result<(), Error> {
     for table in tables {
-        if occurrences(&sql, table.table).next().is_none() {
+        if occurrences(sql, table.table).next().is_none() {
             continue;
         }
-        if compares(changes, table, &["="]) {
+        if tenant_column(changes, table).any(|after| after.starts_with('=')) {
             return Err(Error::CrossTenantWrite {
                 model: table.model,
                 level: table.level.name(),
             });
         }
-        if compares(condition, table, &["is null"]) {
+        if tenant_column(condition, table).any(|after| after.starts_with("is null")) {
             return Err(table.level.none_current());
         }
         // A model's own update or delete, and MySQL's read of a row it just inserted, name only
         // the row's key, right after the model's hooks checked its tenant...
-        if compares(condition, table, &["=", "in ", "in(", "is not null"])
-            || (by_key(&sql, table)
+        if scopes(condition, table)
+            || (by_key(sql, table)
                 && grant.is_some_and(|grant| allows(grant, statement, table, at)))
         {
             continue;
@@ -321,22 +338,39 @@ fn allows(grant: &Grant, statement: &str, table: &ScopedTable, at: &Location<'_>
     }
 }
 
-/// The scoped table that an insert's SQL, normalized, inserts into.
+/// The scoped table that an insert's SQL, normalized, inserts into, by its name alone or qualified
+/// with a schema, however the statement writes it: `insert into`, `insert ignore`, `insert or
+/// replace`, `replace`.
 fn inserted_into<'a>(
     sql: &str,
     tables: impl IntoIterator<Item = &'a ScopedTable>,
 ) -> Option<&'a ScopedTable> {
-    let target = sql.strip_prefix("insert into ")?;
-    tables.into_iter().find(|table| {
-        target
-            .strip_prefix(table.table)
-            .is_some_and(|rest| !rest.starts_with(is_name))
-    })
+    const MODIFIERS: [&str; 10] = [
+        "into",
+        "or",
+        "ignore",
+        "replace",
+        "abort",
+        "fail",
+        "rollback",
+        "low_priority",
+        "delayed",
+        "high_priority",
+    ];
+    let target = sql
+        .split(' ')
+        .skip(1)
+        .find(|word| !MODIFIERS.contains(word))?;
+    let target = target.split('(').next()?;
+    let name = target.rsplit_once('.').map_or(target, |(_, name)| name);
+    tables
+        .into_iter()
+        .find(|table| table.table == target || table.table == name)
 }
 
 /// An insert gets its tenant from the model's `creating` hook, so one that no hook checked, such
 /// as `Invoice::insert`, is refused while a tenant is current: the guard sees placeholders, not the
-/// tenant they bind. An upsert would also change the rows it conflicts with, of any tenant.
+/// tenant they bind. An upsert, `insert ignore` or `replace` is refused outside the opt-out...
 fn check_insert<'a>(
     sql: &str,
     grant: Option<&Grant>,
@@ -346,7 +380,12 @@ fn check_insert<'a>(
     let Some(table) = inserted_into(sql, tables) else {
         return Ok(());
     };
-    if sql.contains(" on conflict ") || sql.contains(" on duplicate key update ") {
+    // ...as `insert into` alone does: the others skip, replace or change the rows they conflict
+    // with, whichever tenant's they are...
+    if !sql.starts_with("insert into ")
+        || sql.contains(" on conflict ")
+        || sql.contains(" on duplicate key update ")
+    {
         return Err(unscoped(table));
     }
     // A create's insert reads its row back with `returning`, where the database can...
@@ -386,16 +425,30 @@ fn occurrences<'a>(sql: &'a str, name: &'a str) -> impl Iterator<Item = (&'a str
     })
 }
 
-/// Whether `sql` compares the table's tenant column, qualified with the table or not, with one of
-/// `operators`.
-fn compares(sql: &str, table: &ScopedTable, operators: &[&str]) -> bool {
-    occurrences(sql, table.column).any(|(before, after)| {
+/// What follows each mention of the table's tenant column in `sql`, unqualified or qualified with
+/// the table's name.
+fn tenant_column<'a>(sql: &'a str, table: &'a ScopedTable) -> impl Iterator<Item = &'a str> {
+    occurrences(sql, table.column).filter_map(|(before, after)| {
         let qualified = match before.strip_suffix('.') {
             Some(qualifier) => occurrences(qualifier, table.table).any(|(_, rest)| rest.is_empty()),
             None => true,
         };
-        let after = after.trim_start();
-        qualified && operators.iter().any(|operator| after.starts_with(operator))
+        qualified.then(|| after.trim_start())
+    })
+}
+
+/// Whether `condition` keeps the table to a tenant's rows: it compares the tenant column with a
+/// value, a list or a subquery, not with another column as a join does, or with `is not null`, as
+/// the opt-out does.
+fn scopes(condition: &str, table: &ScopedTable) -> bool {
+    tenant_column(condition, table).any(|after| {
+        let value = after.strip_prefix('=').map(str::trim_start);
+        value.is_some_and(|value| {
+            value.starts_with(['?', '$', '\'', '(', '-'])
+                || value.starts_with(|character: char| character.is_ascii_digit())
+        }) || ["in ", "in(", "is not null"]
+            .iter()
+            .any(|operator| after.starts_with(operator))
     })
 }
 
@@ -489,7 +542,7 @@ mod tests {
     };
 
     fn check(sql: &str) -> Result<(), Error> {
-        super::check(sql, None, Location::caller(), true, [&INVOICES])
+        super::check(sql, None, Location::caller(), true, [&INVOICES].into_iter())
     }
 
     #[test]
@@ -498,7 +551,8 @@ mod tests {
         let delete = "delete from `invoices` where `invoices`.`id` = ?";
         let find = "select * from `invoices` where `invoices`.`id` = ? limit 1";
         let here = Location::caller();
-        let granted = |sql, grant| super::check(sql, Some(&grant), here, false, [&INVOICES]);
+        let granted =
+            |sql, grant| super::check(sql, Some(&grant), here, false, [&INVOICES].into_iter());
 
         assert_eq!(granted(update, Grant::Update("invoices".into())), Ok(()));
         assert_eq!(granted(delete, Grant::Delete("invoices".into())), Ok(()));
@@ -522,7 +576,7 @@ mod tests {
             Some(&read_back()),
             Location::caller(),
             false,
-            [&INVOICES],
+            [&INVOICES].into_iter(),
         );
         assert!(elsewhere.is_err());
     }
@@ -674,6 +728,78 @@ mod tests {
         }
         let returning = r#"insert into "invoices" ("number", "organization_id") values ($1, $2) returning "id", "organization_id""#;
         assert_eq!(check(returning), Ok(()));
+    }
+
+    #[test]
+    fn each_query_of_a_union_needs_the_scope() {
+        // In parentheses on PostgreSQL and MySQL, from subqueries on SQLite...
+        for unscoped in [
+            r#"(select * from "invoices") union (select * from "invoices")"#,
+            "(select * from `invoices` where `invoices`.`organization_id` = ?) union (select * from `invoices`)",
+            "select * from (select * from `invoices` where `invoices`.`organization_id` = ?) union all select * from (select * from `invoices`)",
+        ] {
+            assert!(
+                matches!(check(unscoped), Err(Error::UnscopedQuery { .. })),
+                "{unscoped}"
+            );
+        }
+        assert_eq!(
+            check(
+                r#"(select * from "invoices" where "invoices"."organization_id" = $1) union (select * from "invoices" where "invoices"."organization_id" = $2)"#
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check("(select * from `users`) union (select * from `users`)"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn comparing_the_tenant_column_with_another_column_isnt_the_scope() {
+        let joined = "select * from `invoices` inner join `organizations` on `invoices`.`organization_id` = `organizations`.`id`";
+        assert!(matches!(check(joined), Err(Error::UnscopedQuery { .. })));
+        assert!(check("SELECT * FROM invoices WHERE organization_id = organization_id").is_err());
+        assert_eq!(
+            check(&format!("{joined} where `invoices`.`organization_id` = ?")),
+            Ok(())
+        );
+        for value in ["= 7", "= '7'", "= -1", "= (select 7)", "in (?, ?)", "in(1)"] {
+            assert_eq!(
+                check(&format!(
+                    "select * from invoices where organization_id {value}"
+                )),
+                Ok(()),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_insert_that_skips_or_replaces_conflicting_rows_is_refused() {
+        for insert in [
+            "insert ignore into `invoices` (`number`) values (?)",
+            "insert or ignore into `invoices` (`number`) values (?)",
+            "INSERT OR REPLACE INTO invoices (id, number) VALUES (1, 'x')",
+            "REPLACE INTO invoices (id, number) VALUES (1, 'x')",
+            "insert into public.invoices (id) values (1) on conflict (id) do nothing",
+        ] {
+            assert!(
+                matches!(check(insert), Err(Error::UnscopedQuery { .. })),
+                "{insert}"
+            );
+        }
+        assert_eq!(
+            inserted_into(
+                &normalize(r#"insert into "public"."invoices" ("id") values ($1)"#),
+                [&INVOICES]
+            )
+            .map(|table| table.table),
+            Some("invoices")
+        );
+        assert!(
+            inserted_into("insert into invoices_archive (id) values (1)", [&INVOICES]).is_none()
+        );
     }
 
     #[test]

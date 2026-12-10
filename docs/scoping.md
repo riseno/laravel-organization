@@ -15,13 +15,17 @@ The provider registers a `before_executing` callback on every connection, and
 `#[belongs_to_organization]` registers the model's table with it.
 
 - **Reads, updates and deletes**: before one of a scoped table runs, the guard checks that its
-  condition compares the tenant column. One that doesn't fails with `UnscopedQuery`, naming the
-  model and the fix, so `Invoice::all()`, `Invoice::find(id)`, `dana.invoices().get()`, a bulk
-  `update!` and plain route binding fail rather than return or change another organization's
-  rows.
+  condition compares the tenant column with a value, a list or a subquery. One that doesn't fails
+  with `UnscopedQuery`, naming the model and the fix, so `Invoice::all()`, `Invoice::find(id)`,
+  `dana.invoices().get()`, a bulk `update!` and plain route binding fail rather than return or
+  change another organization's rows.
+- **Unions and joins**: each query of a union needs the scope, and comparing the tenant column
+  with another column, as a join's condition `invoices.organization_id = organizations.id` does,
+  isn't the scope.
 - **A model's own update or delete** names only its key, so the guard lets it through only as the
-  statement right after the model's hooks checked its tenant. An update that sets the tenant
-  column is refused.
+  statement right after the model's hooks checked its tenant: the model's, and that the row with
+  its key is the current organization's, read in the database, so a model built by hand can't
+  name another's row. An update that sets the tenant column is refused.
 - **What the hooks checked is for that one statement.** The task's next statement uses it up,
   whatever it is, so a write that fails or is dropped before its statement leaves nothing for a
   later `find`, update or delete. Each task has its own: one spawned with `laravel::task::spawn`,
@@ -31,8 +35,8 @@ The provider registers a `before_executing` callback on every connection, and
 - **Inserts** pass as the statement right after the model's `creating` hook filled in and checked
   their tenant, as `create!`'s do; one that ran no hook is refused inside a tenant with
   `UnscopedInsert`.
-- **Upserts** of a scoped table, which would overwrite whichever row they conflict with, are
-  refused outside `without_organization_scope`.
+- **Upserts**, `insert_or_ignore` and `REPLACE` of a scoped table, which skip, overwrite or
+  delete whichever row they conflict with, are refused outside `without_organization_scope`.
 - **Each driver's SQL, and SQL written by hand**, read alike: the guard ignores case, quoting and
   spacing. On MySQL, which has no `returning`, `create!` reads the new row back by its key, which
   the guard allows only as the statement right after the insert succeeded, from the same call.
@@ -42,8 +46,13 @@ The provider registers a `before_executing` callback on every connection, and
 `tests/scoping.rs` and `tests/limits.rs` pin these down:
 
 - The guard reads the SQL, not the bound values: a hand-written
-  `filter(Invoice::organization_id.eq(other))` is an explicit choice it lets through, as is
-  `without_organization_scope`.
+  `filter(Invoice::organization_id.eq(other))` is an explicit choice it lets through, as are
+  `without_organization_scope`, the tenant scope OR'ed with another condition,
+  `filter(Invoice::tenant_scope() | Invoice::public.eq(true))`, and a tenant column `is_in` a
+  subquery of every organization.
+- A model's own update or delete reads the row by its key first, one query more, to check that
+  it's the current tenant's; with a database for each organization it doesn't, since every row
+  there is.
 - `invoice.refresh()`, `fresh()` and `update_values()` read by key alone, like `find`, so they fail
   on a scoped model: read it again with `Invoice::scoped().find(id)`.
 - A queued job that carries a scoped model fails, because the worker reloads it by key alone.

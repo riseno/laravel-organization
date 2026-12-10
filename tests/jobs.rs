@@ -255,3 +255,37 @@ async fn a_job_runs_in_the_project_it_was_dispatched_in(app: Application) {
         .unwrap();
     assert_eq!(written, ["Write"]);
 }
+
+/// Jobs dispatched by two `execute`s at once each run in their own organization.
+#[laravel::test(app = database_queue)]
+async fn jobs_dispatched_by_executes_at_once_run_in_their_own(app: Application) {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+
+    let dispatch = |organization: &Organization, number: &str| {
+        let (organization, number) = (organization.clone(), number.to_owned());
+        async move {
+            organization
+                .execute(|| async {
+                    laravel::task::sleep(std::time::Duration::from_millis(20)).await;
+                    CreateInvoice { number }.dispatch().await
+                })
+                .await
+                .unwrap();
+        }
+    };
+    tokio::join!(dispatch(&acme, "A-1"), dispatch(&globex, "G-1"));
+    work(&app).await;
+
+    let ours = acme
+        .execute(|| Invoice::scoped().pluck(Invoice::number))
+        .await
+        .unwrap();
+    assert_eq!(ours, ["A-1"]);
+    let theirs = globex
+        .execute(|| Invoice::scoped().pluck(Invoice::number))
+        .await
+        .unwrap();
+    assert_eq!(theirs, ["G-1"]);
+}

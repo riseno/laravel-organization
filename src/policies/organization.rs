@@ -153,15 +153,6 @@ impl OrganizationPolicy {
         organization: &Organization,
         member: &U,
     ) -> laravel::Result<bool> {
-        if user.__id() == member.__id() || member.owns(organization) {
-            return Ok(false);
-        }
-        let (Some(actor), Some(target)) = (
-            user.role_in(organization).await?,
-            member.role_in(organization).await?,
-        ) else {
-            return Ok(false);
-        };
-        Ok(actor.is_at_least(Role::Admin) && actor.is_at_least(target) && actor != target)
+        crate::tenancy::impersonation::allows(organization, user.__id(), member.__id()).await
     }
 }

@@ -90,11 +90,11 @@ impl Hooks for Project {
     }
 
     async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
-        hooks::updating(self, changes)
+        hooks::updating(self, changes).await
     }
 
     async fn deleting(&self) -> laravel::Result<()> {
-        hooks::deleting(self)?;
+        hooks::deleting(self).await?;
         central(|| {
             Membership::query()
                 .filter(Membership::level.eq(Self::LEVEL) & Membership::tenant_id.eq(self.id))
@@ -102,7 +102,7 @@ impl Hooks for Project {
         })
         .await?;
         // Again, last, for the delete...
-        hooks::deleting(self)
+        hooks::deleting(self).await
     }
 }
 
@@ -119,8 +119,8 @@ impl Project {
         current::project()
     }
 
-    /// Runs `work` with this project and its organization current, then puts back the ones
-    /// before, as [`Organization::execute`] does.
+    /// Runs `work` with this project and its organization current, for `work` alone, as
+    /// [`Organization::execute`] does.
     ///
     /// ```no_run
     /// use laravel_organization::prelude::*;
@@ -142,14 +142,10 @@ impl Project {
         work: impl FnOnce() -> F,
     ) -> laravel::Result<F::Output> {
         let organization = central(|| Organization::find_or_fail(self.organization_id)).await?;
-        let _restore = current::Restore::capture();
-        organization.make_current();
-        current::set_project(Some(self));
-        Ok(
-            crate::scoping::isolation::within(&organization, async { work().await })
-                .instrument(current::span(&organization, Some(self)))
-                .await,
-        )
+        let work = crate::scoping::isolation::within(&organization, async { work().await });
+        Ok(current::executing(&organization, Some(self), work)
+            .instrument(current::span(&organization, Some(self)))
+            .await)
     }
 
     /// Whether the project is trashed.

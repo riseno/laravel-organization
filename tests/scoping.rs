@@ -499,3 +499,87 @@ async fn validation_rules_that_read_a_scoped_table_are_refused() {
         "{refused}"
     );
 }
+
+/// A union reads each of its queries' rows, and a join's condition compares columns, not the
+/// tenant: neither scopes a query that forgot `scoped()`.
+#[laravel::test(app = common::create)]
+async fn a_union_or_a_join_doesnt_stand_in_for_the_scope() {
+    let World { acme, .. } = world().await;
+
+    acme.execute(|| async {
+        let unscoped = |result: laravel::Result<Vec<Invoice>>| {
+            let failure = result.expect_err("read every organization's invoices");
+            assert!(
+                matches!(error(&failure), Error::UnscopedQuery { .. }),
+                "{failure}"
+            );
+        };
+        unscoped(laravel::db::union([Invoice::query()]).get().await);
+        unscoped(
+            laravel::db::union([Invoice::scoped(), Invoice::query()])
+                .get()
+                .await,
+        );
+        unscoped(
+            Invoice::query()
+                .join(
+                    "organizations",
+                    Invoice::organization_id
+                        .expr()
+                        .eq(laravel::db::col("organizations.id")),
+                )
+                .get()
+                .await,
+        );
+
+        // A union of scoped queries, and a scoped query's join, still run...
+        let both = laravel::db::union([Invoice::scoped(), Invoice::scoped()])
+            .get()
+            .await
+            .unwrap();
+        assert_eq!(both.len(), 2);
+        let joined = Invoice::scoped()
+            .join(
+                "organizations",
+                Invoice::organization_id
+                    .expr()
+                    .eq(laravel::db::col("organizations.id")),
+            )
+            .get()
+            .await
+            .unwrap();
+        assert_eq!(joined.len(), 2);
+    })
+    .await;
+}
+
+/// A model built by hand, rather than read through `scoped()`, says it's Acme's whatever row its
+/// key is: its update and delete must still reach only Acme's rows.
+#[laravel::test(app = common::create)]
+async fn a_model_built_by_hand_cant_write_another_organizations_row() {
+    let World {
+        acme,
+        globex,
+        theirs,
+        ..
+    } = world().await;
+
+    acme.execute(|| async {
+        let ours = Invoice::scoped().first().await.unwrap().unwrap();
+        let mut forged = Invoice {
+            id: theirs.id,
+            ..ours.clone()
+        };
+        let _ = update!(forged { paid: true }).await;
+        let forged = Invoice {
+            id: theirs.id,
+            ..ours
+        };
+        let _ = forged.delete().await;
+    })
+    .await;
+
+    let untouched = globex.execute(|| Invoice::scoped().get()).await.unwrap();
+    assert_eq!(numbers(&untouched), ["G-1"]);
+    assert!(!untouched[0].paid);
+}

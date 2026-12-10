@@ -1,11 +1,13 @@
+use std::cell::{Cell, RefCell};
 use std::hash::{BuildHasher, RandomState};
 use std::ops::Deref;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use laravel::axum::extract::FromRequestParts;
 use laravel::axum::http::request::Parts;
 use laravel::context::{self, Context};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{Error, Organization, Project};
 
@@ -15,6 +17,8 @@ const GRANT: &str = "laravel_organization.grant";
 
 tokio::task_local! {
     static ACROSS_TENANTS: ();
+    /// What `execute` made current, for its own future alone.
+    static EXECUTING: RefCell<CurrentTenant>;
 }
 
 /// Runs `future` with every tenant's rows in reach: scoped models' queries and writes inside it
@@ -83,44 +87,165 @@ fn grant_key() -> String {
     format!("{GRANT}.{}.{}", *PROCESS, task.unwrap_or_default())
 }
 
-pub(crate) fn organization() -> Option<Organization> {
+/// The current organization and project as the context keeps them, hidden, with their keys for
+/// log lines. Jobs dispatched take them along.
+#[derive(Clone)]
+struct CurrentTenant {
+    organization: Option<Value>,
+    project: Option<Value>,
+}
+
+impl CurrentTenant {
+    fn of_context() -> Self {
+        Self {
+            organization: context::get_hidden(ORGANIZATION),
+            project: context::get_hidden(PROJECT),
+        }
+    }
+
+    fn put_in_context(&self) {
+        for (key, model, id) in [
+            (ORGANIZATION, &self.organization, "organization_id"),
+            (PROJECT, &self.project, "project_id"),
+        ] {
+            match model {
+                Some(model) => {
+                    context::add_hidden(key, model);
+                    context::add(id, &model["id"]);
+                }
+                None => {
+                    context::forget_hidden(key);
+                    context::forget(id);
+                }
+            }
+        }
+    }
+}
+
+/// The current tenant: `execute`'s, inside its work, else the context's.
+fn current() -> Option<CurrentTenant> {
     Context::current()?;
-    context::get_hidden(ORGANIZATION)
+    Some(
+        EXECUTING
+            .try_with(|tenant| tenant.borrow().clone())
+            .unwrap_or_else(|_| CurrentTenant::of_context()),
+    )
+}
+
+/// Changes the current tenant where [`current`] reads it, and the context, which a poll of
+/// `execute`'s work holds its tenant in.
+fn change(change: impl FnOnce(&mut CurrentTenant)) {
+    if Context::current().is_none() {
+        return;
+    }
+    if EXECUTING.try_with(|_| ()).is_ok() {
+        EXECUTING.with(|tenant| {
+            let mut tenant = tenant.borrow_mut();
+            change(&mut tenant);
+            tenant.put_in_context();
+        });
+    } else {
+        let mut tenant = CurrentTenant::of_context();
+        change(&mut tenant);
+        tenant.put_in_context();
+    }
+}
+
+pub(crate) fn organization() -> Option<Organization> {
+    serde_json::from_value(current()?.organization?).ok()
 }
 
 pub(crate) fn project() -> Option<Project> {
-    Context::current()?;
-    context::get_hidden(PROJECT)
+    serde_json::from_value(current()?.project?).ok()
 }
 
 /// Makes `organization` current, or none. A current project of another organization stops
 /// being current. Log lines carry `organization_id` and `project_id` while they're current.
 pub(crate) fn set_organization(organization: Option<&Organization>) {
-    match organization {
-        Some(organization) => {
-            context::add_hidden(ORGANIZATION, organization);
-            context::add("organization_id", organization.id);
-            if project().is_some_and(|project| project.organization_id != organization.id) {
-                set_project(None);
-            }
+    let value = organization.and_then(|organization| serde_json::to_value(organization).ok());
+    change(|tenant| {
+        let id = value
+            .as_ref()
+            .map(|organization| organization["id"].clone());
+        let project_of = |project: &Value| project["organization_id"].clone();
+        if value.is_none() || tenant.project.as_ref().map(project_of) != id {
+            tenant.project = None;
         }
-        None => {
-            context::forget_hidden(ORGANIZATION);
-            context::forget("organization_id");
-            set_project(None);
-        }
-    }
+        tenant.organization = value;
+    });
 }
 
 pub(crate) fn set_project(project: Option<&Project>) {
-    match project {
-        Some(project) => {
-            context::add_hidden(PROJECT, project);
-            context::add("project_id", project.id);
+    let value = project.and_then(|project| serde_json::to_value(project).ok());
+    change(|tenant| tenant.project = value);
+}
+
+/// Runs `work` with `organization` and `project` current for it alone, as `execute` does: its
+/// queries read them from a task-local, and each of its polls puts them in the context, for the
+/// jobs it dispatches and its log lines, then puts back what was there. So `execute`s at once,
+/// in one task or in several of one context, each see their own.
+pub(crate) async fn executing<F: Future>(
+    organization: &Organization,
+    project: Option<&Project>,
+    work: F,
+) -> F::Output {
+    let tenant = CurrentTenant {
+        organization: serde_json::to_value(organization).ok(),
+        project: project.and_then(|project| serde_json::to_value(project).ok()),
+    };
+    // Boxed, as `central`'s is, since it nests deep inside other futures...
+    let mut work = Box::pin(work);
+    let polls = std::future::poll_fn(|cx| {
+        if Context::current().is_none() {
+            return work.as_mut().poll(cx);
         }
-        None => {
-            context::forget_hidden(PROJECT);
-            context::forget("project_id");
+        let _polling = Polling::lock();
+        let outside = Outside(CurrentTenant::of_context());
+        EXECUTING.with(|tenant| tenant.borrow().put_in_context());
+        let polled = work.as_mut().poll(cx);
+        drop(outside);
+        polled
+    });
+    EXECUTING.scope(RefCell::new(tenant), polls).await
+}
+
+/// Puts the context's tenant back when dropped, after a poll of `execute`'s work, a panicking one
+/// too.
+struct Outside(CurrentTenant);
+
+impl Drop for Outside {
+    fn drop(&mut self) {
+        self.0.put_in_context();
+    }
+}
+
+// ponytail: one lock for every context's `execute` polls, so one task's swap of the context can't
+// interleave with another's of the same context; key it by context if requests' executes contend.
+static POLLING: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// Whether this thread holds `POLLING`, as an `execute` inside another's work does.
+    static HOLDS_POLLING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `POLLING` for one poll, unless this thread holds it already.
+struct Polling(Option<MutexGuard<'static, ()>>);
+
+impl Polling {
+    fn lock() -> Self {
+        if HOLDS_POLLING.get() {
+            return Self(None);
+        }
+        let guard = POLLING.lock().unwrap_or_else(PoisonError::into_inner);
+        HOLDS_POLLING.set(true);
+        Self(Some(guard))
+    }
+}
+
+impl Drop for Polling {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            HOLDS_POLLING.set(false);
         }
     }
 }
@@ -133,30 +258,6 @@ pub(crate) fn span(organization: &Organization, project: Option<&Project>) -> tr
         organization_id = organization.id,
         project_id = project.map(|project| project.id)
     )
-}
-
-/// Puts back the current organization and project when dropped, for `execute`.
-pub(crate) struct Restore {
-    organization: Option<Organization>,
-    project: Option<Project>,
-}
-
-impl Restore {
-    pub(crate) fn capture() -> Self {
-        Self {
-            organization: organization(),
-            project: project(),
-        }
-    }
-}
-
-impl Drop for Restore {
-    fn drop(&mut self) {
-        if Context::current().is_some() {
-            set_organization(self.organization.as_ref());
-            set_project(self.project.as_ref());
-        }
-    }
 }
 
 /// The current [`Organization`] or [`Project`], as a handler argument. The request fails with

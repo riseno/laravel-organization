@@ -228,3 +228,96 @@ async fn an_action_while_impersonating_names_the_impersonator(app: Application) 
     assert_eq!(removal.actor_id, Some(admin.id));
     assert_eq!(removal.details["impersonated_by"], taylor.id);
 }
+
+/// An admin of Acme signed in as Dana sees what Dana sees in Acme, and nothing of Dana's other
+/// organizations, where the admin has no say: by header, path or switch.
+#[laravel::test(app = common::create)]
+async fn an_impersonation_reaches_its_organization_only(app: Application) {
+    let World { admin, dana, .. } = world().await;
+    let sam = user("Sam").await;
+    let globex = organization("Globex", &sam).await;
+    globex.add_member(&dana, Role::Member).await.unwrap();
+
+    let started = app
+        .post(format!("/impersonate/{}", dana.id))
+        .header("x-organization", "acme")
+        .acting_as(&admin)
+        .await;
+    started.assert_ok();
+
+    app.get("/dashboard")
+        .with_cookies_from(&started)
+        .await
+        .assert_ok()
+        .assert_see("acme");
+    app.get("/dashboard")
+        .header("x-organization", "globex")
+        .with_cookies_from(&started)
+        .await
+        .assert_forbidden();
+    app.get("/globex/dashboard")
+        .with_cookies_from(&started)
+        .await
+        .assert_forbidden();
+    app.post("/organizations/globex/switch")
+        .with_cookies_from(&started)
+        .await
+        .assert_forbidden();
+}
+
+/// An impersonation lasts while the policy still allows it: an admin who is demoted or removed
+/// meanwhile loses it on their next request.
+#[laravel::test(app = common::create)]
+async fn an_impersonation_ends_with_the_admins_say(app: Application) {
+    let World {
+        admin, dana, acme, ..
+    } = world().await;
+
+    let started = app
+        .post(format!("/impersonate/{}", dana.id))
+        .header("x-organization", "acme")
+        .acting_as(&admin)
+        .await;
+    started.assert_ok();
+    acme.update_role(&admin, Role::Member).await.unwrap();
+
+    app.get("/dashboard")
+        .header("x-organization", "acme")
+        .with_cookies_from(&started)
+        .await
+        .assert_forbidden();
+}
+
+/// Signed in as Dana, the admin can't change Dana's account, which would let them sign in as
+/// Dana for good, everywhere: `ProtectFromImpersonation` closes those routes meanwhile.
+#[laravel::test(app = common::create)]
+async fn account_routes_are_closed_while_impersonating(app: Application) {
+    let World { admin, dana, .. } = world().await;
+
+    app.put("/user/password")
+        .acting_as(&dana)
+        .await
+        .assert_ok()
+        .assert_see("Dana");
+    let started = app
+        .post(format!("/impersonate/{}", dana.id))
+        .header("x-organization", "acme")
+        .acting_as(&admin)
+        .await;
+    started.assert_ok();
+    app.put("/user/password")
+        .with_cookies_from(&started)
+        .await
+        .assert_forbidden()
+        .assert_see("signed in as someone else");
+
+    let left = app
+        .post("/impersonation/leave")
+        .with_cookies_from(&started)
+        .await;
+    app.put("/user/password")
+        .with_cookies_from(&left)
+        .await
+        .assert_ok()
+        .assert_see("Alex");
+}

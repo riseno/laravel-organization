@@ -124,3 +124,51 @@ async fn upsert_of_a_scoped_table_needs_the_opt_out() {
         .await
         .unwrap();
 }
+
+/// `REPLACE` deletes the row it conflicts with, whichever organization's it is, as an upsert
+/// overwrites it, so it's refused the same way. PostgreSQL has no `REPLACE`; the guard refuses it
+/// before the database would.
+#[laravel::test(app = common::create)]
+async fn replace_into_a_scoped_table_is_refused_as_an_upsert_is() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+    let theirs = globex
+        .execute(|| create!(Invoice { number: "G-1" }))
+        .await
+        .unwrap();
+    let (id, organization_id) = (theirs.id, acme.id);
+
+    let replaced = acme
+        .execute(|| {
+            db::query!(
+                "REPLACE INTO invoices (id, organization_id, number, paid, created_at, updated_at) VALUES ({id}, {organization_id}, 'stolen', FALSE, 0, 0)"
+            )
+            .insert()
+        })
+        .await;
+    unscoped(replaced.map(drop));
+}
+
+/// A create that fails after its hooks, before its insert, leaves what they checked to the
+/// task's next statement. A hook-less insert of the same table as that statement is still
+/// refused where creates insert with `returning`; MySQL's don't, so there it gets through.
+#[laravel::test(app = common::create)]
+async fn an_insert_right_after_a_failed_create_gets_through_on_mysql_only() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+
+    let inserted = acme
+        .execute(|| async {
+            assert!(Invoice::create().paid(true).await.is_err());
+            Invoice::insert(row!([Invoice {
+                organization_id: globex.id,
+                number: "G-x"
+            }]))
+            .await
+        })
+        .await;
+    let mysql = common::database_url().starts_with("mysql:");
+    assert_eq!(inserted.is_ok(), mysql, "{inserted:?}");
+}

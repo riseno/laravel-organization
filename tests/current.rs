@@ -299,6 +299,38 @@ async fn inertia_pages_get_them_as_shared_props(app: Application) {
         .equals("project", serde_json::Value::Null);
 }
 
+/// The shared props name the organization and project, and leave their settings, which may hold
+/// what only admins should see, out of every member's browser.
+#[cfg(feature = "inertia")]
+#[laravel::test(app = common::create)]
+async fn inertia_props_leave_the_settings_out(app: Application) {
+    let World {
+        taylor, mut acme, ..
+    } = world().await;
+    acme.settings()
+        .set("billing.secret", "s3cret")
+        .await
+        .unwrap();
+    let mut website = create!(acme.projects() { name: "Website" }).await.unwrap();
+    website.settings().set("token", "t0ken").await.unwrap();
+
+    app.get("/page")
+        .header("x-organization", "acme")
+        .header("x-project", "website")
+        .header("x-inertia", "true")
+        .acting_as(&taylor)
+        .await
+        .assert_inertia()
+        .equals(
+            "organization",
+            json!({ "id": acme.id, "name": "Acme", "slug": "acme", "personal": false }),
+        )
+        .equals(
+            "project",
+            json!({ "id": website.id, "name": "Website", "slug": "website" }),
+        );
+}
+
 #[laravel::test(app = common::create)]
 async fn a_trashed_project_is_a_404(app: Application) {
     let World { taylor, acme, .. } = world().await;
@@ -321,4 +353,41 @@ async fn a_trashed_project_is_a_404(app: Application) {
         .acting_as(&taylor)
         .await
         .assert_ok();
+}
+
+/// A route that names its organization binds it, so another resolver can't make a different one
+/// current: otherwise a member of Acme, naming Acme by its subdomain or header, reaches Globex's
+/// page by its path, past the membership check.
+#[laravel::test(app = common::create)]
+async fn the_route_names_the_current_organization_or_none(app: Application) {
+    let taylor = user("Taylor").await;
+    let sam = user("Sam").await;
+    organization("Acme", &taylor).await;
+    organization("Globex", &sam).await;
+
+    app.get("/globex/settings")
+        .header("host", "acme.example.test")
+        .acting_as(&taylor)
+        .await
+        .assert_not_found();
+    app.get("/acme/settings")
+        .header("host", "acme.example.test")
+        .acting_as(&taylor)
+        .await
+        .assert_ok()
+        .assert_see("Acme");
+}
+
+#[laravel::test(app = header_first)]
+async fn the_header_cant_name_another_organization_than_the_route(app: Application) {
+    let taylor = user("Taylor").await;
+    let sam = user("Sam").await;
+    organization("Acme", &taylor).await;
+    organization("Globex", &sam).await;
+
+    app.get("/globex/settings")
+        .header("x-organization", "acme")
+        .acting_as(&taylor)
+        .await
+        .assert_not_found();
 }

@@ -155,13 +155,13 @@ impl Organization {
     /// # Ok(()) }
     /// ```
     ///
-    /// A task that `work` spawns with `laravel::task::spawn` shares the context, so it runs in
-    /// this organization while `execute` runs: await it inside `work`.
+    /// The organization is current for `work` alone: `execute`s at once, as `join_all` over
+    /// organizations runs them, each see their own, and so do the jobs they dispatch. A task that
+    /// `work` spawns with `laravel::task::spawn` doesn't run in it: call `execute` inside the task.
     pub async fn execute<F: IntoFuture>(&self, work: impl FnOnce() -> F) -> F::Output {
-        let _restore = current::Restore::capture();
-        self.make_current();
         // Built inside, so its queries resolve their connection there...
-        crate::scoping::isolation::within(self, async { work().await })
+        let work = crate::scoping::isolation::within(self, async { work().await });
+        current::executing(self, None, work)
             .instrument(current::span(self, None))
             .await
     }

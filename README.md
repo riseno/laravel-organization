@@ -258,11 +258,13 @@ acme.make_current();                       // and Organization::forget_current()
 ```
 
 - A name that matches nothing is a `404`, a guest is a `401`, and a user who isn't a member is a `403`.
+- A route with `{organization}` is for that organization alone: a request whose domain, subdomain or header names another is a `404`, so a handler that binds `organization: Organization` itself gets the one the membership check passed.
 - The route's `{project}` or the `X-Project` header names the current project, within the organization.
 - `Current<Organization>` fails closed, with `NoCurrentOrganization`.
-- Views get `organization` and `project`. With the `inertia` feature, so do Inertia pages, as shared props.
+- Views get `organization` and `project`. With the `inertia` feature, Inertia pages get what names them as shared props: the organization's `id`, `name`, `slug` and `personal`, and the project's `id`, `name` and `slug`, not their settings.
 - A job dispatched inside an organization or project runs inside it: they travel in the job's context.
-- A task spawned with `laravel::task::spawn` shares its context, so it runs in the current organization; one spawned inside `execute` sees `execute`'s organization while `execute` runs, so await it there. `without_organization_scope` doesn't carry into spawned tasks, nor into futures running beside it.
+- `execute`'s organization is current for its work alone: `execute`s at once, as `join_all` over organizations runs them, each see their own, and so do the jobs they dispatch and their log lines.
+- A task spawned with `laravel::task::spawn` shares the request's context, so it runs in the request's organization. One spawned inside `execute` doesn't run in `execute`'s: call `execute` inside the task. `without_organization_scope` doesn't carry into spawned tasks, nor into futures running beside it.
 
 ## Scoped models
 
@@ -290,13 +292,13 @@ update!(Invoice::scoped() { paid: true }).await?;
 
 - **Reads, updates and deletes** start from `Invoice::scoped()`, which keeps the current organization's rows. For a relation or an eager load, filter with `Invoice::tenant_scope()`: `dana.invoices().filter(Invoice::tenant_scope())`, or `User::invoices.query(|q| q.filter(Invoice::tenant_scope()))`.
 - **Creates** fill in the current organization. A create that names another one fails with `CrossTenantWrite`; outside any organization, as in a seeder, a create names its own.
-- **Inserts** that run no hooks, `Invoice::insert(rows)` and `db::table("invoices").insert(..)`, fail with `UnscopedInsert` inside an organization. Create many rows with `create!([Invoice { .. }, Invoice { .. }])`, which fills it in, or insert inside `without_organization_scope(..)`, naming each row's. Outside any organization, as in a seeder, an insert names its own.
-- **A model's own writes**, `update!(invoice { .. })` and `invoice.delete()`, check that the row is the current organization's.
+- **Inserts** that run no hooks, `Invoice::insert(rows)` and `db::table("invoices").insert(..)`, fail with `UnscopedInsert` inside an organization. Create many rows with `create!([Invoice { .. }, Invoice { .. }])`, which fills it in, or insert inside `without_organization_scope(..)`, naming each row's. Outside any organization, as in a seeder, an insert names its own. Upserts, `insert_or_ignore` and `REPLACE`, which skip or overwrite whichever row they conflict with, need `without_organization_scope` everywhere.
+- **A model's own writes**, `update!(invoice { .. })` and `invoice.delete()`, check that the model and the row with its key are the current organization's, so a model built by hand, or from input, can't name another organization's row.
 - **No current organization fails closed:** `Invoice::scoped()` and creates fail with `NoCurrentOrganization` instead of reading or writing every row.
 - **Crossing organizations is explicit:** `Invoice::without_organization_scope()` reads every organization's rows, and `without_organization_scope(async { .. })` lets the code inside read and write across them.
 - **Route binding:** take `Scoped(invoice): Scoped<Invoice>` rather than `invoice: Invoice`. It finds the row by key within the organization, so another organization's key is a `404`.
 - **Project models** do the same with the current project, and `Task::without_project_scope()` reads every project's rows in the current organization.
-- **Hooks of your own:** a model with `#[model(hooks)]` calls `laravel_organization::hooks::{creating, updating, deleting}` from them, last: what they check lets through only the write right after them.
+- **Hooks of your own:** a model with `#[model(hooks)]` calls `laravel_organization::hooks::{creating, updating, deleting}` from them, last, awaiting `updating` and `deleting`: what they check lets through only the write right after them.
 
 **Validation.** The framework's `unique` and `exists` rules take the model's `tenant_scope()` as their filter, so an invoice number has to be unique in its organization only, and a customer has to be one of the organization's:
 
@@ -413,6 +415,7 @@ plan.authorize("invoices", count + 1)?;       // Err(PlanLimitReached) past `max
 - The package checks `seats` when a member joins, by invitation, link, `add_member` or `join`, and `projects` when a project is created or restored, counting those not trashed.
 - Past a limit, it fails with `PlanLimitReached` (`SeatLimitReached` for seats), a `403` that names the plan and the limit.
 - With no plans, every organization is on `Plan::unlimited()`.
+- The `plan` setting sits beside the organization's other settings: if your app lets its admins change settings, they could pick their own plan, so keep plans in a `PlanProvider` of your own, as below.
 
 Plans that live elsewhere, such as in your billing tables, come from a `PlanProvider` of your own:
 
@@ -570,10 +573,16 @@ pub async fn impersonate(
 
 // routes/web.rs: the banner's form posts here, and it signs the admin back in
 route.post("/impersonation/leave", leave_impersonation::<User>);
+
+// The member's own account stays closed to the admin meanwhile
+route.middleware((Authenticate, ProtectFromImpersonation)).group(|route| {
+    route.put("/user/password", update_password);
+});
 ```
 
 - `impersonate` checks `OrganizationPolicy::impersonate` itself, so a route can't forget to: an admin, or the owner, may impersonate a member whose role is below theirs, never the owner, themselves, or someone outside the organization.
-- The organization becomes the session's. One impersonation at a time: starting another fails with `AlreadyImpersonating`.
+- The organization becomes the session's, and the only one the impersonation reaches: the member's other organizations, by header, path, `switch_to` or broadcast channel, refuse it with `CannotImpersonate`, and so does every request once the admin may no longer impersonate the member, as when they're demoted. One impersonation at a time: starting another fails with `AlreadyImpersonating`.
+- Put `ProtectFromImpersonation` on the member's account routes, such as their password, email address, two-factor settings and API tokens: while an admin is signed in as them, those are a `403`, or the admin could take the account over.
 - While it lasts, views get `impersonation`, and Inertia pages too with the `inertia` feature, and `laravel_organization::impersonation()` returns it: who the admin is, whom they're signed in as, and where.
 - Put the banner in your layout with `{% include "organization::impersonation" %}`, or your own at `resources/views/vendor/organization/impersonation.html`.
 

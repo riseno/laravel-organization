@@ -33,16 +33,21 @@ pub(crate) const SESSION_KEY: &str = "organization_id";
 /// }
 /// ```
 ///
-/// Views get the organization and project as `organization` and `project`, and so do Inertia
-/// pages, as shared props, with the `inertia` feature.
+/// A route with `{organization}` is for that organization alone, whichever resolver named it, and
+/// an impersonation reaches only its own organization.
+///
+/// Views get the organization and project as `organization` and `project`. With the `inertia`
+/// feature, Inertia pages get what names them as shared props: their `id`, `name` and `slug`, and
+/// the organization's `personal`.
 ///
 /// # Errors
 ///
 /// [`OrganizationNotFound`](Error::OrganizationNotFound) or
-/// [`ProjectNotFound`](Error::ProjectNotFound), a `404`, for a name that matches nothing,
-/// [`Unauthenticated`](Error::Unauthenticated) for a guest,
-/// [`NotAMember`](Error::NotAMember) for a user who isn't a member, and
-/// [`Suspended`](Error::Suspended), a `403` page that says so, for a suspended organization.
+/// [`ProjectNotFound`](Error::ProjectNotFound), a `404`, for a name that matches nothing or a
+/// route that names another organization, [`Unauthenticated`](Error::Unauthenticated) for a
+/// guest, [`NotAMember`](Error::NotAMember) for a user who isn't a member,
+/// [`CannotImpersonate`](Error::CannotImpersonate) for an impersonation of another organization's,
+/// and [`Suspended`](Error::Suspended), a `403` page that says so, for a suspended organization.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IdentifyOrganization;
 
@@ -56,12 +61,19 @@ impl Middleware for IdentifyOrganization {
 
         crate::models::audit::remember_request(Some(user), request.ip().to_string());
         let organization = find(&request, &config, user).await?;
+        // A route that names its organization is for that one, whichever resolver decided...
+        if let Some(slug) = request.route("organization")
+            && slug != organization.slug
+        {
+            return Err(Error::OrganizationNotFound(slug.to_owned()).into());
+        }
         if membership::role_of(&organization, user).await?.is_none() {
             return Err(Error::NotAMember {
                 organization: organization.name,
             }
             .into());
         }
+        crate::tenancy::impersonation::check_reach(&organization).await?;
         if organization.suspended() {
             return Err(Error::Suspended {
                 organization: organization.name,
@@ -102,18 +114,21 @@ impl Middleware for IdentifyOrganization {
     }
 }
 
-/// Shares the organization and project with the page, on routes with Inertia's middleware.
+/// Shares the organization and project with the page, on routes with Inertia's middleware: what
+/// names them, not their settings, which every member's browser would get.
 #[cfg(feature = "inertia")]
 fn share_props(organization: &Organization, project: Option<&Project>) {
-    let props = [
-        ("organization", serde_json::to_value(organization)),
-        ("project", serde_json::to_value(project)),
-    ];
-    for (key, value) in props {
-        if let Ok(value) = value {
-            let _ = laravel::inertia::share(key, value);
-        }
-    }
+    let organization = serde_json::json!({
+        "id": organization.id,
+        "name": organization.name,
+        "slug": organization.slug,
+        "personal": organization.personal,
+    });
+    let project = project.map_or(serde_json::Value::Null, |project| {
+        serde_json::json!({ "id": project.id, "name": project.name, "slug": project.slug })
+    });
+    let _ = laravel::inertia::share("organization", organization);
+    let _ = laravel::inertia::share("project", project);
 }
 
 /// The organization the first resolver that names one names.

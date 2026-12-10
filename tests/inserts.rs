@@ -139,3 +139,39 @@ async fn a_project_models_insert_is_refused_inside_a_project() {
         .unwrap();
     assert_eq!(created.project_id, website.id);
 }
+
+/// `insert_or_ignore` runs no hooks either, and writes `insert ignore` on MySQL and
+/// `insert or ignore` on SQLite: it's refused as an upsert is, on every database.
+#[laravel::test(app = common::create)]
+async fn an_insert_or_ignore_is_refused_as_an_upsert_is() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+
+    let planted = acme
+        .execute(|| {
+            db::table("invoices").insert_or_ignore(values! {
+                organization_id: globex.id,
+                number: "G-1",
+                paid: false,
+            })
+        })
+        .await;
+    assert!(
+        matches!(
+            error(&planted.unwrap_err()),
+            Error::UnscopedQuery {
+                model: "Invoice",
+                ..
+            }
+        ),
+        "planted a row in Globex"
+    );
+    without_organization_scope(db::table("invoices").insert_or_ignore(values! {
+        organization_id: globex.id,
+        number: "G-1",
+        paid: false,
+    }))
+    .await
+    .unwrap();
+}

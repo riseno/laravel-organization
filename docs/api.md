@@ -26,7 +26,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.projects()`, `.invitations()` | Relation queries |
 | | `Organization::current() -> Option<Organization>` | The current organization |
 | | `.make_current()`, `Organization::forget_current()` | Set or clear it |
-| | `.execute(\|\| work).await -> output` | Run `work` as this organization, then restore the previous |
+| | `.execute(\|\| work).await -> output` | Run `work` as this organization, for `work` alone: `execute`s at once each see their own; a task `work` spawns doesn't |
 | | `.trash()`, `.restore()`, `.trashed() -> bool` | Soft deletes, purged after `ORGANIZATION_PURGE_AFTER_DAYS`; `delete()` removes for good |
 | | `.suspend()`, `.unsuspend()`, `.suspended() -> bool` | `IdentifyOrganization` refuses a suspended organization with a `403` page |
 | | `.purge()` | Delete it with its memberships, invitations, projects and every scoped model's rows |
@@ -120,7 +120,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 
 | Item | Signature | Does |
 | --- | --- | --- |
-| `IdentifyOrganization` | middleware | Resolves the organization (and the project from `{project}` or `X-Project`), checks membership, makes them current, shares them with views and Inertia |
+| `IdentifyOrganization` | middleware | Resolves the organization (and the project from `{project}` or `X-Project`), checks membership, makes them current, shares them with views and Inertia (`id`, `name`, `slug`, and the organization's `personal`). A route's `{organization}` must name the one resolved, and an impersonation reaches only its own |
 | `Current<T>` | extractor for `Organization` and `Project` | The current one, or `NoCurrentOrganization` / `NoCurrentProject` |
 | `without_organization_scope(future).await` | fn | Run `future` with the tenant checks off |
 
@@ -135,7 +135,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `M::without_organization_scope() -> Builder<M>` | Every tenant's rows |
 | `BelongsToProject` | `M::without_project_scope() -> Builder<M>` | Every project's rows in the current organization |
 | `Scoped<M>` | extractor | Route model binding within the current tenant; another tenant's key is a `404` |
-| `hooks::creating`, `hooks::updating`, `hooks::deleting` | fns | The tenant checks, for a model with `#[model(hooks)]` of its own |
+| `hooks::creating`, `async hooks::updating`, `async hooks::deleting` | fns | The tenant checks, for a model with `#[model(hooks)]` of its own; `updating` and `deleting` read the row by its key within the tenant |
 | `OrganizationRules` | `Rule::unique_in_organization(M::column) -> Unique` | The framework's `unique`, within the current tenant; `ignore`, `filter` and `message` work on it |
 | | `Rule::exists_in_organization(M::column) -> Exists` | The framework's `exists`, within the current tenant |
 | | `#[validate(unique(M::column, filter = M::tenant_scope()))]` | The same, in an attribute; `exists` too |
@@ -171,6 +171,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `auth.leave_impersonation()` | Sign the admin back in |
 | `leave_impersonation::<U>` | handler | Leaves and redirects to `/`; route it at `POST /impersonation/leave` |
 | `impersonation()` | `-> Option<Impersonation>` | The session's impersonation |
+| `ProtectFromImpersonation` | middleware | A `403` while impersonating, for the member's account routes, as their password |
 | `Impersonation` | `impersonator_id, user_id, user, organization_id, organization` | Views and Inertia pages get it as `impersonation` |
 | `organization::impersonation` | view | The banner, with a form that leaves |
 | `Audit` | `#[model]`, central: `id, organization_id, action, actor_id, target_id, details, ip, created_at` | The `organization_audit` table; `organization.audit()` queries it |
@@ -220,10 +221,10 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | Variant | Status | When |
 | --- | --- | --- |
 | `NoCurrentOrganization`, `NoCurrentProject` | 500 | Scoped code ran with no tenant current |
-| `UnscopedQuery { model, table, column, level }` | 500 | A query of a scoped table without its tenant column |
+| `UnscopedQuery { model, table, column, level }` | 500 | A query of a scoped table without its tenant column, or an upsert, `insert_or_ignore` or `REPLACE` of one |
 | `UnscopedInsert { model, table, column, level }` | 500 | An insert of a scoped table that ran no hooks, such as `Invoice::insert`, inside a tenant |
 | `CrossTenantWrite { model, level }` | 403 | A write to another tenant's row, or moving a row |
-| `OrganizationNotFound(name)`, `ProjectNotFound(name)` | 404 | The request names nothing that exists |
+| `OrganizationNotFound(name)`, `ProjectNotFound(name)` | 404 | The request names nothing that exists, or its route names another organization than its host or header |
 | `NoOrganizationNamed` | 404 | No resolver found a name |
 | `Unauthenticated` | 401 | A guest on an organization's route |
 | `NotAMember { organization }` | 403 | Not a member |
@@ -244,7 +245,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `NoEmail(type)` | 500 | The user type has no `email` for an email invitation |
 | `NoSession` | 500 | `switch_to` on a route without a session |
 | `InvalidSetting { key, reason }` | 500 | A setting that doesn't decode as the type asked for |
-| `CannotImpersonate { organization }` | 403 | The policy doesn't let the user impersonate the member |
+| `CannotImpersonate { organization }` | 403 | The policy doesn't let the user impersonate the member, or an impersonation reaches another organization |
 | `InvalidDomain { domain }` | 422 | Not a host name, such as a URL |
 | `DomainNotFound { domain, organization }` | 404 | The organization hasn't added the domain |
 | `DomainTaken { domain }` | 409 | Another organization has the domain verified |
@@ -253,3 +254,4 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `CannotJoin { organization }` | 403 | The organization doesn't take the address's domain |
 | `NotScoped { table }` | 500 | `rls::enable` of a table no scoped model has |
 | `AlreadyImpersonating`, `NotImpersonating` | 409 | Impersonating twice, or leaving without one |
+| `ProtectedFromImpersonation` | 403 | A route behind `ProtectFromImpersonation` while impersonating |

@@ -217,3 +217,34 @@ async fn a_requests_log_context_has_its_organization(app: Application) {
         .assert_ok()
         .assert_json_path("organization_id", acme.id);
 }
+
+/// Signed in as Dana by an admin of Acme, the admin can't subscribe to Dana's other
+/// organizations' channels.
+#[laravel::test(app = with_reverb)]
+async fn an_impersonation_subscribes_to_its_organizations_channels_only(app: Application) {
+    let taylor = user("Taylor").await;
+    let dana = user("Dana").await;
+    let sam = user("Sam").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &sam).await;
+    acme.add_member(&dana, Role::Member).await.unwrap();
+    globex.add_member(&dana, Role::Member).await.unwrap();
+
+    let started = app
+        .post(format!("/impersonate/{}", dana.id))
+        .header("x-organization", "acme")
+        .acting_as(&taylor)
+        .await;
+    started.assert_ok();
+    let subscribe = |channel: &str| {
+        app.post("/broadcasting/auth")
+            .with_cookies_from(&started)
+            .json(json!({ "socket_id": "1234.5678", "channel_name": channel }))
+    };
+    subscribe("private-organizations.acme.invoices")
+        .await
+        .assert_ok();
+    subscribe("private-organizations.globex.invoices")
+        .await
+        .assert_forbidden();
+}
