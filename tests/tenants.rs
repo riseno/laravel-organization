@@ -170,8 +170,8 @@ async fn restoring_and_trashing_projects_dispatch_events() {
 }
 
 /// A slug goes in URLs, subdomains, headers, channel names and file paths, so one given by hand,
-/// at a create or a rename, is lowercase letters, digits and dashes; one made from a name keeps
-/// only those.
+/// at a create or a rename, is lowercase letters, digits and dashes; one made from a name is
+/// transliterated to ASCII, then keeps only those.
 #[laravel::test(app = common::create)]
 async fn a_slug_is_lowercase_letters_digits_and_dashes() {
     let taylor = user("Taylor").await;
@@ -217,7 +217,15 @@ async fn a_slug_is_lowercase_letters_digits_and_dashes() {
     invalid(update!(website { slug: "Web Site" }).await, "Web Site");
     update!(website { slug: "web-site" }).await.unwrap();
 
-    let named = organization("Café Noir: the 2nd!", &taylor).await;
-    assert_eq!(named.slug, "caf-noir-the-2nd");
-    assert_eq!(organization("東京", &taylor).await.slug, "organization");
+    // Made from a name, it's transliterated to ASCII first, as Laravel's `Str::slug` does...
+    for (name, slug) in [
+        ("Café Noir: the 2nd!", "cafe-noir-the-2nd"),
+        ("Großbäckerei Müller", "grossbackerei-muller"),
+        ("北京烤鸭", "bei-jing-kao-ya"),
+        ("!!!", "organization"),
+    ] {
+        assert_eq!(organization(name, &taylor).await.slug, slug, "{name}");
+    }
+    let project = create!(acme.projects() { name: "Café" }).await.unwrap();
+    assert_eq!(project.slug, "cafe");
 }

@@ -34,6 +34,9 @@ async-trait = "0.1"
 # The rest are already in laravel-rust's dependency tree. `inventory` collects the scoped models,
 # and `tokio`'s task-local marks the code inside `without_organization_scope`.
 futures-util = "0.3"
+# Slugs made from names are transliterated to ASCII, as Laravel's `Str::slug` does: `Café` to
+# `cafe`, `北京` to `bei-jing`. laravel-rust's `slug()` keeps the letters as they are.
+deunicode = "1.6"
 # An invitation's token is kept as its SHA-256, and compared in constant time.
 hex = "0.4"
 # Custom domains are verified by a TXT record, which the `Dns` trait looks up through it.

@@ -107,7 +107,7 @@ assert_eq!(website.owner_id, user.id); // the organization's owner unless the cr
 
 - Each has a name, a slug made from the name, an owner, `settings` (a JSON object), soft deletes and timestamps.
 - A slug is unique: among organizations for an organization, within its organization for a project. A taken one gets `-2`, `-3` and so on.
-- A slug is lowercase letters, digits and dashes, since it goes in URLs, subdomains, headers and file names: one made from the name keeps only those (`organization` when none are left), and one you give, at a create or a rename, fails with `InvalidSlug` otherwise.
+- A slug is lowercase letters, digits and dashes, since it goes in URLs, subdomains, headers and file names. One made from the name is transliterated to ASCII first, as Laravel's `Str::slug` does, so "Café Noir" is `cafe-noir`, "Großbäckerei Müller" `grossbackerei-muller` and "北京烤鸭" `bei-jing-kao-ya`, and is `organization` when nothing is left. One you give, at a create or a rename, fails with `InvalidSlug` unless it's those already.
 - Route model binding finds both by slug, as in `/{organization}/projects/{project}`.
 - Trashing, suspending, purging and exporting are under [Lifecycle](#lifecycle).
 

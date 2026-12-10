@@ -373,22 +373,24 @@ pub(crate) fn check_slug(slug: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// `name` as a slug that no row `taken` finds has, with `-2`, `-3`... added while one does. Only
-/// its ASCII letters and digits are kept, so it passes [`check_slug`].
+/// `name` as a slug that no row `taken` finds has, with `-2`, `-3`... added while one does. It's
+/// transliterated to ASCII first, as Laravel's `Str::slug` does, so "Café" is `cafe` and "北京"
+/// `bei-jing`, then keeps what passes [`check_slug`].
 pub(crate) async fn unique_slug<M: laravel::model::Model>(
     name: &str,
     taken: impl Fn(&str) -> laravel::db::Builder<M>,
 ) -> laravel::Result<String> {
-    let ascii: String = name
+    let base: String = deunicode::deunicode_with_tofu(name, "")
         .slug()
         .chars()
-        .filter(|character| character.is_ascii_alphanumeric() || *character == '-')
+        .filter(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || *character == '-'
+        })
         .collect();
-    // What's left out can leave dashes side by side, or at either end...
-    let words: Vec<&str> = ascii.split('-').filter(|word| !word.is_empty()).collect();
-    let base = match words.join("-") {
-        slug if slug.is_empty() => "organization".to_owned(),
-        slug => slug,
+    let base = if base.is_empty() {
+        "organization".to_owned()
+    } else {
+        base
     };
     let mut slug = base.clone();
     let mut number = 1;

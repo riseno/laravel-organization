@@ -22,7 +22,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 
 | Item | Signature | Does |
 | --- | --- | --- |
-| `Organization` | `#[model]`: `id, owner_id, name, slug, personal, settings, deleted_at, suspended_at, created_at, updated_at` | Created with `create!(Organization { name, owner_id })`; slug from the name, unique, lowercase letters, digits and dashes; route key `slug` |
+| `Organization` | `#[model]`: `id, owner_id, name, slug, personal, settings, deleted_at, suspended_at, created_at, updated_at` | Created with `create!(Organization { name, owner_id })`; slug from the name, transliterated to ASCII, unique, lowercase letters, digits and dashes; route key `slug` |
 | | `.projects()`, `.invitations()` | Relation queries |
 | | `Organization::current() -> Option<Organization>` | The current organization |
 | | `.make_current()`, `Organization::forget_current()` | Set or clear it |
