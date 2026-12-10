@@ -3,18 +3,112 @@
 
 mod common;
 
+use std::pin::pin;
 use std::time::Duration;
 
-use common::{Invoice, error, organization, user};
+use common::{Invoice, error, organization, refused, user};
+use futures_util::{FutureExt, poll};
 use laravel::event;
-use laravel::model::create;
+use laravel::model::{Draft, Hooks, create, model, update};
 use laravel::testing::prelude::*;
+use laravel::time::Timestamp;
 use laravel_organization::prelude::*;
-use laravel_organization::{Error, MemberJoined, OrganizationServiceProvider, Plan};
+use laravel_organization::{Error, MemberJoined, OrganizationServiceProvider, Plan, hooks};
 use serde_json::json;
 
 async fn pause() {
     laravel::task::sleep(Duration::from_millis(20)).await;
+}
+
+/// A receipt, whose own `creating` hook waits after the package's has checked it, so other work
+/// runs, or the create is dropped, between that check and the insert.
+#[belongs_to_organization]
+#[model(hooks)]
+pub struct Receipt {
+    pub id: i64,
+    pub organization_id: i64,
+    pub number: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl Hooks for Receipt {
+    async fn creating(receipt: &mut Draft<Self>) -> laravel::Result<()> {
+        hooks::creating(receipt)?;
+        pause().await;
+        Ok(())
+    }
+}
+
+/// Acme, and Globex's receipt's key.
+async fn acme_and_theirs() -> (Organization, i64) {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+    let theirs = globex
+        .execute(|| create!(Receipt { number: "G-1" }))
+        .await
+        .unwrap();
+    (acme, theirs.id)
+}
+
+#[laravel::test(app = common::create)]
+async fn a_create_dropped_after_its_hooks_leaves_their_check_to_no_query() {
+    let (acme, id) = acme_and_theirs().await;
+
+    acme.execute(|| async {
+        let dropped = || {
+            let create = create!(Receipt { number: "A-1" }).into_future();
+            assert!(create.now_or_never().is_none(), "it waits in its hook");
+        };
+        dropped();
+        refused(Receipt::find(id).await.map(drop));
+        dropped();
+        refused(
+            update!(Receipt::query().filter(Receipt::id.eq(id)) { number: "G-x" })
+                .await
+                .map(drop),
+        );
+        dropped();
+        refused(
+            Receipt::query()
+                .filter(Receipt::id.eq(id))
+                .delete()
+                .await
+                .map(drop),
+        );
+    })
+    .await;
+}
+
+/// Tasks that share a context, as `laravel::task::spawn`'s do, each have their own: one can't use
+/// what another's hooks checked, nor use it up.
+#[laravel::test(app = common::create)]
+async fn one_tasks_checked_write_is_never_anothers() {
+    let (acme, id) = acme_and_theirs().await;
+
+    acme.execute(|| async {
+        let mut create = pin!(create!(Receipt { number: "A-1" }).into_future());
+        assert!(poll!(create.as_mut()).is_pending(), "it waits in its hook");
+        let probes = laravel::task::spawn(async move {
+            [
+                Receipt::find(id).await.map(drop),
+                update!(Receipt::query().filter(Receipt::id.eq(id)) { number: "G-x" })
+                    .await
+                    .map(drop),
+                Receipt::query()
+                    .filter(Receipt::id.eq(id))
+                    .delete()
+                    .await
+                    .map(drop),
+            ]
+        })
+        .await
+        .unwrap();
+        probes.into_iter().for_each(refused);
+        assert_eq!(create.await.unwrap().organization_id, acme.id);
+    })
+    .await;
 }
 
 #[laravel::test(app = common::create)]

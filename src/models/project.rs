@@ -85,7 +85,8 @@ impl Hooks for Project {
             .await?;
             project.set(Self::slug, slug);
         }
-        Ok(())
+        // Again, last: what it checks lets through only the statement right after it, the insert...
+        hooks::creating(project)
     }
 
     async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
@@ -100,7 +101,8 @@ impl Hooks for Project {
                 .delete()
         })
         .await?;
-        Ok(())
+        // Again, last, for the delete...
+        hooks::deleting(self)
     }
 }
 

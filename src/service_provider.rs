@@ -336,6 +336,7 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
             .map_err(|message| laravel::abort_with(500, message))?;
         if self.isolation.scopes_rows() {
             db::manager().before_executing(scope::guard);
+            db::manager().listen(scope::inserted);
         }
         Ok(())
     }

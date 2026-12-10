@@ -1,17 +1,19 @@
 use std::collections::HashMap;
 use std::ops::Deref;
+use std::panic::Location;
 
 use futures_util::future::BoxFuture;
 
 use laravel::axum::extract::FromRequestParts;
 use laravel::axum::http::request::Parts;
-use laravel::db::{Builder, Condition, QueryInfo, col};
+use laravel::db::{Builder, Condition, Driver, QueryInfo, col};
 use laravel::model::{Column, Model, ModelNotFound};
 use laravel::routing::Params;
 use laravel::routing::RouteModel;
 use serde::Serialize;
 
-use crate::{Error, OrganizationConfig, Project, http::current};
+use crate::http::current::{self, Grant};
+use crate::{Error, OrganizationConfig, Project};
 
 /// The level whose rows a scoped model's rows belong to.
 #[doc(hidden)]
@@ -214,17 +216,50 @@ inventory::collect!(ScopedTable);
 
 /// Fails a query that reads or changes a scoped model's table without its tenant column.
 pub(crate) fn guard(query: &QueryInfo) -> laravel::Result<()> {
+    // Every statement uses up what its task's hooks checked, inside the opt-out too...
+    let grant = current::take_grant();
     if current::across_tenants() {
         return Ok(());
     }
-    Ok(check(&query.sql, inventory::iter::<ScopedTable>)?)
+    Ok(check(
+        &query.sql,
+        grant.as_ref(),
+        query.location,
+        returns_rows(query.driver),
+        inventory::iter::<ScopedTable>,
+    )?)
 }
 
-fn check<'a>(sql: &str, tables: impl IntoIterator<Item = &'a ScopedTable>) -> Result<(), Error> {
+/// After a create's insert on MySQL, which has no `returning`, lets its read of the new row
+/// through, the next statement, by key from the same call site.
+pub(crate) fn inserted(query: &QueryInfo) {
+    if returns_rows(query.driver) {
+        return;
+    }
+    let sql = normalize(&query.sql);
+    if let Some(table) = inserted_into(&sql, inventory::iter::<ScopedTable>) {
+        let at = query.location.to_string();
+        current::grant(&Grant::ReadBack(table.table.to_owned(), at));
+    }
+}
+
+/// Whether a create's insert reads its row back with `returning`, as on every database but
+/// MySQL, the same as laravel-rust's `Driver::returns_inserted_rows`.
+fn returns_rows(driver: Driver) -> bool {
+    !matches!(driver, Driver::MySql)
+}
+
+fn check<'a>(
+    sql: &str,
+    grant: Option<&Grant>,
+    at: &Location<'_>,
+    returning: bool,
+    tables: impl IntoIterator<Item = &'a ScopedTable>,
+) -> Result<(), Error> {
     let sql = normalize(sql);
     let statement = sql.split(' ').next().unwrap_or_default();
     if statement == "insert" {
-        return check_insert(&sql, tables);
+        return check_insert(&sql, grant, returning, tables);
     }
     let writes = matches!(statement, "update" | "delete");
     if !writes && !matches!(statement, "select" | "with") {
@@ -253,7 +288,8 @@ fn check<'a>(sql: &str, tables: impl IntoIterator<Item = &'a ScopedTable>) -> Re
         // A model's own update or delete, and MySQL's read of a row it just inserted, name only
         // the row's key, right after the model's hooks checked its tenant...
         if compares(condition, table, &["=", "in ", "in(", "is not null"])
-            || (by_key(&sql, table) && current::take_checked_write(table.table))
+            || (by_key(&sql, table)
+                && grant.is_some_and(|grant| allows(grant, statement, table, at)))
         {
             continue;
         }
@@ -272,31 +308,50 @@ fn normalize(sql: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Whether `grant` lets `statement`, by key alone, through for `table`, from `at`.
+fn allows(grant: &Grant, statement: &str, table: &ScopedTable, at: &Location<'_>) -> bool {
+    match (grant, statement) {
+        (Grant::Update(granted), "update") | (Grant::Delete(granted), "delete") => {
+            granted == table.table
+        }
+        (Grant::ReadBack(granted, from), "select") => {
+            granted == table.table && *from == at.to_string()
+        }
+        _ => false,
+    }
+}
+
+/// The scoped table that an insert's SQL, normalized, inserts into.
+fn inserted_into<'a>(
+    sql: &str,
+    tables: impl IntoIterator<Item = &'a ScopedTable>,
+) -> Option<&'a ScopedTable> {
+    let target = sql.strip_prefix("insert into ")?;
+    tables.into_iter().find(|table| {
+        target
+            .strip_prefix(table.table)
+            .is_some_and(|rest| !rest.starts_with(is_name))
+    })
+}
+
 /// An insert gets its tenant from the model's `creating` hook, so one that no hook checked, such
 /// as `Invoice::insert`, is refused while a tenant is current: the guard sees placeholders, not the
 /// tenant they bind. An upsert would also change the rows it conflicts with, of any tenant.
 fn check_insert<'a>(
     sql: &str,
+    grant: Option<&Grant>,
+    returning: bool,
     tables: impl IntoIterator<Item = &'a ScopedTable>,
 ) -> Result<(), Error> {
-    let target = sql.strip_prefix("insert into ").unwrap_or_default();
-    let Some(table) = tables.into_iter().find(|table| {
-        target
-            .strip_prefix(table.table)
-            .is_some_and(|rest| !rest.starts_with(is_name))
-    }) else {
+    let Some(table) = inserted_into(sql, tables) else {
         return Ok(());
     };
     if sql.contains(" on conflict ") || sql.contains(" on duplicate key update ") {
         return Err(unscoped(table));
     }
-    // An insert that reads the row back itself uses up the hooks' check; MySQL's reads it back
-    // by key next, which uses it up then...
-    let checked = if sql.contains(" returning ") {
-        current::take_checked_write(table.table)
-    } else {
-        current::has_checked_write(table.table)
-    };
+    // A create's insert reads its row back with `returning`, where the database can...
+    let checked = matches!(grant, Some(Grant::Insert(granted)) if granted == table.table)
+        && (sql.contains(" returning ") || !returning);
     if !checked && table.level.current().is_some() {
         return Err(Error::UnscopedInsert {
             model: table.model,
@@ -434,7 +489,42 @@ mod tests {
     };
 
     fn check(sql: &str) -> Result<(), Error> {
-        super::check(sql, [&INVOICES])
+        super::check(sql, None, Location::caller(), true, [&INVOICES])
+    }
+
+    #[test]
+    fn what_the_hooks_checked_lets_only_its_own_statement_through() {
+        let update = "update `invoices` set `paid` = ? where `invoices`.`id` = ?";
+        let delete = "delete from `invoices` where `invoices`.`id` = ?";
+        let find = "select * from `invoices` where `invoices`.`id` = ? limit 1";
+        let here = Location::caller();
+        let granted = |sql, grant| super::check(sql, Some(&grant), here, false, [&INVOICES]);
+
+        assert_eq!(granted(update, Grant::Update("invoices".into())), Ok(()));
+        assert_eq!(granted(delete, Grant::Delete("invoices".into())), Ok(()));
+        assert!(granted(update, Grant::Update("invoice_lines".into())).is_err());
+        for grant in [
+            Grant::Insert("invoices".into()),
+            Grant::Update("invoices".into()),
+            Grant::Delete("invoices".into()),
+        ] {
+            assert!(granted(find, grant).is_err());
+        }
+        assert!(granted(delete, Grant::Update("invoices".into())).is_err());
+        assert!(granted(update, Grant::Insert("invoices".into())).is_err());
+
+        // MySQL's read of the row its create inserted, from the create's call site only...
+        let read_back = || Grant::ReadBack("invoices".into(), here.to_string());
+        assert_eq!(granted(find, read_back()), Ok(()));
+        assert!(granted(update, read_back()).is_err());
+        let elsewhere = super::check(
+            find,
+            Some(&read_back()),
+            Location::caller(),
+            false,
+            [&INVOICES],
+        );
+        assert!(elsewhere.is_err());
     }
 
     #[test]

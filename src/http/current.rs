@@ -1,14 +1,17 @@
+use std::hash::{BuildHasher, RandomState};
 use std::ops::Deref;
+use std::sync::LazyLock;
 
 use laravel::axum::extract::FromRequestParts;
 use laravel::axum::http::request::Parts;
 use laravel::context::{self, Context};
+use serde::{Deserialize, Serialize};
 
 use crate::{Error, Organization, Project};
 
 const ORGANIZATION: &str = "laravel_organization.organization";
 const PROJECT: &str = "laravel_organization.project";
-const CHECKED_WRITE: &str = "laravel_organization.checked_write";
+const GRANT: &str = "laravel_organization.grant";
 
 tokio::task_local! {
     static ACROSS_TENANTS: ();
@@ -39,27 +42,45 @@ pub(crate) fn across_tenants() -> bool {
     ACROSS_TENANTS.try_with(|()| ()).is_ok()
 }
 
-/// Lets the next update or delete of `table` by key alone through the guard: a model's hooks
-/// checked the row's tenant just before its own write.
-pub(crate) fn check_write(table: &str) {
+/// The one statement a model's hooks checked, which the guard lets through as the next statement
+/// of the same task. Each names the table.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Grant {
+    /// A create's insert.
+    Insert(String),
+    /// A model's update of its row, by key.
+    Update(String),
+    /// A model's delete of its row, by key.
+    Delete(String),
+    /// MySQL's read of the row a create just inserted, by key, from the create's call site.
+    ReadBack(String, String),
+}
+
+/// Lets the next statement of this task through the guard if it's `grant`'s.
+pub(crate) fn grant(grant: &Grant) {
     if Context::current().is_some() {
-        context::add_hidden(CHECKED_WRITE, table);
+        context::add_hidden(&grant_key(), grant);
     }
 }
 
-/// Whether the hooks of a row of `table` checked it for this write.
-pub(crate) fn has_checked_write(table: &str) -> bool {
-    Context::current().is_some()
-        && context::get_hidden::<String>(CHECKED_WRITE).as_deref() == Some(table)
+/// This task's grant, which every statement takes, whether it's the one the grant is for or not:
+/// a write that fails or is dropped before its statement leaves it to the next statement alone.
+pub(crate) fn take_grant() -> Option<Grant> {
+    Context::current()?;
+    let key = grant_key();
+    let grant = context::get_hidden(&key)?;
+    context::forget_hidden(&key);
+    Some(grant)
 }
 
-/// Whether the hooks of a row of `table` checked it for this write, which uses up the check.
-pub(crate) fn take_checked_write(table: &str) -> bool {
-    if !has_checked_write(table) {
-        return false;
-    }
-    context::forget_hidden(CHECKED_WRITE);
-    true
+/// Tasks that share a context, as `laravel::task::spawn`'s do, each have a grant of their own. The
+/// process's random number keeps a queued job, which takes its context's hidden values to the
+/// worker, from finding one there.
+fn grant_key() -> String {
+    static PROCESS: LazyLock<u64> =
+        LazyLock::new(|| RandomState::new().hash_one(std::process::id()));
+    let task = tokio::task::try_id().map(|id| id.to_string());
+    format!("{GRANT}.{}.{}", *PROCESS, task.unwrap_or_default())
 }
 
 pub(crate) fn organization() -> Option<Organization> {

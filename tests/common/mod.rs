@@ -454,6 +454,20 @@ pub async fn organization(name: &str, owner: &User) -> Organization {
     .unwrap()
 }
 
+/// Fails unless the guard or the hooks refused the query that would have reached another
+/// organization's row.
+pub fn refused(result: laravel::Result<()>) {
+    let failure = result.expect_err("reached another organization's row");
+    assert!(
+        matches!(
+            error(&failure),
+            laravel_organization::Error::UnscopedQuery { .. }
+                | laravel_organization::Error::CrossTenantWrite { .. }
+        ),
+        "{failure}"
+    );
+}
+
 /// The organization's error, from a `laravel::Error`.
 pub fn error(error: &laravel::Error) -> laravel_organization::Error {
     error

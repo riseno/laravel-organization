@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Invoice, Task, User, error, organization, user};
+use common::{Invoice, Task, User, error, organization, refused, user};
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use laravel_organization::Error;
@@ -149,6 +149,60 @@ async fn crossing_organizations_takes_an_explicit_opt_out() {
         globex.execute(|| Invoice::scoped().count()).await.unwrap(),
         2
     );
+}
+
+/// Globex's invoice, `id`, stays out of reach of each query right after `write`.
+async fn out_of_reach<F: Future<Output = ()>>(id: i64, write: impl Fn() -> F) {
+    write().await;
+    refused(Invoice::find(id).await.map(drop));
+    write().await;
+    refused(
+        update!(Invoice::query().filter(Invoice::id.eq(id)) { paid: true })
+            .await
+            .map(drop),
+    );
+    write().await;
+    refused(
+        Invoice::query()
+            .filter(Invoice::id.eq(id))
+            .delete()
+            .await
+            .map(drop),
+    );
+}
+
+/// What a model's hooks checked lets through only the write right after them: a create that
+/// fails after them, or a write inside the opt-out, leaves nothing for the next query.
+#[laravel::test(app = common::create)]
+async fn a_write_leaves_its_hooks_check_to_no_other_query() {
+    let World { acme, theirs, .. } = world().await;
+    let id = theirs.id;
+
+    acme.execute(|| async {
+        // Without its `number`, the create fails after its hooks, before its insert...
+        out_of_reach(id, || async {
+            assert!(Invoice::create().paid(true).await.is_err());
+        })
+        .await;
+        out_of_reach(id, || async {
+            let mut ours = Invoice::scoped().first().await.unwrap().unwrap();
+            let was = ours.paid;
+            without_organization_scope(update!(ours { paid: !was }))
+                .await
+                .unwrap();
+        })
+        .await;
+    })
+    .await;
+    // ...and for an organization that isn't there, at its insert.
+    out_of_reach(id, || async {
+        let missing = create!(Invoice {
+            organization_id: 0,
+            number: "X-1"
+        });
+        assert!(missing.await.is_err());
+    })
+    .await;
 }
 
 #[laravel::test(app = common::create)]

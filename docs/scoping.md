@@ -19,17 +19,23 @@ The provider registers a `before_executing` callback on every connection, and
   model and the fix, so `Invoice::all()`, `Invoice::find(id)`, `dana.invoices().get()`, a bulk
   `update!` and plain route binding fail rather than return or change another organization's
   rows.
-- **A model's own update or delete** names only its key, so the guard lets it through only right
-  after the model's hooks checked its tenant. An update that sets the tenant column is refused.
+- **A model's own update or delete** names only its key, so the guard lets it through only as the
+  statement right after the model's hooks checked its tenant. An update that sets the tenant
+  column is refused.
+- **What the hooks checked is for that one statement.** The task's next statement uses it up,
+  whatever it is, so a write that fails or is dropped before its statement leaves nothing for a
+  later `find`, update or delete. Each task has its own: one spawned with `laravel::task::spawn`,
+  which shares the context, can't use another's.
 - **No current organization**: `scoped()` compares the column with `NULL`, which matches no row,
   and the guard turns that into `NoCurrentOrganization`.
-- **Inserts** pass right after the model's `creating` hook filled in and checked their tenant, as
-  `create!`'s do; one that ran no hook is refused inside a tenant with `UnscopedInsert`.
+- **Inserts** pass as the statement right after the model's `creating` hook filled in and checked
+  their tenant, as `create!`'s do; one that ran no hook is refused inside a tenant with
+  `UnscopedInsert`.
 - **Upserts** of a scoped table, which would overwrite whichever row they conflict with, are
   refused outside `without_organization_scope`.
 - **Each driver's SQL, and SQL written by hand**, read alike: the guard ignores case, quoting and
   spacing. On MySQL, which has no `returning`, `create!` reads the new row back by its key, which
-  the guard allows right after the model's `creating` hook.
+  the guard allows only as the statement right after the insert succeeded, from the same call.
 
 ## Limits
 
@@ -44,6 +50,12 @@ The provider registers a `before_executing` callback on every connection, and
   Carry its key and read it with `scoped()`, which works: the job runs in its organization.
 - `insert` runs no hooks, and the guard sees its placeholders, not the values they bind, so it
   can't fill in or check the tenant: inside a tenant, it's refused rather than trusted.
+- A model with hooks of its own calls the package's last, with nothing awaited after them: what
+  they check is for the task's next statement, so a query of the model's own after them uses it
+  up, and the write fails with `UnscopedQuery` or `UnscopedInsert`.
+- A create that fails after its hooks but before its insert, as one that leaves out a required
+  column does, leaves what they checked to the task's next statement. On MySQL, whose creates
+  insert without `returning`, that statement gets through if it's an `insert` of the same table.
 - Raw `db::query!` and `db::table` reads, updates and deletes of a scoped table must compare its
   tenant column too, unqualified or qualified with the table's name. A column qualified with an
   alias, as `i.organization_id`, isn't recognized, and the query fails closed.

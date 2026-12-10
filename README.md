@@ -296,7 +296,7 @@ update!(Invoice::scoped() { paid: true }).await?;
 - **Crossing organizations is explicit:** `Invoice::without_organization_scope()` reads every organization's rows, and `without_organization_scope(async { .. })` lets the code inside read and write across them.
 - **Route binding:** take `Scoped(invoice): Scoped<Invoice>` rather than `invoice: Invoice`. It finds the row by key within the organization, so another organization's key is a `404`.
 - **Project models** do the same with the current project, and `Task::without_project_scope()` reads every project's rows in the current organization.
-- **Hooks of your own:** a model with `#[model(hooks)]` calls `laravel_organization::hooks::{creating, updating, deleting}` from them.
+- **Hooks of your own:** a model with `#[model(hooks)]` calls `laravel_organization::hooks::{creating, updating, deleting}` from them, last: what they check lets through only the write right after them.
 
 **Validation.** The framework's `unique` and `exists` rules take the model's `tenant_scope()` as their filter, so an invoice number has to be unique in its organization only, and a customer has to be one of the organization's:
 

@@ -2,7 +2,8 @@
 //!
 //! `#[belongs_to_organization]` and `#[belongs_to_project]` run them as the model's
 //! [`Hooks`](laravel::model::Hooks). A model with hooks of its own, `#[model(hooks)]`, calls them
-//! from its own:
+//! from its own, last: what they check lets through only the statement right after them, the
+//! write, so a query after them uses it up and the write fails.
 //!
 //! ```no_run
 //! use laravel::model::{Changes, Draft, Hooks, model};
@@ -18,9 +19,8 @@
 //!
 //! impl Hooks for Invoice {
 //!     async fn creating(invoice: &mut Draft<Self>) -> laravel::Result<()> {
-//!         hooks::creating(invoice)?;
 //!         // Your own...
-//!         Ok(())
+//!         hooks::creating(invoice)
 //!     }
 //!
 //!     async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
@@ -35,11 +35,12 @@
 
 use laravel::model::{Changes, Draft};
 
+use crate::Error;
+use crate::http::current::{self, Grant};
 use crate::scoping::scope::{BelongsToTenant, TenantColumn};
-use crate::{Error, http::current};
 
 /// Fills in the current tenant, and refuses a row for another tenant than the current one. Call
-/// it from a model's own `creating` hook, as the [module](self)'s example does.
+/// it last in a model's own `creating` hook, as the [module](self)'s example does.
 ///
 /// # Errors
 ///
@@ -56,13 +57,12 @@ pub fn creating<M: BelongsToTenant>(draft: &mut Draft<M>) -> laravel::Result<()>
         // A create that names its tenant outside of any, as a console command does...
         _ => {}
     }
-    // MySQL has no `returning`, so it reads the new row back by its key...
-    current::check_write(M::META.table);
+    current::grant(&Grant::Insert(M::META.table.to_owned()));
     Ok(())
 }
 
 /// Refuses to change a row of another tenant than the current one, or to move a row to another.
-/// Call it from a model's own `updating` hook, as the [module](self)'s example does.
+/// Call it last in a model's own `updating` hook, as the [module](self)'s example does.
 ///
 /// # Errors
 ///
@@ -74,17 +74,21 @@ pub fn updating<M: BelongsToTenant>(model: &M, changes: &Changes<M>) -> laravel:
     } else {
         *column.get(model)
     };
-    check_tenant::<M>(&[before, *column.get(model)])
+    check_tenant::<M>(&[before, *column.get(model)])?;
+    current::grant(&Grant::Update(M::META.table.to_owned()));
+    Ok(())
 }
 
-/// Refuses to delete a row of another tenant than the current one. Call it from a model's own
+/// Refuses to delete a row of another tenant than the current one. Call it last in a model's own
 /// `deleting` hook, as the [module](self)'s example does.
 ///
 /// # Errors
 ///
 /// [`Error::CrossTenantWrite`].
 pub fn deleting<M: BelongsToTenant>(model: &M) -> laravel::Result<()> {
-    check_tenant::<M>(&[*M::__TENANT.column.get(model)])
+    check_tenant::<M>(&[*M::__TENANT.column.get(model)])?;
+    current::grant(&Grant::Delete(M::META.table.to_owned()));
+    Ok(())
 }
 
 fn check_tenant<M: BelongsToTenant>(tenants: &[i64]) -> laravel::Result<()> {
@@ -98,7 +102,6 @@ fn check_tenant<M: BelongsToTenant>(tenants: &[i64]) -> laravel::Result<()> {
     if !allowed {
         return Err(cross_tenant::<M>().into());
     }
-    current::check_write(M::META.table);
     Ok(())
 }
 
