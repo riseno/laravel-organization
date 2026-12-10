@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+Released on 2026-12-10, for `laravel-rust` 0.3.0. Some behavior changed: read Upgrading, below, before you update.
 
 - Added the packages.atomesh.io page as the crate's homepage on crates.io.
 - `settings_mut().set(..)` and `.forget(..)` change the settings as the database has them, with the row locked, in a transaction, so two requests that set different keys at once, on any servers, keep both. The model is then the row as saved.
@@ -20,12 +22,16 @@
 
 ### Upgrading
 
-- **Run `migrate`.** It adds the `projects.plan_slot` column and its unique index, and the `project_plan_slots` table. Projects from before get no place, and count toward the limit all the same.
+Set `laravel-organization = "0.2"`, run `laravel migrate`, then check each change below.
+
+- **Run `migrate` for the plan's places.** With projects on, the default (`ORGANIZATION_PROJECTS=true`), two migrations run: `0001_01_02_000010_add_plan_slot_to_projects` adds the `projects.plan_slot` column and its unique `(organization_id, plan_slot)` index, and `0001_01_02_000011_create_project_plan_slots_table` adds the `project_plan_slots` table, where creates and restores claim their places. Both are additive: projects from before get no place and count toward the limit all the same, so nothing needs filling in. `Project` gains the `plan_slot` field, so a `Project { .. }` written out by hand names it, as `plan_slot: None`.
+- **A plan's `projects` limit holds when creates and restores race.** Of those at once for the last place, one gets it and the others fail with `PlanLimitReached`, a `403`, where before they could all get through. A restore with `update!(project { deleted_at: None })` now checks the plan as `restore()` does, and can fail the same way, and a trash with `update!` frees the place. A create that fails after its claim, as one whose slug is taken, holds its place for a minute. Handle `PlanLimitReached` where you create or restore projects, as for any refusal.
 - **`Project::scoped()` leaves trashed projects out.** Code that listed or found trashed projects with it reads them with `Project::with_trashed()` or `Project::only_trashed()`.
-- **Refusals have new messages.** A test or client that compared a refusal's message, such as `PlanLimitReached`'s, compares the new one; the developer's hint it carried is in the error's `Debug`. The package's `Error` now debug-prints as its message and that hint, not as its variant and fields.
-- **Purging deletes files and flag values.** `purge()` and the daily `organization:purge` now delete `organizations/{id}/` on the default disk, and the organization's and its projects' rows in the `database` feature store's table. An `OrganizationPurged` listener that deleted those files can go; keep one for files on other disks.
-- **Deleting a user trashes what they own.** Before, it removed only their memberships, and their organizations were left with an `owner_id` that named nobody. Now each organization they own is trashed and purged after `ORGANIZATION_PURGE_AFTER_DAYS`, unless it's restored first. Move ownership with `transfer_ownership` before deleting a user whose organizations should stay.
-- **Row-level security covers jobs and `execute`.** With `row_level_security()` on PostgreSQL, a job with `InOrganization` and `execute`'s work now hold a connection in a transaction while they run, roll back when they fail, and see only their organization's rows in the tables `rls::enable` secured, as requests do.
+- **Refusals have new messages.** A test or client that compared a refusal's message, such as `PlanLimitReached`'s or `NoOrganizationNamed`'s, compares the new one, or better, the error: `error.downcast_ref::<laravel_organization::Error>()`. The developer's hint the message carried is in the error's `Debug`, and the package's `Error` now debug-prints as its message and that hint, not as its variant and fields. A `Role` form field's error is "The selected role is invalid." instead of "The role field is invalid."; give the field `invalid = ".."` to word your own.
+- **Purging deletes files and flag values, and needs the `features` table.** `purge()` and the daily `organization:purge` now delete `organizations/{id}/` on the default disk, and the organization's and its projects' rows in the `database` feature store's table. With that store, the default `FEATURE_STORE`, an application without the framework's `features` table, as a new `laravel new` app is, adds it, a migration whose body is `laravel::feature::table!();`, else every purge fails before it deletes anything. An `OrganizationPurged` listener that deleted those files can go; keep one for files on other disks.
+- **Deleting a user trashes what they own.** Before, it removed only their memberships, and their organizations were left with an `owner_id` that named nobody. Now each organization they own is trashed and purged after `ORGANIZATION_PURGE_AFTER_DAYS`, unless it's restored first. Move ownership with `transfer_ownership` before deleting a user whose organizations should stay. It takes `user.delete()` or `User::destroy(..)`: a query delete runs no model events, and leaves the organizations as they were.
+- **Row-level security covers jobs and `execute`.** With `row_level_security()` on PostgreSQL, a job with `InOrganization` and `execute`'s work now hold a connection in a transaction while they run, roll back when they fail, and see only their organization's rows in the tables `rls::enable` secured, as requests do, inside `without_organization_scope` too. Allow the pool a connection for each such job and `execute` running at once; run code that reads across organizations in a job without `InOrganization`; and inside a request, run `execute`s one at a time, since two at once, as `join!` runs them, are savepoints of one transaction and one fails.
+- **Settings are changed as the database has them.** `settings_mut().set(..)` and `.forget(..)` now lock the row in a transaction and leave the model as the row they saved, so save any other change to the model first, or it's dropped from it. `forget` of a key that isn't there still touches `updated_at`.
 
 ## 0.1.0
 

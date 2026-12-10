@@ -12,7 +12,7 @@ Requires Rust 1.99 or newer and `laravel-rust` 0.3.0, on SQLite, PostgreSQL or M
 
 ```toml
 [dependencies]
-laravel-organization = "0.1"
+laravel-organization = "0.2"
 ```
 
 Then register the provider and run `migrate`: see [Setup](#setup).
