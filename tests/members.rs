@@ -290,18 +290,20 @@ async fn deleting_a_user_trashes_the_organizations_they_own() {
     acme.add_member(&dana, Role::Member).await.unwrap();
     globex.add_member(&taylor, Role::Admin).await.unwrap();
     before.trash().await.unwrap();
+    let reload = async |organization: &Organization| {
+        Organization::find_or_fail(organization.id).await.unwrap()
+    };
+    // As stored: the model's own keeps the clock's nanoseconds on Linux...
+    let trashed_before = reload(&before).await.deleted_at;
     let events = event::fake().only::<OrganizationTrashed>();
 
     taylor.delete().await.unwrap();
 
-    let reload = async |organization: &Organization| {
-        Organization::find_or_fail(organization.id).await.unwrap()
-    };
     let mut acme = reload(&acme).await;
     assert!(reload(&personal).await.trashed() && acme.trashed());
     assert_eq!(
         reload(&before).await.deleted_at,
-        before.deleted_at,
+        trashed_before,
         "trashed once"
     );
     events.assert_dispatched_times::<OrganizationTrashed>(2);
