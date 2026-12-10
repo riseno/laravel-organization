@@ -78,6 +78,11 @@ use laravel_organization::OrganizationServiceProvider;
 
 ```rust
 // src/models/user.rs
+pub struct User {
+    pub id: i64, // `laravel new` generates `u64`
+    // ..
+}
+
 impl laravel_organization::HasOrganizations for User {}
 ```
 
@@ -86,6 +91,8 @@ laravel migrate
 ```
 
 - The provider adds the package's tables (`organizations`, `projects`, `memberships`, `invitations`, `organization_domains`, `organization_audit`), the `organization:*` commands, its views (the invitation email and the impersonation banner), and the guard that fails unscoped queries.
+- `HasOrganizations` needs `User`'s key to be an `i64`, as the package's own tables keep it. `laravel new` generates `pub id: u64`; with that, the `impl` fails to build with `type mismatch resolving <User as Model>::Key == i64`, so change the field to `i64` first. The column itself stays as it is.
+- The package's migrations are named `0001_01_02_*`, so they run after the framework's `0001_01_01_*` ones and before the application's own, whatever their dates: a migration of yours can reference `organizations` or `projects` in a foreign key.
 - `use laravel_organization::prelude::*;` brings the traits and types into scope.
 - The default `database` feature is the whole package, through the application's driver, such as `laravel-rust`'s `database-postgres`. The `inertia` feature shares the current organization and project with Inertia pages.
 - The provider's builder turns on the rest, each in its section: [`roles`](#members-and-roles), [`plans`](#plans), [`isolation`](#a-database-for-each-organization), [`row_level_security`](#row-level-security) and [`dns`](#custom-domains).
@@ -195,15 +202,24 @@ let link = acme.invite_link().as_role(Role::Member).expires_in(7.days()).create(
 let url = link.url();
 ```
 
-Route the invitation's page to a handler that accepts it:
+The link opens a page, so route a `GET` that shows the invitation, open to guests, beside the `POST` that accepts it:
 
 ```rust
-// POST /invitations/{token}
+// GET /invitations/{token}, outside Authenticate: what the link invites to
+pub async fn show(Params(token): Params<String>) -> laravel::Result<View> {
+    let invitation = Invitation::find_by_token_or_fail(&token).await?;
+    let organization = Organization::find_or_fail(invitation.organization_id).await?;
+    Ok(view("invitations.show", data! { organization => organization.name, role => invitation.role, token }))
+}
+
+// POST /invitations/{token}, behind Authenticate: the page's form posts here
 pub async fn accept(user: Authenticated<User>, Params(token): Params<String>) -> laravel::Result<Redirect> {
     Invitation::find_by_token_or_fail(&token).await?.accept(&*user).await?;
     Ok(Redirect::to("/dashboard"))
 }
 ```
+
+A guest signs up, or logs in, from the page and comes back to accept, with the address an email invitation was sent to. `POST /invitations/{token}/decline` with `decline()` is the page's other button.
 
 - **Tokens:** the database keeps only a SHA-256 of each one. `send()` and `create()` return a `NewInvitation`, which, like Sanctum's `NewAccessToken`, holds the token once, as `plain_text_token` and in `url()`, and dereferences to the stored `Invitation`. Show or email it then: it can't be read back later, and a lost link is replaced with a new one.
 - **The email:** `send` emails the link with the `organization::mail.invitation` view, on `laravel::mail`; put your own at `resources/views/vendor/organization/mail/invitation.html`.
@@ -259,7 +275,10 @@ acme.make_current();                       // and Organization::forget_current()
 ```
 
 - A name that matches nothing is a `404`, a guest is a `401`, and a user who isn't a member is a `403` that doesn't name the organization, so trying slugs tells nobody what's behind them.
-- A route with `{organization}` is for that organization alone: a request whose domain, subdomain or header names another is a `404`, so a handler that binds `organization: Organization` itself gets the one the membership check passed.
+- A host that isn't a verified custom domain names nothing, so the next resolver decides: `tasks.acme.test` may be the session's organization.
+- A route with `{organization}` is for that organization alone: a request whose domain, subdomain or header names another is a `404`, whatever the resolvers' order, so a handler that binds `organization: Organization` itself gets the one the membership check passed. The session isn't compared, since it only falls back.
+- With the `subdomain` resolver, set `SESSION_DOMAIN=.example.com`, so the session cookie covers `acme.example.com` too; without it, a browser signed in at `example.com` is a guest there.
+- With the `path` resolver, slugs share the URL space with your own routes, and the router prefers fixed segments: an organization slugged `dashboard` would lose `/{organization}` to your `/dashboard`. Put organizations under a prefix, as `/o/{organization}/projects`, or refuse your own routes' names as slugs.
 - The route's `{project}` or the `X-Project` header names the current project, within the organization.
 - `Current<Organization>` fails closed, with `NoCurrentOrganization`.
 - Views get `organization` and `project`. With the `inertia` feature, Inertia pages get what names them as shared props: the organization's `id`, `name`, `slug` and `personal`, and the project's `id`, `name` and `slug`, not their settings.
@@ -584,7 +603,7 @@ route.middleware((Authenticate, ProtectFromImpersonation)).group(|route| {
 - `impersonate` checks `OrganizationPolicy::impersonate` itself, so a route can't forget to: an admin, or the owner, may impersonate a member whose role is below theirs, never the owner, themselves, or someone outside the organization.
 - The organization becomes the session's, and the only one the impersonation reaches: the member's other organizations, by header, path, `switch_to` or broadcast channel, refuse it with `CannotImpersonate`, and so does every request once the admin may no longer impersonate the member, as when they're demoted. One impersonation at a time: starting another fails with `AlreadyImpersonating`.
 - Put `ProtectFromImpersonation` on the member's account routes, such as their password, email address, two-factor settings and API tokens: while an admin is signed in as them, those are a `403`, or the admin could take the account over.
-- While it lasts, views get `impersonation`, and Inertia pages too with the `inertia` feature, and `laravel_organization::impersonation()` returns it: who the admin is, whom they're signed in as, and where.
+- While it lasts, views get `impersonation`, and `laravel_organization::impersonation()` returns it: who the admin is, whom they're signed in as, and where. With the `inertia` feature, Inertia pages behind `IdentifyOrganization` get it as a shared prop with `impersonator_id`, `user_id` and `organization`, the organization's name, and nothing more.
 - Put the banner in your layout with `{% include "organization::impersonation" %}`, or your own at `resources/views/vendor/organization/impersonation.html`.
 
 **The audit log.** The `organization_audit` table keeps the organization's sensitive actions, `impersonation.started` and `impersonation.stopped`, `role.changed`, `ownership.transferred` and `member.removed`, each with the actor, the target, the time and the IP:
@@ -679,6 +698,13 @@ app.get("/invoices").header("x-organization", "acme").acting_as(&user).await.ass
 ```
 
 - `execute` takes a closure so the queries inside it are built once the organization is current.
+- The session resolver needs the session: carry it to the next request with `with_cookies_from(&response)`, and keep `acting_as`, which doesn't write the session:
+
+```rust
+let switched = app.post("/organizations/globex/switch").acting_as(&user).await;
+app.get("/dashboard").with_cookies_from(&switched).acting_as(&user).await.assert_see("Globex");
+```
+
 - Fake custom domains' lookups with [`FakeDns`](#custom-domains), and events with [`event::fake()`](#events).
 - The package's own tests run with `cargo test` on SQLite in memory; `cargo test --all-features` adds the Inertia props.
 

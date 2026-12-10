@@ -187,3 +187,28 @@ async fn enable_needs_a_scoped_table() {
         laravel_organization::Error::NotScoped { .. }
     ));
 }
+
+/// Enabling a table's policy again replaces it, and the first time looks it up rather than
+/// dropping it `if exists`, which made PostgreSQL log a notice on every migrate.
+#[laravel::test(app = common::create)]
+async fn enabling_again_replaces_the_policy() {
+    if !postgres() {
+        return;
+    }
+    let table = "invoices";
+    let policies = db::transaction(async |tx| {
+        laravel_organization::rls::enable(tx, "invoices").await?;
+        laravel_organization::rls::disable(tx, "invoices").await?;
+        laravel_organization::rls::enable(tx, "invoices").await?;
+        laravel_organization::rls::enable(tx, "invoices").await?;
+        Ok::<_, laravel::Error>(
+            db::query!(tx, "select 1 from pg_policies where tablename = {table}")
+                .select()
+                .await?
+                .len(),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(policies, 1);
+}

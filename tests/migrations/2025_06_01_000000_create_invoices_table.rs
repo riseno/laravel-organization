@@ -1,5 +1,7 @@
 use laravel::db::Transaction;
 
+/// Dated before the package was written, as an application's migrations may be: the package's,
+/// named `0001_01_02_*`, still run first, after the framework's `0001_01_01_*`.
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("invoices", |table| {

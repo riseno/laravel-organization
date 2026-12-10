@@ -61,12 +61,6 @@ impl Middleware for IdentifyOrganization {
 
         crate::models::audit::remember_request(Some(user), request.ip().to_string());
         let organization = find(&request, &config, user).await?;
-        // A route that names its organization is for that one, whichever resolver decided...
-        if let Some(slug) = request.route("organization")
-            && slug != organization.slug
-        {
-            return Err(Error::OrganizationNotFound(slug.to_owned()).into());
-        }
         if membership::role_of(&organization, user).await?.is_none() {
             return Err(Error::NotAMember.into());
         }
@@ -112,9 +106,19 @@ impl Middleware for IdentifyOrganization {
 }
 
 /// Shares the organization and project with the page, on routes with Inertia's middleware: what
-/// names them, not their settings, which every member's browser would get.
+/// names them, not their settings, which every member's browser would get. While an
+/// impersonation lasts, it shares who's signed in as whom, and where: here, since route
+/// middleware runs inside the `web` group's Inertia middleware, and [`RememberSession`] may not.
 #[cfg(feature = "inertia")]
 fn share_props(organization: &Organization, project: Option<&Project>) {
+    if let Some(impersonation) = crate::impersonation() {
+        let impersonation = serde_json::json!({
+            "impersonator_id": impersonation.impersonator_id,
+            "user_id": impersonation.user_id,
+            "organization": impersonation.organization,
+        });
+        let _ = laravel::inertia::share("impersonation", impersonation);
+    }
     let organization = serde_json::json!({
         "id": organization.id,
         "name": organization.name,
@@ -128,60 +132,97 @@ fn share_props(organization: &Organization, project: Option<&Project>) {
     let _ = laravel::inertia::share("project", project);
 }
 
-/// The organization the first resolver that names one names.
+/// The organization the first resolver that names one names. A route's `{organization}` is for
+/// that one alone, so any resolver, before or after, that names another is a `404`; the session
+/// only falls back.
 async fn find(
     request: &Request,
     config: &OrganizationConfig,
     user: i64,
 ) -> laravel::Result<Organization> {
-    let host = request.host();
-    let domain = config.domain.clone().unwrap_or_else(app_host);
+    let route = request.route("organization");
+    let mut found = None;
     for resolver in &config.resolvers {
-        let slug = match resolver {
-            Resolver::Domain => {
-                if host == domain || host.ends_with(&format!(".{domain}")) {
-                    continue;
-                }
-                let verified = Domain::query()
-                    .filter(Domain::domain.eq(host.as_str()) & Domain::verified_at.is_not_null())
-                    .first()
-                    .await?;
-                let Some(verified) = verified else {
-                    continue;
-                };
-                match active()
-                    .filter(Organization::id.eq(verified.organization_id))
+        if found.is_some() && (route.is_none() || *resolver == Resolver::Session) {
+            continue;
+        }
+        let Some(named) = name(*resolver, request, config, user).await? else {
+            continue;
+        };
+        let slug = match &named {
+            Named::Slug(slug) => slug,
+            Named::Organization(organization) => &organization.slug,
+        };
+        if let Some(route) = route
+            && slug != route
+        {
+            return Err(Error::OrganizationNotFound(route.to_owned()).into());
+        }
+        if found.is_none() {
+            found = Some(match named {
+                Named::Organization(organization) => *organization,
+                Named::Slug(slug) => active()
+                    .filter(Organization::slug.eq(slug.as_str()))
                     .first()
                     .await?
-                {
-                    Some(organization) => return Ok(organization),
-                    None => continue,
-                }
-            }
-            Resolver::Subdomain => match host.strip_suffix(&format!(".{domain}")) {
-                Some(label) if !label.contains('.') && label != "www" => label.to_owned(),
-                _ => continue,
-            },
-            Resolver::Path => match request.route("organization") {
-                Some(slug) => slug.to_owned(),
-                None => continue,
-            },
-            Resolver::Header => match request.header(config.header.as_str()) {
-                Some(slug) => slug.to_owned(),
-                None => continue,
-            },
-            Resolver::Session => match from_session(request, user).await? {
-                Some(organization) => return Ok(organization),
-                None => continue,
-            },
-        };
-        return active()
-            .filter(Organization::slug.eq(slug.as_str()))
-            .first()
-            .await?
-            .ok_or_else(|| Error::OrganizationNotFound(slug).into());
+                    .ok_or(Error::OrganizationNotFound(slug))?,
+            });
+        }
     }
-    Err(Error::NoOrganizationNamed.into())
+    found.ok_or_else(|| Error::NoOrganizationNamed.into())
+}
+
+/// What a resolver names: a slug, or the organization it found itself.
+enum Named {
+    Slug(String),
+    Organization(Box<Organization>),
+}
+
+/// What `resolver` names for the request, if anything. A host that isn't a verified domain names
+/// nothing.
+async fn name(
+    resolver: Resolver,
+    request: &Request,
+    config: &OrganizationConfig,
+    user: i64,
+) -> laravel::Result<Option<Named>> {
+    let host = request.host();
+    let domain = config.domain.clone().unwrap_or_else(app_host);
+    let named = match resolver {
+        Resolver::Domain => {
+            if host == domain || host.ends_with(&format!(".{domain}")) {
+                return Ok(None);
+            }
+            let verified = Domain::query()
+                .filter(Domain::domain.eq(host.as_str()) & Domain::verified_at.is_not_null())
+                .first()
+                .await?;
+            let Some(verified) = verified else {
+                return Ok(None);
+            };
+            active()
+                .filter(Organization::id.eq(verified.organization_id))
+                .first()
+                .await?
+                .map(|organization| Named::Organization(Box::new(organization)))
+        }
+        Resolver::Subdomain => match host.strip_suffix(&format!(".{domain}")) {
+            Some(label) if !label.contains('.') && label != "www" => {
+                Some(Named::Slug(label.to_owned()))
+            }
+            _ => None,
+        },
+        Resolver::Path => request
+            .route("organization")
+            .map(|slug| Named::Slug(slug.to_owned())),
+        Resolver::Header => request
+            .header(config.header.as_str())
+            .map(|slug| Named::Slug(slug.to_owned())),
+        Resolver::Session => from_session(request, user)
+            .await?
+            .map(|organization| Named::Organization(Box::new(organization))),
+    };
+    Ok(named)
 }
 
 /// The organization in the session, if the user is still a member, else their personal one, else
@@ -240,12 +281,7 @@ impl Middleware for RememberSession {
         };
         Ok(SESSION
             .scope(session, async {
-                let impersonation = crate::impersonation();
-                laravel::view::share("impersonation", &impersonation);
-                #[cfg(feature = "inertia")]
-                if let Ok(impersonation) = serde_json::to_value(&impersonation) {
-                    let _ = laravel::inertia::share("impersonation", impersonation);
-                }
+                laravel::view::share("impersonation", crate::impersonation());
                 next.run(request).await
             })
             .await)

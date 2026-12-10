@@ -65,12 +65,25 @@ pub async fn enable(tx: &mut Transaction<'_>, table: &str) -> laravel::Result<()
         ),
     };
     let check = format!("({current} is null or {rows})");
-    for statement in [
+    // Looked up rather than `drop policy if exists`, which logs a notice on every first run...
+    let exists = !laravel::db::query!(
+        tx,
+        "select 1 from pg_policy where polrelid = to_regclass({table}) and polname = 'laravel_organization'"
+    )
+    .select()
+    .await?
+    .is_empty();
+    let mut statements = vec![
         format!("alter table {table} enable row level security"),
         format!("alter table {table} force row level security"),
-        format!("drop policy if exists laravel_organization on {table}"),
-        format!("create policy laravel_organization on {table} using {check} with check {check}"),
-    ] {
+    ];
+    if exists {
+        statements.push(format!("drop policy laravel_organization on {table}"));
+    }
+    statements.push(format!(
+        "create policy laravel_organization on {table} using {check} with check {check}"
+    ));
+    for statement in statements {
         tx.query(AssertSqlSafe(statement)).statement().await?;
     }
     Ok(())

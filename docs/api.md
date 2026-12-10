@@ -14,7 +14,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.isolation(impl Isolation)` | How tenants are kept apart: `SharedDatabase` by default, or `DatabasePerOrganization` |
 | | `.dns(impl Dns)` | Where custom domains' TXT records are looked up; `SystemDns` by default |
 | | `.row_level_security()` | Run requests in a transaction that sets the organization for PostgreSQL's row-level security |
-| `HasOrganizations` | `impl HasOrganizations for User {}` | The user as a member; needs `Model<Key = i64>` |
+| `HasOrganizations` | `impl HasOrganizations for User {}` | The user as a member; needs `Model<Key = i64>`, so change the `pub id: u64` that `laravel new` generates to `i64` |
 | `OrganizationConfig` | section | `resolvers`, `header`, `project_header`, `domain`, `projects`, `personal`, `invitation_lifetime`, `invitation_url`, `purge_after_days`, `roles` |
 | `Resolver` | `Domain`, `Subdomain`, `Path`, `Header`, `Session` | `Resolver::ALL` is the default order; `.name()`; parses from its name |
 
@@ -77,9 +77,9 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.url() -> String` | The accept page, from `ORGANIZATION_INVITATION_URL` |
 | `Invitation` | `#[model]`: `id, organization_id, email, role, invited_by, uses, expires_at, accepted_at, declined_at, revoked_at, created_at, updated_at` | `email` is `None` for a link; the table keeps the token's SHA-256 |
 | | `Invitation::find_by_token(token) -> Option<Invitation>` | Hash the token and look it up |
-| | `Invitation::find_by_token_or_fail(token) -> Invitation` | Or a `404` |
+| | `Invitation::find_by_token_or_fail(token) -> Invitation` | Or a `404`; the link's `GET` page, open to guests, shows it from here |
 | | `Invitation::is_pending() -> Condition` | Open and unexpired, for `.filter(..)` |
-| | `.accept(&user) -> Member` | Join with its role; checks expiry, recipient, membership, seats |
+| | `.accept(&user) -> Member` | Join with its role; checks expiry, recipient, membership, seats. The page's `POST`, behind `Authenticate`: a guest signs up or logs in first |
 | | `.decline()`, `.revoke()` | Close it |
 | | `.is_link() -> bool` | Link or email |
 | `InvitationMail` | `#[derive(Mailable)]`: `organization, email, role, url, expires_on` | The email; view `organization::mail.invitation` |
@@ -120,7 +120,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 
 | Item | Signature | Does |
 | --- | --- | --- |
-| `IdentifyOrganization` | middleware | Resolves the organization (and the project from `{project}` or `X-Project`), checks membership, makes them current, shares them with views and Inertia (`id`, `name`, `slug`, and the organization's `personal`). A route's `{organization}` must name the one resolved, and an impersonation reaches only its own |
+| `IdentifyOrganization` | middleware | Resolves the organization (and the project from `{project}` or `X-Project`), checks membership, makes them current, shares them with views and Inertia (`id`, `name`, `slug`, and the organization's `personal`). A route's `{organization}` must name the one resolved, and every resolver but the session that names one must name it too, whatever the order; a host that isn't a verified domain names nothing. An impersonation reaches only its own, and Inertia pages get it as `impersonation` (`impersonator_id`, `user_id`, `organization`) |
 | `Current<T>` | extractor for `Organization` and `Project` | The current one, or `NoCurrentOrganization` / `NoCurrentProject` |
 | `without_organization_scope(future).await` | fn | Run `future` with the tenant checks off |
 
@@ -172,7 +172,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `leave_impersonation::<U>` | handler | Leaves and redirects to `/`; route it at `POST /impersonation/leave` |
 | `impersonation()` | `-> Option<Impersonation>` | The session's impersonation |
 | `ProtectFromImpersonation` | middleware | A `403` while impersonating, for the member's account routes, as their password |
-| `Impersonation` | `impersonator_id, user_id, user, organization_id, organization` | Views and Inertia pages get it as `impersonation` |
+| `Impersonation` | `impersonator_id, user_id, user, organization_id, organization` | Views get it as `impersonation`; Inertia pages behind `IdentifyOrganization` get `impersonator_id`, `user_id` and `organization` |
 | `organization::impersonation` | view | The banner, with a form that leaves |
 | `Audit` | `#[model]`, central: `id, organization_id, action, actor_id, target_id, details, ip, created_at` | The `organization_audit` table; `organization.audit()` queries it |
 
@@ -224,7 +224,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `UnscopedQuery { model, table, column, level }` | 500 | A query of a scoped table without its tenant column, or an upsert, `insert_or_ignore` or `REPLACE` of one |
 | `UnscopedInsert { model, table, column, level }` | 500 | An insert of a scoped table that ran no hooks, such as `Invoice::insert`, inside a tenant |
 | `CrossTenantWrite { model, level }` | 403 | A write to another tenant's row, or moving a row |
-| `OrganizationNotFound(name)`, `ProjectNotFound(name)` | 404 | The request names nothing that exists, or its route names another organization than its host or header |
+| `OrganizationNotFound(name)`, `ProjectNotFound(name)` | 404 | The request names nothing that exists, or its route names another organization than its domain, subdomain or header |
 | `NoOrganizationNamed` | 404 | No resolver found a name |
 | `Unauthenticated` | 401 | A guest on an organization's route |
 | `NotAMember` | 403 | Not a member; it doesn't name the organization |

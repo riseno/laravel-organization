@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{User, organization, user};
+use common::{DNS, User, organization, user};
 use laravel::event;
 use laravel::model::create;
 use laravel::testing::prelude::*;
@@ -155,12 +155,6 @@ async fn resolvers_run_in_the_configured_order(app: Application) {
     // The subdomain comes before the header by default...
     app.get("/dashboard")
         .header("host", "globex.example.test")
-        .header("x-organization", "acme")
-        .acting_as(&taylor)
-        .await
-        .assert_json(slugs(Some("globex"), None));
-    // ...and the path before the header.
-    app.get("/globex/dashboard")
         .header("x-organization", "acme")
         .acting_as(&taylor)
         .await
@@ -390,6 +384,68 @@ async fn the_header_cant_name_another_organization_than_the_route(app: Applicati
         .acting_as(&taylor)
         .await
         .assert_not_found();
+}
+
+/// The path decides before the header by default, and the header still has to name the route's
+/// organization: a member of both naming Globex on Acme's route is told it's not found.
+#[laravel::test(app = common::create)]
+async fn a_header_naming_another_organization_than_the_route_is_a_404(app: Application) {
+    let World { taylor, .. } = world().await;
+
+    app.get("/acme/dashboard")
+        .header("x-organization", "globex")
+        .acting_as(&taylor)
+        .await
+        .assert_not_found();
+    app.get("/acme/dashboard")
+        .header("x-organization", "acme")
+        .acting_as(&taylor)
+        .await
+        .assert_json(slugs(Some("acme"), None));
+}
+
+fn path_first() -> Application {
+    common::configure()
+        .with_config(|config, _| {
+            config.section_mut::<OrganizationConfig>().resolvers = vec![
+                Resolver::Path,
+                Resolver::Domain,
+                Resolver::Subdomain,
+                Resolver::Header,
+                Resolver::Session,
+            ];
+        })
+        .create()
+}
+
+/// Whatever the order, a domain or subdomain after the path that names another organization is a
+/// `404` too, and the session, which only falls back, isn't compared.
+#[laravel::test(app = path_first)]
+async fn every_resolver_after_the_path_names_its_organization_or_none(app: Application) {
+    let World { taylor, globex, .. } = world().await;
+    let mut domain = globex.domains().add("app.globex.com").await.unwrap();
+    DNS.publish(domain.txt_record());
+    assert!(domain.verify().await.unwrap());
+
+    for host in ["app.globex.com", "globex.example.test"] {
+        app.get("/acme/dashboard")
+            .header("host", host)
+            .acting_as(&taylor)
+            .await
+            .assert_not_found();
+    }
+    app.get("/globex/dashboard")
+        .header("host", "app.globex.com")
+        .acting_as(&taylor)
+        .await
+        .assert_json(slugs(Some("globex"), None));
+    // An unverified host names nothing, and the session would fall back to Acme, the first Taylor
+    // joined...
+    app.get("/globex/dashboard")
+        .header("host", "app.unverified.com")
+        .acting_as(&taylor)
+        .await
+        .assert_json(slugs(Some("globex"), None));
 }
 
 /// Someone who tries a slug they don't belong to learns nothing of the organization behind it,

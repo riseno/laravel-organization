@@ -42,6 +42,38 @@ async fn audit_of(organization: &Organization) -> Vec<Audit> {
         .unwrap()
 }
 
+/// Inertia pages behind `IdentifyOrganization` get the impersonation while it lasts: who's signed
+/// in as whom, and where, and nothing more.
+#[cfg(feature = "inertia")]
+#[laravel::test(app = common::create)]
+async fn inertia_pages_get_the_impersonation(app: Application) {
+    let World {
+        admin, dana, acme, ..
+    } = world().await;
+    let page = |session: &laravel::testing::TestResponse| {
+        app.get("/page")
+            .header("x-organization", "acme")
+            .header("x-inertia", "true")
+            .with_cookies_from(session)
+    };
+
+    let started = app
+        .post(format!("/impersonate/{}", dana.id))
+        .header("x-organization", "acme")
+        .acting_as(&admin)
+        .await;
+    page(&started).await.assert_inertia().equals(
+        "impersonation",
+        json!({ "impersonator_id": admin.id, "user_id": dana.id, "organization": acme.name }),
+    );
+
+    let left = app
+        .post("/impersonation/leave")
+        .with_cookies_from(&started)
+        .await;
+    page(&left).await.assert_inertia().missing("impersonation");
+}
+
 #[laravel::test(app = common::create)]
 async fn an_admin_impersonates_a_member_and_leaves_again(app: Application) {
     let events = event::fake()
