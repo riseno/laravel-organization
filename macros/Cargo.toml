@@ -5,8 +5,10 @@ edition = "2024"
 rust-version = "1.99"
 description = "The `#[belongs_to_organization]` and `#[belongs_to_project]` attributes of laravel-organization."
 license = "MIT"
+readme = "../README.md"
 repository = "https://github.com/riseno/laravel-organization"
-publish = false
+keywords = ["laravel", "saas", "tenancy", "organizations", "teams"]
+categories = ["web-programming"]
 
 [lib]
 proc-macro = true

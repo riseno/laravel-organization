@@ -12,7 +12,7 @@ Requires Rust 1.99 or newer and `laravel-rust` 0.3.0, on SQLite, PostgreSQL or M
 
 ```toml
 [dependencies]
-laravel-organization = { git = "https://github.com/riseno/laravel-organization" }
+laravel-organization = "0.1"
 ```
 
 Then register the provider and run `migrate`: see [Setup](#setup).
@@ -507,20 +507,20 @@ Organization::current().features().active(features::new_billing).await?; // no o
 
 ## Lifecycle
 
-Suspend an organization, trash it, purge it, or export its data.
+Suspend an organization, export its data, trash it, or purge it.
 
 ```rust
 acme.suspend().await?;      // its requests get a 403 page: "Acme is suspended. Ask its owner, or support, .."
 acme.unsuspend().await?;
 acme.suspended();           // bool
 
-acme.trash().await?;        // the daily organization:purge purges it after ORGANIZATION_PURGE_AFTER_DAYS (30)
-acme.restore().await?;      // before then
-acme.purge().await?;        // now
-
 let export = acme.export().await?;                   // JSON: every row of Acme, keyed by table
 acme.export().store("exports/acme.json").await?;     // written to the default disk too
 acme.export().disk("s3").await?;                     // or to another, at exports/acme.json
+
+acme.trash().await?;        // the daily organization:purge purges it after ORGANIZATION_PURGE_AFTER_DAYS (30)
+acme.restore().await?;      // before then
+acme.purge().await?;        // now
 ```
 
 - **Suspended:** `IdentifyOrganization` refuses its members with the framework's `403` page, which shows the error's message, so it reads the same with MiniJinja and Inertia; `resources/views/errors/403.html` restyles it. Someone who isn't a member gets `NotAMember`, as before, and doesn't learn that it's suspended.
@@ -660,7 +660,7 @@ Every change dispatches an event, which you listen to, or fake in tests, as any 
 ```rust
 let events = event::fake().only::<MemberJoined>();
 acme.add_member(&dana, Role::Member).await?;
-events.assert_dispatched_where::<MemberJoined>(|event| event.user_id == dana.id);
+events.assert_dispatched_where::<MemberJoined>(|event| event.user_id == dana.user_id());
 ```
 
 - Organizations, projects, membership, the lifecycle, impersonation and domains each have theirs: [every event, its fields, and when it's dispatched](docs/api.md#events).

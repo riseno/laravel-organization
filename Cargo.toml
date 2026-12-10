@@ -9,7 +9,6 @@ readme = "README.md"
 repository = "https://github.com/riseno/laravel-organization"
 keywords = ["laravel", "saas", "tenancy", "organizations", "teams"]
 categories = ["web-programming"]
-publish = false
 exclude = [".env", "*.sqlite*"]
 
 [workspace]

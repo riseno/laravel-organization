@@ -8,6 +8,11 @@ The public API, drafted before the code and kept to it. Changes made while writi
 laravel-rust: models are `#[model]`s created with `create!`, roles are typed, abilities are
 policy methods, errors carry their HTTP status and say what to do next.
 
+The sketches below show the API as shipped in 0.1.0. Changed before it, after the dogfood test:
+`execute`'s work returns a `laravel::Result`, as `db::transaction`'s does; an owner's key is
+`user.user_id()`, since a user's key may be a `u64`; a queued job runs in its organization through
+`InOrganization`; `settings()` reads and `settings_mut()` changes.
+
 ## Setup
 
 ```rust
@@ -24,7 +29,7 @@ impl HasOrganizations for User {}                                     // one lin
 ## Tenants
 
 ```rust
-let org = create!(Organization { name: "Acme", owner_id: user.id }).await?;   // slug "acme"
+let org = create!(Organization { name: "Acme", owner_id: user.user_id() }).await?; // slug "acme"
 let project = create!(org.projects() { name: "Website" }).await?;            // slug "website"
 org.trash().await?;  org.restore().await?;  org.trashed();                   // soft deletes
 ```
@@ -41,6 +46,7 @@ org.update_role(&user, Role::Admin).await?;
 org.remove_member(&user).await?;
 org.transfer_ownership(&dana).await?;
 org.members().await?;                              // Vec<Member>, the owner first
+org.members().with_users::<User>().await?;         // each with their user: member.user.name
 
 project.add_member(&user, Role::Admin).await?;     // overrides the org role in this project
 project.remove_member(&user).await?;               // back to the org role
@@ -77,12 +83,13 @@ user.switch_to(&org).await?;                       // kept in the session
 Organization::current();                           // Option<Organization>
 Project::current();
 pub async fn show(Current(org): Current<Organization>) { .. }       // fails closed
-org.execute(|| async { .. }).await;                // run code as the organization (a closure, as
+org.execute(|| async { ..; Ok(()) }).await?;       // run code as the organization (a closure, as
                                                    // spatie's `execute`, so queries build inside it)
 ```
 
 Views get `organization` and `project`; Inertia pages get them as shared props (`inertia` feature).
-Queued jobs dispatched inside a tenant run inside it.
+A queued job dispatched inside a tenant runs inside it when its `middleware` returns
+`InOrganization`, which reloads the tenant on each attempt; its payload carries only the keys.
 
 ## Scoped models
 
@@ -173,10 +180,10 @@ does, inside `without_organization_scope`, or with no tenant of its level curren
 let currency: Option<String> = acme.settings().get("billing.currency")?;
 let seats: u32 = acme.settings().get_or("billing.seats", 5)?;
 acme.settings().has("billing.currency");
-acme.settings().set("billing.currency", "EUR").await?;   // saves the organization
-acme.settings().forget("billing.currency").await?;
+acme.settings_mut().set("billing.currency", "EUR").await?;   // saves the organization
+acme.settings_mut().forget("billing.currency").await?;
 let billing: Billing = acme.settings().get("billing")?.unwrap_or_default();   // a struct of your own
-website.settings().set("theme", "dark").await?;          // projects too
+website.settings_mut().set("theme", "dark").await?;          // projects too
 
 // Feature flags: the framework's, with organizations and projects as scopes
 #[flag]
@@ -187,11 +194,11 @@ acme.features().activate(features::new_billing).await?;  // Acme only
 Organization::current().features().active(features::new_billing).await?; // none current: a guest
 ```
 
-`settings()` takes `&mut self`, since `set` and `forget` save the model; `get` reads what the
-model holds. A value that doesn't decode as the type asked for fails with `InvalidSetting`,
-naming the key. Flags store under `Organization|{id}` and `Project|{id}` in the application's
-`FEATURE_STORE`, as a team's do in the framework's guide: `ScopeKey` keeps organizations apart, so
-no custom store is needed.
+`settings()` reads what the model holds from `&self`, and `settings_mut()` takes `&mut self`,
+since `set` and `forget` save the model. A value that doesn't decode as the type asked for fails
+with `InvalidSetting`, naming the key. Flags store under `Organization|{id}` and `Project|{id}` in
+the application's `FEATURE_STORE`, as a team's do in the framework's guide: `ScopeKey` keeps
+organizations apart, so no custom store is needed.
 
 ## Plans
 
@@ -201,7 +208,7 @@ OrganizationServiceProvider::<User>::new().plans([
     Plan::new("free").seats(3).max("projects", 1),
     Plan::new("pro").seats(25).max("projects", 20),
 ]);
-acme.settings().set("plan", "pro").await?;
+acme.settings_mut().set("plan", "pro").await?;
 
 // Or a provider of your own, such as one that reads the billing tables
 #[async_trait]
@@ -258,12 +265,12 @@ its model, so `#[serde(skip)]` columns stay out.
 // Cache: keys under `organization:{id}:` in the default store, or another
 acme.cache().put("stats", &stats, 10.minutes()).await?;
 laravel_organization::cache()?.remember("stats", 10.minutes(), async || compute().await).await?; // current
-acme.cache().store("redis")?.get::<Stats>("stats").await?;
+acme.cache().store("redis").get::<Stats>("stats").await?;
 
 // Storage: paths under `organizations/{id}/` on the default disk, or another
 acme.storage().put("invoices/1001.pdf", pdf).await?;
 laravel_organization::storage()?.get("invoices/1001.pdf").await?;              // current
-acme.storage().disk("s3")?.url("logo.png").await?;
+acme.storage().disk("s3").url("logo.png").await?;
 acme.storage().files("invoices").await?;           // ["invoices/1001.pdf"], relative to the organization
 
 // Broadcasting: channels under `organizations.{slug}`, members only
@@ -296,20 +303,21 @@ route.post("/impersonation/leave", leave_impersonation::<User>);   // the banner
 // Every sensitive action, newest last: impersonation started and stopped, role changes,
 // ownership transfers, removals
 acme.audit().get().await?;                 // Vec<Audit>: action, actor_id, target_id, details, ip, created_at
-Audit::scoped().filter(Audit::action.eq("role.changed")).get().await?;
+acme.audit().filter(Audit::action.eq("role.changed")).get().await?;
 ```
 
 `OrganizationPolicy::impersonate(user, (&organization, &member))`: an admin, or the owner, may
 impersonate a member whose role is below theirs, never the owner or themselves, and only inside
 that organization. `impersonate` checks it itself, so a route can't forget to. The actor is the
 user `IdentifyOrganization` signed in, and the IP the request's; an action taken while
-impersonating records the impersonator in `details.impersonated_by`. `Audit` is a scoped model,
-so the export and the purge take its rows with the rest.
+impersonating records the impersonator in `details.impersonated_by`. `Audit` was drafted as a
+scoped model; it's a plain one in the central database (see the note under A database for each
+organization), and the export and the purge take its rows with the rest.
 
 ## Custom domains
 
 ```rust
-let domain = acme.domains().add("app.acme.com").await?;    // Domain, unverified
+let mut domain = acme.domains().add("app.acme.com").await?; // Domain, unverified
 let record = domain.txt_record();                           // publish: record.name TXT record.value
 //   _laravel-organization.app.acme.com  TXT  "laravel-organization-verification=4f9c.."
 domain.verify().await?;                                      // bool: the TXT record is there
@@ -369,7 +377,8 @@ query: `before_executing` is synchronous, and `init_sql` runs once per physical 
 transaction is the one place a package can pin a connection and scope a setting to it, and
 `SET LOCAL` ends with the transaction, so a connection returns to the pool without a tenant. The
 policy lets every row through when no tenant is set, so commands, jobs, migrations and the purge
-work as before, and the guard stays the first line. Upstream hook proposal in the README.
+work as before, and the guard stays the first line. The upstream hook it needs is in
+`docs/scoping.md`.
 
 ## A database for each organization
 

@@ -12,11 +12,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Tag matches the Cargo.toml version
+      - name: Tag matches both crates' versions and a CHANGELOG entry
         run: |
-          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "laravel-organization") | .version')
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version v$version"
+          for crate in laravel-organization-macros laravel-organization; do
+            version=$(cargo metadata --no-deps --format-version 1 | jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version')
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match $crate's Cargo.toml version v$version"
+              exit 1
+            fi
+          done
+          if ! grep -qx "## ${GITHUB_REF_NAME#v}" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## ${GITHUB_REF_NAME#v}' entry"
             exit 1
           fi
 
@@ -24,12 +30,44 @@ jobs:
     needs: version
     uses: ./.github/workflows/ci.yml
 
-  release:
+  # crates.io trusts this workflow (Trusted Publishing) for both crates, so the job gets a
+  # short-lived token instead of a stored secret.
+  publish:
     needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      # The macros crate goes first, since laravel-organization depends on it. A version crates.io
+      # already has is skipped, so a re-run, or a release published by hand, still finishes.
+      # laravel-organization's default `database` feature builds only with a driver, which the
+      # check before upload needs too; the published crate doesn't pick one.
+      - run: |
+          published() {
+            version=$(cargo metadata --no-deps --format-version 1 | jq -r --arg crate "$1" '.packages[] | select(.name == $crate) | .version')
+            curl --silent --fail --output /dev/null --user-agent "$GITHUB_REPOSITORY release.yml" "https://crates.io/api/v1/crates/$1/$version" &&
+              echo "$1 $version is already on crates.io"
+          }
+          published laravel-organization-macros || cargo publish -p laravel-organization-macros
+          published laravel-organization || cargo publish -p laravel-organization --features laravel/database-sqlite
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  release:
+    needs: publish
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+      - uses: actions/checkout@v7
+      # The notes are the version's CHANGELOG entry, up to the next heading.
+      - run: |
+          awk -v heading="## ${GITHUB_REF_NAME#v}" '$0 == heading { found = 1; next } found && /^## / { exit } found' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md
         env:
           GH_TOKEN: ${{ github.token }}
