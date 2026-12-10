@@ -48,7 +48,8 @@ pub fn belongs_to_project(args: TokenStream, item: TokenStream) -> TokenStream {
 fn expand(args: TokenStream, item: ItemStruct, level: Level) -> TokenStream {
     let args = TokenStream2::from(args);
     // `central`, which only laravel-organization's own `Project` takes, keeps the model on the
-    // application's connection when an organization has a database of its own...
+    // application's connection when an organization has a database of its own, and leaves its
+    // trashed rows out of `scoped()`, as soft deletes do...
     let central = args.to_string() == "central";
     let result = if args.is_empty() || central {
         scope(item, level, central)
@@ -134,6 +135,13 @@ fn scope(mut item: ItemStruct, level: Level, central: bool) -> syn::Result<Token
     } else {
         quote!(Self::query())
     };
+    let scoped = central.then(|| {
+        quote! {
+            fn scoped() -> ::laravel::db::Builder<Self> {
+                Self::__query().filter(Self::tenant_scope() & Self::deleted_at.is_null())
+            }
+        }
+    });
 
     Ok(quote! {
         #item
@@ -148,6 +156,8 @@ fn scope(mut item: ItemStruct, level: Level, central: bool) -> syn::Result<Token
             fn __query() -> ::laravel::db::Builder<Self> {
                 #query
             }
+
+            #scoped
         }
 
         #project

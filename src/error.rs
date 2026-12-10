@@ -1,3 +1,5 @@
+use std::fmt;
+
 use laravel::errors::Status;
 
 /// What organizations, members, invitations and scoped models fail with.
@@ -12,7 +14,11 @@ use laravel::errors::Status;
 ///     matches!(error.downcast_ref::<Error>(), Some(Error::SeatLimitReached { .. }))
 /// }
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Status)]
+///
+/// A refusal's message, which a `4xx` response shows, is for the end user: what they can do, in
+/// plain words. What the developer can do instead is in its `Debug`, which `unwrap` prints, in
+/// the log at `debug` when it's rendered, and in each variant's documentation here.
+#[derive(Clone, PartialEq, Eq, thiserror::Error, Status)]
 #[non_exhaustive]
 pub enum Error {
     /// Code that needs the current organization ran without one.
@@ -74,9 +80,8 @@ pub enum Error {
         level: &'static str,
     },
     /// A write would put a row in, or change a row of, another tenant than the current one.
-    #[error(
-        "This `{model}` belongs to another {level}. Write it inside `without_organization_scope(..)` if you mean to."
-    )]
+    /// Write it inside `without_organization_scope(..)` if you mean to.
+    #[error("This {model} belongs to another {level}, so it can't be saved here.")]
     #[status(403)]
     CrossTenantWrite {
         /// The model, such as `Invoice`.
@@ -85,12 +90,15 @@ pub enum Error {
         level: &'static str,
     },
     /// The request names an organization that isn't there, or doesn't name one at all.
-    #[error("No organization matches `{0}`.")]
+    #[error("No organization matches \"{0}\".")]
     #[status(404)]
     OrganizationNotFound(String),
-    /// No resolver found an organization's name in the request.
+    /// No resolver found an organization's name in the request. On a route with a session, the
+    /// session names the user's last, personal or first organization, so this means they
+    /// belong to none. `ORGANIZATION_RESOLVERS` lists where
+    /// [`IdentifyOrganization`](crate::IdentifyOrganization) looks.
     #[error(
-        "This request doesn't name an organization. Name it in the path, the subdomain or the `X-Organization` header, or switch to one first."
+        "This request doesn't name an organization: name it in the path, the subdomain or the X-Organization header."
     )]
     #[status(404)]
     NoOrganizationNamed,
@@ -100,24 +108,23 @@ pub enum Error {
     )]
     ProjectsTurnedOff,
     /// The request names a project that isn't in the current organization.
-    #[error("No project in this organization matches `{0}`.")]
+    #[error("No project in this organization matches \"{0}\".")]
     #[status(404)]
     ProjectNotFound(String),
-    /// A guest asked for an organization's page.
-    #[error("Sign in first: put `Authenticate` before `IdentifyOrganization` on the route.")]
+    /// A guest asked for an organization's page. Put `Authenticate` before
+    /// `IdentifyOrganization` on the route, so a guest is sent to sign in.
+    #[error("Sign in first.")]
     #[status(401)]
     Unauthenticated,
     /// The user isn't a member of the organization. It doesn't name the organization, which
     /// someone who tries its slug shouldn't learn.
     #[error(
-        "You aren't a member of this organization. Ask one of its admins to invite you, or switch to one of your own."
+        "You aren't a member of this organization. Ask its owner or an admin to invite you, or switch to one of your own."
     )]
     #[status(403)]
     NotAMember,
     /// A route behind [`RequireRole`](crate::RequireRole) for a member whose role is below it.
-    #[error(
-        "This page needs the `{role}` role, or a higher one, in this {level}. Ask one of its admins to give you that role."
-    )]
+    #[error("{}", missing_role(role, level))]
     #[status(403)]
     MissingRole {
         /// The role the route asks for.
@@ -127,15 +134,16 @@ pub enum Error {
     },
     /// A route behind [`RequirePermission`](crate::RequirePermission) for a member whose role
     /// doesn't have the permission.
-    #[error(
-        "This page needs the `{permission}` permission in this {level}, which your role doesn't have. Ask one of its admins for a role that has it."
-    )]
+    #[error("{}", missing_permission(permission, level, *owner_only))]
     #[status(403)]
     MissingPermission {
         /// The permission the route asks for, such as `invoices:update`.
         permission: &'static str,
         /// `organization` or `project`.
         level: &'static str,
+        /// Whether only the owner has it, as no role's permissions cover it, so the message
+        /// says to ask the owner rather than for a role.
+        owner_only: bool,
     },
     /// The organization is suspended, so its pages are closed until it's unsuspended.
     #[error(
@@ -164,9 +172,10 @@ pub enum Error {
         /// The organization's name.
         organization: String,
     },
-    /// The organization's plan has no seat left.
+    /// The organization's plan has no seat left. Raise it with `Plan::new(..).seats(..)` in the
+    /// application's [`PlanProvider`](crate::PlanProvider).
     #[error(
-        "{organization} has used all {seats} of its seats. Remove a member or revoke an invitation, or raise the plan's limit."
+        "{organization} has used all {seats} of its seats. Remove a member or revoke an invitation, or upgrade the plan."
     )]
     #[status(403)]
     SeatLimitReached {
@@ -175,10 +184,10 @@ pub enum Error {
         /// How many members the plan allows.
         seats: u64,
     },
-    /// The organization's plan allows no more of a limit, such as `projects`.
-    #[error(
-        "The {plan} plan allows {allowed} {limit}. Remove one, or move the organization to a plan with a higher `{limit}` limit: `Plan::new(..).max(\"{limit}\", ..)` in your `PlanProvider`."
-    )]
+    /// The organization's plan allows no more of a limit, such as `projects`. Raise it with
+    /// `Plan::new(..).max("projects", ..)` in the application's
+    /// [`PlanProvider`](crate::PlanProvider).
+    #[error("{}", plan_limit(plan, limit, *allowed))]
     #[status(403)]
     PlanLimitReached {
         /// The plan's name.
@@ -221,23 +230,23 @@ pub enum Error {
     #[error("No invitation matches this link. It may have been revoked; ask for a new one.")]
     #[status(404)]
     InvitationNotFound,
-    /// The organization's owner can't be removed, demoted or overridden.
+    /// The organization's owner can't be removed, demoted or overridden:
+    /// `organization.transfer_ownership(&new_owner)` moves the role first.
     #[error(
-        "The owner of {organization} can't lose that role. Transfer ownership first with `organization.transfer_ownership(&new_owner)`."
+        "The owner of {organization} keeps that role until they transfer ownership to someone else."
     )]
     #[status(409)]
     OwnerCannotChange {
         /// The organization's name.
         organization: String,
     },
-    /// Ownership moves with `transfer_ownership`, not with a role.
-    #[error(
-        "Make someone the owner with `organization.transfer_ownership(&user)`, not with `Role::Owner`."
-    )]
+    /// Ownership moves with `organization.transfer_ownership(&user)`, not with `Role::Owner`.
+    #[error("Nobody can be given the owner role: the owner transfers ownership instead.")]
     #[status(422)]
     OwnerIsTransferred,
-    /// A project's role needs the user in the organization first.
-    #[error("Add the user to {organization} first, with `organization.add_member(&user, role)`.")]
+    /// A project's role needs the user in the organization first, with
+    /// `organization.add_member(&user, role)`.
+    #[error("This user isn't a member of {organization}. Add them to it first.")]
     #[status(409)]
     NotInOrganization {
         /// The organization's name.
@@ -275,10 +284,8 @@ pub enum Error {
         /// The organization's name.
         organization: String,
     },
-    /// An impersonation is in progress already.
-    #[error(
-        "You're impersonating someone already. Leave that first with `auth.leave_impersonation()`."
-    )]
+    /// An impersonation is in progress already: `auth.leave_impersonation()` ends it.
+    #[error("You're impersonating someone already. Stop that first.")]
     #[status(409)]
     AlreadyImpersonating,
     /// There's no impersonation to leave.
@@ -294,23 +301,23 @@ pub enum Error {
     ProtectedFromImpersonation,
     /// A slug given to an organization or project that isn't lowercase letters, digits and
     /// dashes.
-    #[error("`{slug}` can't be a slug: use lowercase letters, digits and dashes, as `acme-inc`.")]
+    #[error(
+        "\"{slug}\" can't be a slug: use lowercase letters, digits and dashes, as in acme-inc."
+    )]
     #[status(422)]
     InvalidSlug {
         /// The slug.
         slug: String,
     },
     /// Not a domain name, such as a URL.
-    #[error("`{domain}` isn't a domain name: give the host alone, as `app.acme.com`.")]
+    #[error("\"{domain}\" isn't a domain name: give the host alone, as app.acme.com.")]
     #[status(422)]
     InvalidDomain {
         /// What was given.
         domain: String,
     },
-    /// The organization hasn't added the domain.
-    #[error(
-        "{organization} has no domain `{domain}`. Add it with `organization.domains().add(..)`."
-    )]
+    /// The organization hasn't added the domain, with `organization.domains().add(..)`.
+    #[error("{organization} has no domain {domain}. Add it first.")]
     #[status(404)]
     DomainNotFound {
         /// The domain.
@@ -318,18 +325,20 @@ pub enum Error {
         /// The organization's name.
         organization: String,
     },
-    /// Another organization has the domain verified.
+    /// Another organization has the domain verified, until the daily
+    /// `organization:verify-domains` finds its TXT record gone.
     #[error(
-        "`{domain}` is verified for another organization. It frees up once that one's TXT record is gone, at the next `organization:verify-domains`."
+        "{domain} is verified for another organization. It frees up once that organization's TXT record is gone, at the next daily check."
     )]
     #[status(409)]
     DomainTaken {
         /// The domain.
         domain: String,
     },
-    /// Joining by email domain needs the domain verified for the organization.
+    /// Joining by email domain needs the domain verified for the organization: publish the
+    /// `txt_record()` of `organization.domains().add(..)`, then `verify()` it.
     #[error(
-        "Verify `{domain}` before letting its addresses join: publish its TXT record, from `organization.domains().add(\"{domain}\")`, then `verify()` it."
+        "Verify {domain} before letting its addresses join: publish its TXT record at your DNS host, then verify it."
     )]
     #[status(409)]
     DomainNotVerified {
@@ -342,7 +351,7 @@ pub enum Error {
     EmailNotVerified,
     /// The organization doesn't take the user's email domain.
     #[error(
-        "{organization} doesn't let addresses like yours join. Ask one of its admins for an invitation."
+        "{organization} doesn't let addresses like yours join. Ask its owner or an admin for an invitation."
     )]
     #[status(403)]
     CannotJoin {
@@ -362,4 +371,207 @@ pub enum Error {
         "`switch_to` keeps the organization in the session, which only routes in the `web` group have. API clients send the `X-Organization` header instead."
     )]
     NoSession,
+}
+
+impl Error {
+    /// What the developer can do about a refusal, which its message, for the end user, leaves
+    /// out.
+    pub(crate) fn hint(&self) -> Option<String> {
+        Some(match self {
+            Self::CrossTenantWrite { .. } => {
+                "Write it inside `without_organization_scope(..)` if you mean to.".to_owned()
+            }
+            Self::NoOrganizationNamed => "`ORGANIZATION_RESOLVERS` lists where `IdentifyOrganization` looks; on a route with a session, the user belongs to no organization.".to_owned(),
+            Self::Unauthenticated => {
+                "Put `Authenticate` before `IdentifyOrganization` on the route.".to_owned()
+            }
+            Self::SeatLimitReached { .. } => {
+                "Raise it with `Plan::new(..).seats(..)` in your `PlanProvider`.".to_owned()
+            }
+            Self::PlanLimitReached { limit, .. } => {
+                format!("Raise it with `Plan::new(..).max(\"{limit}\", ..)` in your `PlanProvider`.")
+            }
+            Self::OwnerCannotChange { .. } => {
+                "Transfer ownership first with `organization.transfer_ownership(&new_owner)`."
+                    .to_owned()
+            }
+            Self::OwnerIsTransferred => "Make someone the owner with `organization.transfer_ownership(&user)`, not with `Role::Owner`.".to_owned(),
+            Self::NotInOrganization { .. } => {
+                "Add the user with `organization.add_member(&user, role)` first.".to_owned()
+            }
+            Self::AlreadyImpersonating => "Leave it with `auth.leave_impersonation()` first, as `leave_impersonation::<User>` does.".to_owned(),
+            Self::DomainNotFound { .. } => {
+                "Add it with `organization.domains().add(..)`.".to_owned()
+            }
+            Self::DomainTaken { .. } => {
+                "The daily `organization:verify-domains` checks the record again.".to_owned()
+            }
+            Self::DomainNotVerified { domain } => format!(
+                "Publish the `txt_record()` of `organization.domains().add(\"{domain}\")`, then `verify()` it."
+            ),
+            _ => return None,
+        })
+    }
+}
+
+/// The message, and the developer's hint, if the refusal has one.
+impl fmt::Debug for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = formatter.debug_struct("Error");
+        debug.field("message", &format_args!("{self}"));
+        if let Some(hint) = self.hint() {
+            debug.field("hint", &format_args!("{hint}"));
+        }
+        debug.finish()
+    }
+}
+
+fn missing_role(role: &str, level: &str) -> String {
+    if role == "owner" {
+        return format!("This page is for the owner of this {level}.");
+    }
+    format!(
+        "This page needs the {role} role, or a higher one, in this {level}. Ask its owner or an admin to give you that role."
+    )
+}
+
+fn missing_permission(permission: &str, level: &str, owner_only: bool) -> String {
+    if owner_only {
+        return format!(
+            "This page needs the {permission} permission in this {level}, which only its owner has. Ask its owner."
+        );
+    }
+    format!(
+        "This page needs the {permission} permission in this {level}, which your role doesn't have. Ask its owner or an admin for a role that has it."
+    )
+}
+
+fn plan_limit(plan: &str, limit: &str, allowed: u64) -> String {
+    if allowed == 0 {
+        return format!("The {plan} plan doesn't include {limit}. Upgrade the plan for them.");
+    }
+    format!(
+        "The {plan} plan allows no more {limit}: its limit is {allowed}. Remove one, or upgrade the plan."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_tells_the_user_what_to_do_and_the_developer_in_debug() {
+        let full = Error::PlanLimitReached {
+            plan: "free".into(),
+            limit: "projects".into(),
+            allowed: 1,
+        };
+        assert_eq!(
+            full.to_string(),
+            "The free plan allows no more projects: its limit is 1. Remove one, or upgrade the plan."
+        );
+        assert!(
+            format!("{full:?}")
+                .contains("`Plan::new(..).max(\"projects\", ..)` in your `PlanProvider`"),
+            "{full:?}"
+        );
+
+        let organization = || "Acme".to_owned();
+        let domain = || "acme.com".to_owned();
+        let refusals = [
+            Error::CrossTenantWrite {
+                model: "Invoice",
+                level: "organization",
+            },
+            Error::OrganizationNotFound("acme".into()),
+            Error::NoOrganizationNamed,
+            Error::ProjectNotFound("website".into()),
+            Error::Unauthenticated,
+            Error::NotAMember,
+            Error::MissingRole {
+                role: "admin",
+                level: "organization",
+            },
+            Error::MissingRole {
+                role: "owner",
+                level: "project",
+            },
+            Error::MissingPermission {
+                permission: "billing:view",
+                level: "organization",
+                owner_only: true,
+            },
+            Error::MissingPermission {
+                permission: "invoices:update",
+                level: "project",
+                owner_only: false,
+            },
+            Error::Suspended {
+                organization: organization(),
+            },
+            Error::AlreadyAMember {
+                organization: organization(),
+            },
+            Error::AlreadyInvited {
+                email: "dana@example.com".into(),
+                organization: organization(),
+            },
+            Error::SeatLimitReached {
+                organization: organization(),
+                seats: 3,
+            },
+            full.clone(),
+            Error::PlanLimitReached {
+                plan: "personal".into(),
+                limit: "projects".into(),
+                allowed: 0,
+            },
+            Error::InvitationExpired,
+            Error::InvitationClosed("revoked"),
+            Error::WrongRecipient {
+                email: "dana@example.com".into(),
+            },
+            Error::LinkCannotBeDeclined,
+            Error::InvitationNotFound,
+            Error::OwnerCannotChange {
+                organization: organization(),
+            },
+            Error::OwnerIsTransferred,
+            Error::NotInOrganization {
+                organization: organization(),
+            },
+            Error::CannotImpersonate {
+                organization: organization(),
+            },
+            Error::AlreadyImpersonating,
+            Error::NotImpersonating,
+            Error::ProtectedFromImpersonation,
+            Error::InvalidSlug {
+                slug: "Acme Inc".into(),
+            },
+            Error::InvalidDomain {
+                domain: "https://acme.com".into(),
+            },
+            Error::DomainNotFound {
+                domain: domain(),
+                organization: organization(),
+            },
+            Error::DomainTaken { domain: domain() },
+            Error::DomainNotVerified { domain: domain() },
+            Error::EmailNotVerified,
+            Error::CannotJoin {
+                organization: organization(),
+            },
+        ];
+        // A response shows these: no code in them, nor in any other a client gets...
+        for refusal in refusals {
+            let message = refusal.to_string();
+            let status = laravel::Error::from(refusal).status();
+            assert!(status.is_client_error(), "{message}: {status}");
+            assert!(
+                !message.contains(['`', '(']) && !message.contains("::"),
+                "{message}"
+            );
+        }
+    }
 }

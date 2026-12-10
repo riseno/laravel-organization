@@ -91,6 +91,33 @@ async fn trashing_keeps_the_rows_until_restored() {
 }
 
 #[laravel::test(app = common::create)]
+async fn scoped_projects_leave_the_trashed_ones_out() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+    create!(acme.projects() { name: "Website" }).await.unwrap();
+    let mut docs = create!(acme.projects() { name: "Docs" }).await.unwrap();
+    docs.trash().await.unwrap();
+    create!(globex.projects() { name: "Shop" }).await.unwrap();
+
+    let names = |projects: Vec<Project>| projects.into_iter().map(|project| project.name);
+    let (scoped, with_trashed, only_trashed) = acme
+        .execute(|| async {
+            let ordered = |query: laravel::db::Builder<Project>| query.order_by(Project::id).get();
+            Ok((
+                ordered(Project::scoped()).await?,
+                ordered(Project::with_trashed()).await?,
+                ordered(Project::only_trashed()).await?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(names(scoped).eq(["Website"]));
+    assert!(names(with_trashed).eq(["Website", "Docs"]));
+    assert!(names(only_trashed).eq(["Docs"]));
+}
+
+#[laravel::test(app = common::create)]
 async fn creating_and_trashing_dispatch_events() {
     let events = event::fake()
         .only::<OrganizationCreated>()

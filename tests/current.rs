@@ -463,7 +463,7 @@ async fn an_outsider_isnt_told_the_organizations_name(app: Application) {
         .await
         .assert_forbidden()
         .assert_dont_see("Acme")
-        .assert_see("Ask one of its admins to invite you");
+        .assert_see("Ask its owner or an admin to invite you");
     app.post("/organizations/acme/switch")
         .header("accept", "application/json")
         .acting_as(&sam)

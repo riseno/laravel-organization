@@ -339,9 +339,13 @@ impl Middleware for RequirePermission {
         let tenancy = tenancy().await?;
         let (role, level) = role_here(&tenancy, &request).await?;
         if !tenancy.grants(role, self.0) {
+            let owner_only = !crate::role::configured()
+                .into_iter()
+                .any(|role| role != Role::Owner && tenancy.grants(role, self.0));
             return Err(Error::MissingPermission {
                 permission: self.0,
                 level,
+                owner_only,
             }
             .into());
         }

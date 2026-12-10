@@ -6,7 +6,7 @@ mod common;
 use common::{error, organization, user};
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
-use laravel::time::Timestamp;
+use laravel::time::{Timestamp, ToSpan};
 use laravel_organization::prelude::*;
 use laravel_organization::{
     Error, OrganizationServiceProvider, Plan, PlanProvider, Unlimited, async_trait,
@@ -61,7 +61,15 @@ async fn projects_are_limited_by_the_plan() {
         ("free".into(), "projects".into(), 1)
     );
     assert_eq!(refused.status().as_u16(), 403);
-    assert!(refused.to_string().contains("max(\"projects\""));
+    assert_eq!(
+        refused.to_string(),
+        "The free plan allows no more projects: its limit is 1. Remove one, or upgrade the plan."
+    );
+    let debug = format!("{:?}", error(&refused));
+    assert!(
+        debug.contains("`Plan::new(..).max(\"projects\", ..)` in your `PlanProvider`"),
+        "{debug}"
+    );
 
     // A trashed project frees its place, and restoring it needs one again...
     website.trash().await.unwrap();
@@ -221,9 +229,12 @@ fn three_projects() -> OrganizationServiceProvider<common::User> {
 }
 
 /// Ten servers create a project each at once in an organization whose plan allows three, one of
-/// which it has from before the plan had a limit, so it has no place in the plan: the database
-/// refuses a create past the limit, so two more are made. A create that lost the race for a place
-/// tries again, as the README says, and takes another place or fails with `PlanLimitReached`.
+/// which it has from before the plan had a limit, so it has no place in the plan: two are made,
+/// and every create that lost the race for a place fails with `PlanLimitReached`, never at the
+/// database. On PostgreSQL and MySQL all but two create inside a transaction, as a request with
+/// row-level security does, which losing the race doesn't end. SQLite's transactions take their
+/// lock at their first write, so one that read first fails once another server wrote: there,
+/// none does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn servers_creating_projects_at_once_keep_to_the_plan() {
     let servers = common::servers_with(10, three_projects).await;
@@ -239,24 +250,21 @@ async fn servers_creating_projects_at_once_keep_to_the_plan() {
         .await;
     warm_up(&servers, &acme).await;
 
+    let sqlite = common::database_url().starts_with("sqlite:");
     let creates: Vec<_> = (0..servers.apps.len())
         .map(|server| {
             let app = servers.apps[server].clone();
             let acme = acme.clone();
             tokio::spawn(async move {
                 app.scope(async || {
-                    for _ in 0..10 {
-                        let name = format!("Project {server}");
-                        match create!(acme.projects() { name: name }).await {
-                            Ok(_) => return true,
-                            Err(lost) if laravel::db::is_unique_violation(&lost) => {}
-                            Err(refused) => {
-                                assert_eq!(limit_reached(&refused).2, 3);
-                                return false;
-                            }
-                        }
-                    }
-                    panic!("server {server} lost every race for a place");
+                    let name = format!("Project {server}");
+                    let create = async || create!(acme.projects() { name: name }).await;
+                    let created = if server > 1 && !sqlite {
+                        laravel::db::transaction(async |_| create().await).await
+                    } else {
+                        create().await
+                    };
+                    created.map(drop).map_err(|refused| limit_reached(&refused))
                 })
                 .await
             })
@@ -264,7 +272,10 @@ async fn servers_creating_projects_at_once_keep_to_the_plan() {
         .collect();
     let mut made = 0;
     for create in creates {
-        made += usize::from(create.await.unwrap());
+        match create.await.unwrap() {
+            Ok(()) => made += 1,
+            Err(refused) => assert_eq!(refused, ("three".into(), "projects".into(), 3)),
+        }
     }
 
     let projects = not_trashed(&servers, &acme).await;
@@ -274,8 +285,7 @@ async fn servers_creating_projects_at_once_keep_to_the_plan() {
 /// Ten servers restore a trashed project each at once, with one place left in the plan: one is
 /// restored, and the others, whose restore looks again after losing the race, fail with
 /// `PlanLimitReached`. All but two restore inside a transaction, as a request with row-level
-/// security does, which losing the race doesn't end; but not on MySQL, whose transaction reads
-/// keep to its snapshot, so looking again there finds the same place free (the decisions' limits).
+/// security does, which losing the race doesn't end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn servers_restoring_projects_at_once_keep_to_the_plan() {
     let servers = common::servers_with(10, three_projects).await;
@@ -297,7 +307,6 @@ async fn servers_restoring_projects_at_once_keep_to_the_plan() {
         .await;
     warm_up(&servers, &acme).await;
 
-    let mysql = common::database_url().starts_with("mysql:");
     let restores: Vec<_> = trashed
         .into_iter()
         .enumerate()
@@ -305,7 +314,7 @@ async fn servers_restoring_projects_at_once_keep_to_the_plan() {
             let app = servers.apps[server].clone();
             tokio::spawn(async move {
                 app.scope(async || {
-                    let restored = if server > 1 && !mysql {
+                    let restored = if server > 1 {
                         laravel::db::transaction(async |_| project.restore().await).await
                     } else {
                         project.restore().await
@@ -326,6 +335,31 @@ async fn servers_restoring_projects_at_once_keep_to_the_plan() {
 
     let projects = not_trashed(&servers, &acme).await;
     assert_eq!((restored, projects), (1, 3));
+}
+
+/// A create whose insert fails after its hook claimed a place, as one with a slug the
+/// organization has does, leaves the claim: it holds the place for a minute, for a create still
+/// on its way, then the next create takes it.
+#[laravel::test(app = free_and_pro)]
+async fn a_place_claimed_by_a_create_that_failed_is_free_again_a_minute_later(app: Application) {
+    let taylor = user("Taylor").await;
+    let mut acme = organization("Acme", &taylor).await;
+    acme.settings_mut().set("plan", "pro").await.unwrap();
+    create!(acme.projects() { name: "Website" }).await.unwrap();
+    let taken = create!(acme.projects() { name: "Website 2", slug: "website" })
+        .await
+        .unwrap_err();
+    assert!(laravel::db::is_unique_violation(&taken), "{taken}");
+    create!(acme.projects() { name: "Docs" }).await.unwrap();
+
+    let refused = create!(acme.projects() { name: "Blog" }).await.unwrap_err();
+    assert_eq!(
+        limit_reached(&refused),
+        ("pro".into(), "projects".into(), 3)
+    );
+    app.travel(2.minutes());
+    create!(acme.projects() { name: "Blog" }).await.unwrap();
+    assert_eq!(acme.projects().count().await.unwrap(), 3);
 }
 
 /// How many of the organization's projects aren't trashed, as another server reads them.

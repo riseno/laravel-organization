@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
+
 use common::{Invoice, User, organization, user};
 use laravel::auth::{Authorizable, policy};
 use laravel::model::create;
@@ -224,6 +226,86 @@ async fn without_permissions_listed_only_the_owner_has_any() {
     assert!(!dana.can(TaskPolicy::create, &website).await.unwrap());
 }
 
+/// Admins may manage tasks, and nobody but the owner may update invoices.
+fn admins_with_tasks() -> Application {
+    common::configure_with(OrganizationServiceProvider::new().permissions(Role::Admin, ["tasks:*"]))
+        .create()
+}
+
+#[laravel::test(app = admins_with_tasks)]
+async fn a_permission_only_the_owner_has_says_to_ask_the_owner(app: Application) {
+    let taylor = user("Taylor").await;
+    let dana = user("Dana").await;
+    let acme = organization("Acme", &taylor).await;
+    acme.add_member(&dana, Role::Admin).await.unwrap();
+
+    app.get("/acme/invoices/edit")
+        .header("accept", "application/json")
+        .acting_as(&dana)
+        .await
+        .assert_forbidden()
+        .assert_json_path(
+            "message",
+            "This page needs the invoices:update permission in this organization, which only its owner has. Ask its owner.",
+        );
+}
+
+/// The log lines of the package's own target, on this thread.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Log {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target() == "laravel_organization" {
+            let mut line = format!("{} ", event.metadata().level());
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    line += &format!("{field}={value:?} ");
+                },
+            );
+            self.0.lock().unwrap().push(line);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[laravel::test(app = with_permissions)]
+async fn a_refusal_logs_what_the_developer_can_do(app: Application) {
+    let taylor = user("Taylor").await;
+    organization("Acme", &taylor).await;
+    let log = Log::default();
+    let _logging = tracing::subscriber::set_default(log.clone());
+
+    app.get("/acme/unauthenticated")
+        .header("accept", "application/json")
+        .await
+        .assert_status(401)
+        .assert_json_path("message", "Sign in first.");
+    app.get("/acme/unauthenticated")
+        .header("accept", "application/json")
+        .acting_as(&taylor)
+        .await
+        .assert_ok();
+
+    let lines = log.0.lock().unwrap().clone();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("DEBUG "), "{lines:?}");
+    assert!(
+        lines[0].contains("before `IdentifyOrganization`"),
+        "{lines:?}"
+    );
+    assert!(lines[0].contains("Sign in first."), "{lines:?}");
+}
+
 #[laravel::test]
 async fn permissions_the_roles_cant_have_stop_the_application_from_booting() {
     for (provider, expected) in [
@@ -273,12 +355,18 @@ async fn route_middleware_refuses_a_missing_role_or_permission_with_a_403_that_n
     get("/acme/members", &dana)
         .await
         .assert_forbidden()
-        .assert_see("needs the `admin` role, or a higher one, in this organization");
+        .assert_json_path(
+            "message",
+            "This page needs the admin role, or a higher one, in this organization. Ask its owner or an admin to give you that role.",
+        );
     get("/acme/invoices/edit", &dana).await.assert_ok();
     get("/acme/invoices/edit", &sam)
         .await
         .assert_forbidden()
-        .assert_see("needs the `invoices:update` permission in this organization");
+        .assert_json_path(
+            "message",
+            "This page needs the invoices:update permission in this organization, which your role doesn't have. Ask its owner or an admin for a role that has it.",
+        );
 
     // In a project, by the role there: Sam's override in Website, Member in Docs...
     get("/acme/projects/website/settings", &sam)
@@ -292,7 +380,7 @@ async fn route_middleware_refuses_a_missing_role_or_permission_with_a_403_that_n
     get("/acme/projects/website/tasks/new", &dana)
         .await
         .assert_forbidden()
-        .assert_see("`tasks:create`");
+        .assert_see("the tasks:create permission in this project");
 
     // A role the application doesn't have is a mistake to fix, not a 403...
     get("/acme/audits", &taylor)

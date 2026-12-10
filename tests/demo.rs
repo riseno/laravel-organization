@@ -56,7 +56,7 @@ async fn the_demo_walks_through_an_account(app: Application) {
         .json(json!({ "name": "Docs" }))
         .await
         .assert_forbidden()
-        .assert_json_path("message", "The free plan allows 1 projects. Remove one, or move the organization to a plan with a higher `projects` limit: `Plan::new(..).max(\"projects\", ..)` in your `PlanProvider`.");
+        .assert_json_path("message", "The free plan allows no more projects: its limit is 1. Remove one, or upgrade the plan.");
 
     // Notes go to the current organization, each unique there.
     app.post("/notes")

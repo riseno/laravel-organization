@@ -192,9 +192,11 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
         self
     }
 
-    /// Runs each request behind [`IdentifyOrganization`](crate::IdentifyOrganization) in a
-    /// transaction that sets the organization for PostgreSQL's row-level security, which
-    /// [`rls::enable`](crate::rls::enable) gives a table. On MySQL and SQLite it does nothing.
+    /// Runs each request behind [`IdentifyOrganization`](crate::IdentifyOrganization), each
+    /// attempt of a job with [`InOrganization`](struct@crate::InOrganization), and the work of
+    /// [`execute`](crate::Organization::execute) in a transaction that sets the organization for
+    /// PostgreSQL's row-level security, which [`rls::enable`](crate::rls::enable) gives a table. A
+    /// job or `execute` that fails rolls back. On MySQL and SQLite it does nothing.
     ///
     /// ```no_run
     /// # use laravel::model::model;
@@ -242,6 +244,13 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
             dns: Arc::clone(&self.dns),
             fake_dns: Mutex::default(),
             rls: self.rls,
+        });
+        // A refusal's message is the end user's; what the developer can do goes to the log...
+        app.errors().render(|error: &Error, _: &Request, _| {
+            if let Some(hint) = error.hint() {
+                tracing::debug!(target: "laravel_organization", hint, "{error}");
+            }
+            None::<laravel::http::Response>
         });
         app.migrations().add(migrations());
         if projects {

@@ -88,7 +88,7 @@ impl laravel_organization::HasOrganizations for User {}
 laravel migrate
 ```
 
-- The provider adds the package's tables (`organizations`, `projects`, `memberships`, `invitations`, `organization_domains`, `organization_audit`), the `organization:*` commands, its views (the invitation email and the impersonation banner), and the guard that fails unscoped queries.
+- The provider adds the package's tables (`organizations`, `projects`, `project_plan_slots`, `memberships`, `invitations`, `organization_domains`, `organization_audit`), the `organization:*` commands, its views (the invitation email and the impersonation banner), and the guard that fails unscoped queries.
 - `User`'s key may be the `u64` that `laravel new` generates, or an `i64`. The package keeps user keys as `i64`, so `user.user_id()` is the one to compare with a `Member`'s `user_id` or to give an organization's `owner_id`.
 - The package's migrations are named `0001_01_02_*`, so they run after the framework's `0001_01_01_*` ones and before the application's own, whatever their dates: a migration of yours can reference `organizations` or `projects` in a foreign key.
 - `use laravel_organization::prelude::*;` brings the traits and types into scope.
@@ -114,6 +114,7 @@ assert_eq!(website.owner_id, user.user_id()); // the organization's owner unless
 - A slug is unique: among organizations for an organization, within its organization for a project. A taken one gets `-2`, `-3` and so on.
 - A slug is lowercase letters, digits and dashes, since it goes in URLs, subdomains, headers and file names. One made from the name is transliterated to ASCII first, as Laravel's `Str::slug` does, so "Café Noir" is `cafe-noir`, "Großbäckerei Müller" `grossbackerei-muller` and "北京烤鸭" `bei-jing-kao-ya`, and is `organization` when nothing is left. One you give, at a create or a rename, fails with `InvalidSlug` unless it's those already.
 - Route model binding finds both by slug, as in `/{organization}/projects/{project}`.
+- `Project::scoped()` reads the current organization's projects that aren't trashed, as Laravel's soft deletes do; `Project::with_trashed()` reads them all, and `Project::only_trashed()` the trashed ones.
 - Trashing, suspending, purging and exporting are under [Lifecycle](#lifecycle).
 
 **Organizations only.** Set `ORGANIZATION_PROJECTS=false`: the `projects` table isn't created, requests don't name a project, and creating one fails with `ProjectsTurnedOff`.
@@ -179,7 +180,7 @@ acme.remove_member(&dana).await?;              // out of Acme and its projects
 - `user.organizations()` lists what the user owns or belongs to; `user.is_member_of(&acme)` and `user.owns(&acme)` answer the obvious.
 - The owner can't be removed, demoted or overridden. `acme.transfer_ownership(&dana)` makes a member the owner, and the previous owner becomes the highest role below owner.
 - A project role needs the user in the organization first.
-- Deleting a user trashes the organizations they own, their personal one too, as Jetstream's `DeleteUser` deletes their teams, with an `OrganizationTrashed` each, and removes their memberships of the others. A trashed one keeps its members and can be restored until it's [purged](#lifecycle).
+- Deleting a user trashes the organizations they own, their personal one too, as Jetstream's `DeleteUser` deletes their teams, with an `OrganizationTrashed` each, and removes their memberships of the others. A trashed one keeps its members and can be restored until it's [purged](#lifecycle). It takes `user.delete()` or `User::destroy(..)`: a query delete, as `User::query().filter(..).delete()`, runs no model events, so it leaves the organizations as they are.
 
 **Roles of your own.** The roles are `Role::Owner`, `Role::Admin` and `Role::Member` by default. List your own, highest first:
 
@@ -191,7 +192,7 @@ OrganizationServiceProvider::<User>::new().roles([Role::Owner, Role::Admin, BILL
 
 An enum of your own works too, through `From<YourRole> for Role`. A role that isn't listed is refused with `UnknownRole`, and so is a list without `Role::Owner`, when the application starts. What each role may do is under [Permissions](#permissions).
 
-**A role in a form.** `Role` is a form field: it takes a configured role's name, never `owner`, which only `transfer_ownership` gives, and any other value fails the field:
+**A role in a form.** `Role` is a form field: it takes a configured role's name, never `owner`, which only `transfer_ownership` gives, and any other value fails the field with Laravel's "The selected role is invalid.":
 
 ```rust
 #[laravel::input]
@@ -203,6 +204,8 @@ pub struct InviteMember {
     role: Role,
 }
 ```
+
+To list the roles in that message, give the field its own: `#[validate(required, invalid = "The role must be one of: admin, member.")]`.
 
 ## Permissions
 
@@ -221,6 +224,7 @@ dana.permissions_in(&website).await?;                      // ["invoices:view", 
 ```
 
 - A permission is parts separated by `:`, as `invoices:update`. A `*` part stands for any one part, and a last `*` for all the rest: `invoices:*` covers `invoices:update` and `invoices:lines:delete`, `*:create` each `..:create`, as in Jetstream, and `*` every permission.
+- A list says what a role may do, never what it may not: there are no exclusions, as in Jetstream, so "everything but billing" is a list of the rest, as `["invoices:*", "projects:*", "members:*"]`.
 - The owner has every permission, so `permissions_in` gives them `["*"]`, and someone who isn't a member has none. A role has the permissions listed for it, not those of the roles below it.
 - Without `.permissions(..)`, only the owner has any. A list for a role that `.roles` doesn't have, for `Role::Owner`, or with an empty part, as `invoices:`, stops the application from booting.
 
@@ -244,7 +248,7 @@ route.middleware((Authenticate, IdentifyOrganization)).group(|route| {
 });
 ```
 
-- A member without it gets a `403` that names what's missing, `MissingRole` or `MissingPermission`: "This page needs the `invoices:update` permission in this organization, which your role doesn't have. Ask one of its admins for a role that has it."
+- A member without it gets a `403` that names what's missing and who can help, `MissingRole` or `MissingPermission`: "This page needs the invoices:update permission in this organization, which your role doesn't have. Ask its owner or an admin for a role that has it." A permission only the owner has, as no role's list covers it, says "which only its owner has. Ask its owner."
 - Without `IdentifyOrganization` before them, nothing is current to ask about, and they fail with `NoCurrentOrganization`.
 
 ## Invitations
@@ -352,7 +356,7 @@ impl SendInvoices {
     }
 }
 ```
-- Instead of failing, `InOrganization.delete_when_missing()` deletes a job whose organization or project is trashed or deleted, as Laravel's `$deleteWhenMissingModels` does, and `InOrganization.release_when_suspended(10.minutes())` puts one back on the queue while its organization is suspended, counting toward its tries; a job may use both.
+- Instead of failing, `InOrganization.delete_when_missing()` deletes a job whose organization or project is trashed or deleted, as Laravel's `$deleteWhenMissingModels` does, and `InOrganization.release_when_suspended(10.minutes())` puts one back on the queue while its organization is suspended; a job may use both. A release counts toward the job's tries, as in Laravel, so give such a job a window, as `#[job(retry_for = 1.days())]`, or `tries`: with the default single try, it fails for good on the run after its release.
 - `execute`'s organization is current for its work alone: `execute`s at once, as `join_all` over organizations runs them, each see their own, and so do the jobs they dispatch and their log lines. Its work returns a `laravel::Result`, as `db::transaction`'s callback does, and `organization.execute` and `project.execute` both return it.
 - A task spawned with `laravel::task::spawn` shares the request's context, so it runs in the request's organization. One spawned inside `execute` doesn't run in `execute`'s: call `execute` inside the task. `without_organization_scope` doesn't carry into spawned tasks, nor into futures running beside it.
 
@@ -503,8 +507,8 @@ plan.authorize("invoices", count + 1)?;       // Err(PlanLimitReached) past `max
 ```
 
 - The package checks `seats` when a member joins, by invitation, link, `add_member` or `join`, and `projects` when a project is created or restored, counting those not trashed.
-- The `projects` limit holds across servers: each project not trashed takes a place in the plan, unique in its organization, so of two creates at once for the last place the database refuses one, with a unique violation, and trying it again fails with `PlanLimitReached`. A restore that loses the race looks again itself.
-- Past a limit, it fails with `PlanLimitReached` (`SeatLimitReached` for seats), a `403` that names the plan and the limit.
+- The `projects` limit holds across servers: each project not trashed takes a place in the plan, claimed before the project is written, so of creates or restores at once for the last place one gets it and the others fail with `PlanLimitReached`, inside a transaction too, as a request with [row-level security](#row-level-security) runs in. A create that fails after its claim, as one whose slug is taken, holds its place for a minute.
+- Past a limit, it fails with `PlanLimitReached` (`SeatLimitReached` for seats), a `403` whose message names the plan and the limit and tells the user to remove one or upgrade the plan. What you can do, as raising the limit in your `PlanProvider`, is in the error's `Debug` and in the log, at `debug`.
 - With no plans, every organization is on `Plan::unlimited()`.
 - The `plan` setting sits beside the organization's other settings: if your app lets its admins change settings, they could pick their own plan, so keep plans in a `PlanProvider` of your own, as below.
 
@@ -541,7 +545,7 @@ website.settings_mut().set("theme", "dark").await?;                 // a project
 - `set` and `forget` change the settings as the database has them, with the row locked, so requests on any servers that set different keys at once keep every one, and the model is then the row as saved.
 - A value that doesn't decode as the type asked for fails with `InvalidSetting`, naming the key.
 
-**Feature flags.** Organizations and projects are scopes for the framework's feature flags, as a team is in its guide: a `#[flag]` that takes `&Organization` is checked and changed per organization, and kept as `Organization|{id}` in the application's `FEATURE_STORE`:
+**Feature flags.** Organizations and projects are scopes for the framework's feature flags, as a team is in its guide: a `#[flag]` that takes `&Organization` is checked and changed per organization, and kept as `Organization|{id}` in the application's `FEATURE_STORE`. With the `database` store, the default, add the framework's `features` table: a migration whose body is `laravel::feature::table!();`.
 
 ```rust
 #[flag]
@@ -576,6 +580,17 @@ acme.purge().await?;        // now
 - **Trashed:** soft deleted, so it resolves to no request and lists in no user's organizations. `delete()` instead removes the row and, through foreign keys, everything that belongs to it.
 - **Purged:** deleted with its memberships, invitations, projects and every scoped model's rows, project models' first, its files on the default disk, and, with the `database` feature store, its and its projects' feature flag values. A scoped table doesn't need `cascade_on_delete`: a table whose rows another table's foreign key holds up is purged again after that one. The provider schedules `organization:purge` daily, on one runner.
 - **Exported:** the organization, its `memberships` and `invitations`, and each scoped model's table, every row serialized through its model, so `#[serde(skip)]` columns, such as an invitation's token hash, stay out.
+
+**A trashed project** is out of `Project::scoped()` and resolves to no `{project}` route, so a route that restores it names it by its key, from `Project::only_trashed()`:
+
+```rust
+// POST /o/{organization}/trashed-projects/{id}/restore, behind IdentifyOrganization
+pub async fn restore(Params((_, id)): Params<(String, i64)>) -> laravel::Result<Json<Project>> {
+    let mut project = Project::only_trashed().find_or_fail(id).await?;
+    project.restore().await?;   // PlanLimitReached, a 403, when the plan has no place left
+    Ok(Json(project))
+}
+```
 
 ## Custom domains
 
@@ -696,8 +711,12 @@ Members may `view`, admins may manage, and the owner may `delete` and `transfer_
 #[policy]
 impl InvoicePolicy {
     pub async fn update(user: &User, invoice: &Invoice) -> laravel::Result<bool> {
-        let organization = Organization::find_or_fail(invoice.organization_id).await?;
-        user.has_role_in(&organization, Role::Admin).await
+        match Organization::current() {   // the request's, read once by IdentifyOrganization
+            Some(organization) if organization.id == invoice.organization_id => {
+                user.has_role_in(&organization, Role::Admin).await
+            }
+            _ => Ok(false),
+        }
     }
 }
 ```

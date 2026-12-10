@@ -28,7 +28,8 @@ use crate::{Error, OrganizationConfig};
 ///
 /// A role is a form field too: it accepts the name of a configured role, never `owner`, which only
 /// [`transfer_ownership`](crate::Organization::transfer_ownership) gives, and any other name fails
-/// the field as a value of the wrong type does:
+/// the field with Laravel's "The selected role is invalid.". Its `invalid` message can list the
+/// roles instead:
 ///
 /// ```no_run
 /// use laravel_organization::Role;
@@ -38,7 +39,7 @@ use crate::{Error, OrganizationConfig};
 /// pub struct InviteMember {
 ///     #[validate(required, email)]
 ///     email: String,
-///     #[validate(required)]
+///     #[validate(required, invalid = "The role must be one of: admin, member.")]
 ///     role: Role,
 /// }
 /// ```
@@ -216,14 +217,15 @@ impl Serialize for Role {
     }
 }
 
-/// Deserializes a role a caller may give, as from a form: a configured one, not the owner. The
-/// database's rows decode through [`Decode`], which takes the owner too.
+/// Deserializes a role a caller may give, as from a form: a configured one, not the owner, else
+/// an unknown choice, which a form words "The selected role is invalid.". The database's rows
+/// decode through [`Decode`], which takes the owner too.
 impl<'de> Deserialize<'de> for Role {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let name = String::deserialize(deserializer)?;
         match Self::from_name(&name) {
-            Ok(Self::Owner) => Err(serde::de::Error::custom(Error::OwnerIsTransferred)),
-            role => role.map_err(serde::de::Error::custom),
+            Ok(role) if role != Self::Owner => Ok(role),
+            _ => Err(serde::de::Error::unknown_variant(&name, &[])),
         }
     }
 }

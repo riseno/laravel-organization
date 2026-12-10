@@ -354,6 +354,9 @@ fn routes(route: &mut Router) {
     route
         .get("/{organization}/unidentified", whoami)
         .middleware((Authenticate, RequireRole(Role::Admin)));
+    route
+        .get("/{organization}/unauthenticated", whoami)
+        .middleware(IdentifyOrganization);
     route.middleware(Authenticate).group(|route| {
         route.post("/organizations/{organization}/switch", switch);
         route.get("/me", me);

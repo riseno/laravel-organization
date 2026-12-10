@@ -347,7 +347,8 @@ async fn members_come_with_their_users() {
     );
 }
 
-/// A role is a form field: a configured role's name, never the owner's, and nothing else.
+/// A role is a form field: a configured role's name, never the owner's, and nothing else, which
+/// fails with Laravel's message for an unknown choice.
 #[laravel::test(app = app_with_billing)]
 async fn a_role_form_field_takes_the_configured_roles_but_the_owner(app: Application) {
     for role in ["admin", "member", "billing"] {
@@ -357,10 +358,14 @@ async fn a_role_form_field_takes_the_configured_roles_but_the_owner(app: Applica
             .assert_ok()
             .assert_see(role);
     }
-    for role in ["owner", "superuser", ""] {
+    for role in ["owner", "superuser"] {
         app.post("/role-form")
             .json(json!({ "role": role }))
             .await
-            .assert_invalid(&["role"]);
+            .assert_invalid_messages(&[("role", "The selected role is invalid.")]);
     }
+    app.post("/role-form")
+        .json(json!({ "role": "" }))
+        .await
+        .assert_invalid(&["role"]);
 }

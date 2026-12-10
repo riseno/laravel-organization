@@ -38,7 +38,8 @@ use crate::{Error, Organization, Project, central, http::current, service_provid
 ///
 /// Instead of failing, a job may be deleted when its tenant is missing, as Laravel's
 /// `$deleteWhenMissingModels` deletes one, and put back on the queue while the organization is
-/// suspended, as `$this->release()` does; a job may do both:
+/// suspended, as `$this->release()` does, which needs a job that may run more than once, as with
+/// `retry_for`; a job may do both:
 ///
 /// ```no_run
 /// # use laravel::queue::{Queueable, job};
@@ -47,7 +48,7 @@ use crate::{Error, Organization, Project, central, http::current, service_provid
 /// # #[derive(Queueable)]
 /// # pub struct SendInvoices;
 ///
-/// #[job]
+/// #[job(retry_for = 1.days())]
 /// impl SendInvoices {
 ///     fn middleware(&self) -> InOrganization {
 ///         InOrganization
@@ -97,15 +98,24 @@ impl InOrganization {
     }
 
     /// Puts the job back on its queue, to run again after `delay`, while its organization is
-    /// suspended, as `$this->release()` does. Each run counts toward the job's tries, so a job
-    /// still suspended after its last one fails.
+    /// suspended, as `$this->release()` does. Each run counts toward the job's tries, as releases
+    /// do in Laravel, so give the job a window with `retry_for`, or `tries`: a job of the default
+    /// one try fails for good on the run after its release, and one still suspended after its
+    /// last try fails.
     ///
     /// ```no_run
-    /// # use laravel_organization::InOrganization;
+    /// # use laravel::queue::{Queueable, job};
     /// use laravel::time::ToSpan;
+    /// use laravel_organization::InOrganization;
+    /// # #[derive(Queueable)]
+    /// # pub struct SendInvoices;
     ///
-    /// fn middleware() -> InOrganization {
-    ///     InOrganization.release_when_suspended(10.minutes())
+    /// #[job(retry_for = 1.days())] // released every 10 minutes, for up to a day
+    /// impl SendInvoices {
+    ///     fn middleware(&self) -> InOrganization {
+    ///         InOrganization.release_when_suspended(10.minutes())
+    ///     }
+    ///     # async fn handle(self) {}
     /// }
     /// ```
     #[must_use]

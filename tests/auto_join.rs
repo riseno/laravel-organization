@@ -99,7 +99,9 @@ async fn the_domain_must_be_verified_for_the_organization() {
     acme.domains().add("gmail.test").await.unwrap();
     let refused = acme.auto_join("gmail.test").await.unwrap_err();
     assert!(matches!(error(&refused), Error::DomainNotVerified { .. }));
-    assert!(refused.to_string().contains("domains().add"));
+    assert!(!refused.to_string().contains("domains().add"), "{refused}");
+    let debug = format!("{:?}", error(&refused));
+    assert!(debug.contains("domains().add"), "{debug}");
     let missing = acme.auto_join("never.added.test").await.unwrap_err();
     assert!(matches!(error(&missing), Error::DomainNotFound { .. }));
 }

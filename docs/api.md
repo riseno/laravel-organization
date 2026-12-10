@@ -10,7 +10,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | --- | --- | --- |
 | `OrganizationServiceProvider<U>` | `::<User>::new()` | Registers migrations, commands, the invitation view, events, the session the switcher uses, and the guard |
 | | `.roles([Role, ..])` | The roles, highest first; must include `Role::Owner` |
-| | `.permissions(role, [permission, ..])` | What members with `role` may do, as `invoices:update`; a `*` part is any one part, a last `*` the rest. The owner has every permission, a role without a list none |
+| | `.permissions(role, [permission, ..])` | What members with `role` may do, as `invoices:update`; a `*` part is any one part, a last `*` the rest, and there are no exclusions. The owner has every permission, a role without a list none |
 | | `.plans(impl PlanProvider)` | Seats and limits: a list, `[Plan, ..]`, or a provider of your own; `Unlimited` by default |
 | | `.isolation(impl Isolation)` | How tenants are kept apart: `SharedDatabase` by default, or `DatabasePerOrganization` |
 | | `.dns(impl Dns)` | Where custom domains' TXT records are looked up; `SystemDns` by default |
@@ -37,15 +37,17 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.transfer_ownership(&user)` | Make a member the owner; the old owner becomes the highest role below owner |
 | | `.invite(email) -> PendingInvitation` | Start an email invitation |
 | | `.invite_link() -> PendingInviteLink` | Start an invitation link |
-| `Project` | `#[model]`, `#[belongs_to_organization]`: `id, organization_id, owner_id, name, slug, settings, plan_slot, deleted_at, created_at, updated_at` | Created with `create!(org.projects() { name })`; slug unique in the organization, lowercase letters, digits and dashes; owner defaults to the organization's; `plan_slot` is its place in the plan's `projects`, unique in the organization (`None` while trashed or without a limit) |
+| `Project` | `#[model]`, `#[belongs_to_organization]`: `id, organization_id, owner_id, name, slug, settings, plan_slot, deleted_at, created_at, updated_at` | Created with `create!(org.projects() { name })`; slug unique in the organization, lowercase letters, digits and dashes; owner defaults to the organization's; `plan_slot` is its place in the plan's `projects`, claimed in `project_plan_slots` before the write and unique in the organization (`None` while trashed or without a limit) |
+| | `Project::scoped() -> Builder<Project>` | The current organization's projects that aren't trashed, as soft deletes |
+| | `Project::with_trashed()`, `Project::only_trashed()` | Trashed ones too, or those alone, as Laravel's `withTrashed()` and `onlyTrashed()`: `Project::only_trashed().find_or_fail(id)` for a restore route |
 | | `Project::current() -> Option<Project>` | The current project |
 | | `.execute(\|\| work).await -> Result<T>` | Run `work` with this project and its organization current, as `Organization::execute` does |
-| | `.trash()`, `.restore()`, `.trashed()` | Soft deletes: trashing frees the project's place in the plan, and restoring takes one, else `PlanLimitReached` |
+| | `.trash()`, `.restore()`, `.trashed()` | Soft deletes: trashing frees the project's place in the plan, and restoring claims one, else `PlanLimitReached`; a `{project}` route doesn't resolve a trashed project |
 | | `.organization()` | Relation query |
 | `HasSettings` | `.settings() -> Settings`, `.settings_mut() -> SettingsMut` | On `Organization` and `Project`: to read from `&self`, and to change from `&mut self` |
 | `Settings` | `.get::<T>(key) -> Option<T>`, `.get_or(key, default) -> T`, `.has(key) -> bool` | Read the `settings` column by dot path, as `billing.currency` |
 | `SettingsMut` | `.set(key, value)`, `.forget(key)` | Change it as the database has it, with the row locked, save it, and refresh the model |
-| `HasFeatures` (the framework's) | `.features().active(flag)`, `.activate(flag)`, .. | Implemented for `Organization` (`Organization\|{id}`) and `Project` (`Project\|{id}`) |
+| `HasFeatures` (the framework's) | `.features().active(flag)`, `.activate(flag)`, .. | Implemented for `Organization` (`Organization\|{id}`) and `Project` (`Project\|{id}`); the `database` store needs the framework's `features` table, a migration of `laravel::feature::table!();` |
 | `Tenant` | trait: `LEVEL`, `organization_id()`, `owner_id()`, `parents()` | A level with members; implemented by `Organization`, `Project`, and an app's own level, such as an `Environment` marked `#[belongs_to_project]` and bound with `Scoped<Environment>` |
 | | `.members() -> Members` | Everyone with a role here, owner first; await it for `Vec<Member>` |
 | `Members` | `.with_users::<User>() -> Vec<MemberWithUser<User>>` | Each member with their user, in the same order |
@@ -69,7 +71,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.owns(&organization) -> bool` | Is the owner |
 | | `.switch_to(&organization)` | Make it current and keep it in the session |
 | | `.invitation_email() -> Option<String>` | The `email` column; override for another source |
-| `Role` | `Owner`, `Admin`, `Member`, `Custom(&'static str)` | Compares and stores by name; a form field that takes a configured role but `owner` |
+| `Role` | `Owner`, `Admin`, `Member`, `Custom(&'static str)` | Compares and stores by name; a form field that takes a configured role but `owner`, and fails another with "The selected role is invalid.", which the field's `invalid = ".."` replaces |
 | | `Role::custom(name)`, `.name()`, `Role::DEFAULT` | A role of your own, its name, the default list |
 
 ## Invitations
@@ -135,7 +137,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `without_organization_scope(future).await` | fn | Run `future` with the tenant checks off |
 | `InOrganization` | job middleware | Return it from a job's `middleware`: each attempt reloads the organization and project it was dispatched in and makes them current, and fails the job for good with `TenantGone` or `Suspended`. A job without it runs in none |
 | | `.delete_when_missing()` | Delete the job instead when its organization or project is trashed or deleted, as `$deleteWhenMissingModels` |
-| | `.release_when_suspended(delay)` | Put the job back on the queue for `delay` instead while its organization is suspended; counts toward its tries |
+| | `.release_when_suspended(delay)` | Put the job back on the queue for `delay` instead while its organization is suspended; counts toward its tries, so give the job `retry_for` or `tries`: with one try it fails on the run after the release |
 
 ## Scoped models
 
@@ -143,7 +145,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | --- | --- | --- |
 | `#[belongs_to_organization]` | attribute above `#[model]`, needs `organization_id: i64` | Implements `BelongsToTenant`, adds the hooks, registers the table with the guard |
 | `#[belongs_to_project]` | attribute above `#[model]`, needs `project_id: i64` | The same for the current project, plus `BelongsToProject` |
-| `BelongsToTenant` | `M::scoped() -> Builder<M>` | The current tenant's rows |
+| `BelongsToTenant` | `M::scoped() -> Builder<M>` | The current tenant's rows; `Project`'s leave the trashed out |
 | | `M::tenant_scope() -> Condition` | The condition, for relations and eager loads |
 | | `M::without_organization_scope() -> Builder<M>` | Every tenant's rows |
 | `BelongsToProject` | `M::without_project_scope() -> Builder<M>` | Every project's rows in the current organization |
@@ -204,7 +206,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | --- | --- | --- |
 | `OrganizationCreated` | `organization` | After every create of the model |
 | `ProjectCreated` | `project` | After every create of the model |
-| `OrganizationTrashed`, `OrganizationRestored` | `organization` | `trash()` and `restore()`; deleting a user trashes the organizations they own |
+| `OrganizationTrashed`, `OrganizationRestored` | `organization` | `trash()` and `restore()`; deleting a user, with `user.delete()` or `User::destroy(..)` but not a query delete, trashes the organizations they own |
 | `ProjectTrashed`, `ProjectRestored` | `project` | `trash()` and `restore()` |
 | `MemberInvited` | `organization, invitation` | An email invitation is sent or a link created |
 | `InvitationDeclined`, `InvitationRevoked` | `invitation` | `decline()` and `revoke()` |
@@ -231,6 +233,10 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 
 ## Error
 
+A refusal's message, which a `4xx` response shows, is for the end user and says what they can do in
+plain words. What the developer can do instead, as raising a plan's limit, is in the error's
+`Debug`, in the log at `debug` when it's rendered, and in each variant's rustdoc.
+
 | Variant | Status | When |
 | --- | --- | --- |
 | `NoCurrentOrganization`, `NoCurrentProject` | 500 | Scoped code ran with no tenant current |
@@ -240,10 +246,10 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `UnscopedInsert { model, table, column, level }` | 500 | An insert of a scoped table that ran no hooks, such as `Invoice::insert`, inside a tenant |
 | `CrossTenantWrite { model, level }` | 403 | A write to another tenant's row, or moving a row |
 | `OrganizationNotFound(name)`, `ProjectNotFound(name)` | 404 | The request names nothing that exists, or its route names another organization than its domain, subdomain or header |
-| `NoOrganizationNamed` | 404 | No resolver found a name |
+| `NoOrganizationNamed` | 404 | No resolver found a name; with a session, the user belongs to no organization |
 | `Unauthenticated` | 401 | A guest on an organization's route |
 | `NotAMember` | 403 | Not a member; it doesn't name the organization |
-| `MissingRole { role, level }`, `MissingPermission { permission, level }` | 403 | A route behind `RequireRole` or `RequirePermission` for a member without it |
+| `MissingRole { role, level }`, `MissingPermission { permission, level, owner_only }` | 403 | A route behind `RequireRole` or `RequirePermission` for a member without it; the message says to ask the owner or an admin, or the owner alone for a permission no role has |
 | `Suspended { organization }` | 403 | A member's request to a suspended organization, or a job of one |
 | `AlreadyAMember { organization }`, `AlreadyInvited { email, organization }` | 409 | Duplicate membership or invitation |
 | `SeatLimitReached { organization, seats }` | 403 | The plan is full |
