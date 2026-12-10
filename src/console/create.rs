@@ -12,7 +12,7 @@ pub(crate) struct CreateOrganization {
     /// The owner's email address.
     #[arg(long)]
     owner: String,
-    /// Its slug, made from the name by default.
+    /// Its slug, lowercase letters, digits and dashes, made from the name by default.
     #[arg(long)]
     slug: Option<String>,
     /// Make it the owner's personal organization.

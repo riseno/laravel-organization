@@ -4,7 +4,7 @@ mod common;
 
 use common::{Task, organization, user};
 use laravel::event;
-use laravel::model::create;
+use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use laravel_organization::prelude::*;
 use laravel_organization::{
@@ -167,4 +167,57 @@ async fn restoring_and_trashing_projects_dispatch_events() {
     events
         .assert_dispatched_where::<OrganizationRestored>(|event| event.organization.id == acme.id);
     events.assert_dispatched_times::<ProjectTrashed>(1);
+}
+
+/// A slug goes in URLs, subdomains, headers, channel names and file paths, so one given by hand,
+/// at a create or a rename, is lowercase letters, digits and dashes; one made from a name keeps
+/// only those.
+#[laravel::test(app = common::create)]
+async fn a_slug_is_lowercase_letters_digits_and_dashes() {
+    let taylor = user("Taylor").await;
+    let invalid = |result: laravel::Result<()>, slug: &str| {
+        let failure = result.expect_err("took an invalid slug");
+        assert_eq!(
+            common::error(&failure),
+            laravel_organization::Error::InvalidSlug { slug: slug.into() }
+        );
+        assert!(
+            failure
+                .to_string()
+                .contains("lowercase letters, digits and dashes")
+        );
+    };
+    for slug in [
+        "../escaped",
+        "Acme",
+        "acme_inc",
+        "acme.inc",
+        "acme inc",
+        "café",
+        "",
+    ] {
+        let created = create!(Organization {
+            name: "Acme",
+            slug,
+            owner_id: taylor.id
+        });
+        invalid(created.await.map(drop), slug);
+    }
+
+    let mut acme = organization("Acme", &taylor).await;
+    invalid(update!(acme { slug: "a/b" }).await, "a/b");
+    update!(acme { slug: "acme-2026" }).await.unwrap();
+    let mut website = create!(acme.projects() { name: "Website" }).await.unwrap();
+    invalid(
+        create!(acme.projects() { name: "Docs", slug: "../docs" })
+            .await
+            .map(drop),
+        "../docs",
+    );
+    invalid(update!(website { slug: "Web Site" }).await, "Web Site");
+    update!(website { slug: "web-site" }).await.unwrap();
+
+    let named = organization("Café Noir: the 2nd!", &taylor).await;
+    assert_eq!(named.slug, "caf-noir-the-2nd");
+    assert_eq!(organization("東京", &taylor).await.slug, "organization");
 }

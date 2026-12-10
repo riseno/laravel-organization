@@ -231,9 +231,7 @@ pub(crate) async fn update_role<T: Tenant>(
         organization.id,
     )
     .await?
-    .ok_or_else(|| Error::NotAMember {
-        organization: organization.name.clone(),
-    })?;
+    .ok_or(Error::NotAMember)?;
     let from = row.role;
     central(|| update!(row { role })).await?;
     if from != role {
@@ -357,10 +355,7 @@ pub(crate) async fn remove<T: Tenant>(tenant: &T, user_id: i64) -> laravel::Resu
     })
     .await?;
     if removed == 0 {
-        return Err(Error::NotAMember {
-            organization: organization.name,
-        }
-        .into());
+        return Err(Error::NotAMember.into());
     }
     MemberRemoved {
         organization,

@@ -178,3 +178,31 @@ async fn the_plans_limits_count_the_central_tables() {
         .unwrap();
     assert!(seat && last_seat && project && no_project);
 }
+
+/// Named by a slug, as an application may name them, an organization's database can't be put
+/// outside its directory: a slug that would, as `../escaped`, is refused before it's made.
+#[laravel::test(app = by_slug)]
+async fn a_database_named_by_slug_stays_beside_the_others() {
+    let taylor = user("Taylor").await;
+
+    let escaped = create!(Organization {
+        name: "Escaped",
+        slug: "../escaped",
+        owner_id: taylor.id
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        common::error(&escaped),
+        laravel_organization::Error::InvalidSlug { .. }
+    ));
+    assert!(Organization::all().await.unwrap().is_empty());
+}
+
+/// Its organizations' databases named by slug alone, which no test here makes one with.
+fn by_slug() -> Application {
+    let isolation = DatabasePerOrganization::new()
+        .migrations(common::tenant_migrations())
+        .database(|organization| organization.slug.clone());
+    common::per_organization(OrganizationServiceProvider::new().isolation(isolation)).create()
+}

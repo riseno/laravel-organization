@@ -242,10 +242,7 @@ pub trait HasOrganizations: Model<Key = i64> {
         let user = self.__id();
         async move {
             if organization.trashed() || membership::role_of(organization, user).await?.is_none() {
-                return Err(Error::NotAMember {
-                    organization: organization.name.clone(),
-                }
-                .into());
+                return Err(Error::NotAMember.into());
             }
             crate::tenancy::impersonation::check_reach(organization).await?;
             let session = middleware::session().ok_or(Error::NoSession)?;

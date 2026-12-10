@@ -1,5 +1,5 @@
 use laravel::feature::{HasFeatures, ScopeKey};
-use laravel::model::{Draft, HasMany, Hooks, model, update};
+use laravel::model::{Changes, Draft, HasMany, Hooks, model, update};
 use laravel::str::Str;
 use laravel::time::Timestamp;
 use serde::Deserialize;
@@ -56,7 +56,8 @@ pub struct Organization {
     pub owner_id: i64,
     /// The organization's name.
     pub name: String,
-    /// Unique across organizations, for URLs, subdomains and the `X-Organization` header.
+    /// Unique across organizations, for URLs, subdomains and the `X-Organization` header:
+    /// lowercase letters, digits and dashes.
     pub slug: String,
     /// The organization made for its owner at sign-up.
     #[default]
@@ -86,12 +87,23 @@ pub struct Organization {
 
 impl Hooks for Organization {
     async fn creating(organization: &mut Draft<Self>) -> laravel::Result<()> {
-        if organization.get(Self::slug).is_none() {
-            let name = organization.get(Self::name).cloned().unwrap_or_default();
-            let slug =
-                central(|| unique_slug(&name, |slug| Self::query().filter(Self::slug.eq(slug))))
-                    .await?;
-            organization.set(Self::slug, slug);
+        match organization.get(Self::slug) {
+            Some(slug) => check_slug(slug)?,
+            None => {
+                let name = organization.get(Self::name).cloned().unwrap_or_default();
+                let slug = central(|| {
+                    unique_slug(&name, |slug| Self::query().filter(Self::slug.eq(slug)))
+                })
+                .await?;
+                organization.set(Self::slug, slug);
+            }
+        }
+        Ok(())
+    }
+
+    async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
+        if changes.has(Self::slug) {
+            check_slug(&self.slug)?;
         }
         Ok(())
     }
@@ -265,9 +277,7 @@ impl Organization {
         }
         let mut row = Membership::of(self.id, to, Self::LEVEL, self.id)
             .await?
-            .ok_or_else(|| Error::NotAMember {
-                organization: self.name.clone(),
-            })?;
+            .ok_or(Error::NotAMember)?;
         let below_owner = role::configured()
             .into_iter()
             .find(|role| *role != Role::Owner)
@@ -349,12 +359,34 @@ impl Tenant for Organization {
     }
 }
 
-/// `name` as a slug that no row `taken` finds has, with `-2`, `-3`... added while one does.
+/// Refuses a slug that isn't lowercase letters, digits and dashes: it goes in URLs, subdomains,
+/// headers, channel names and, as a database's name, file paths.
+pub(crate) fn check_slug(slug: &str) -> Result<(), Error> {
+    let valid = |character: char| {
+        character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+    };
+    if slug.is_empty() || !slug.chars().all(valid) {
+        return Err(Error::InvalidSlug {
+            slug: slug.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// `name` as a slug that no row `taken` finds has, with `-2`, `-3`... added while one does. Only
+/// its ASCII letters and digits are kept, so it passes [`check_slug`].
 pub(crate) async fn unique_slug<M: laravel::model::Model>(
     name: &str,
     taken: impl Fn(&str) -> laravel::db::Builder<M>,
 ) -> laravel::Result<String> {
-    let base = match name.slug() {
+    let ascii: String = name
+        .slug()
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || *character == '-')
+        .collect();
+    // What's left out can leave dashes side by side, or at either end...
+    let words: Vec<&str> = ascii.split('-').filter(|word| !word.is_empty()).collect();
+    let base = match words.join("-") {
         slug if slug.is_empty() => "organization".to_owned(),
         slug => slug,
     };

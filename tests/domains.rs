@@ -156,3 +156,36 @@ async fn a_domain_must_be_a_host_name() {
     let missing = acme.domains().verify("never.added.com").await.unwrap_err();
     assert!(matches!(error(&missing), Error::DomainNotFound { .. }));
 }
+
+/// Organizations that verify one domain at the same moment, as requests on several servers may,
+/// each read that nobody has it before any of them keeps it: the database's unique column leaves
+/// it verified for one, and the rest get `DomainTaken`.
+#[laravel::test(app = common::create)]
+async fn organizations_racing_to_verify_one_domain_leave_it_verified_for_one() {
+    let taylor = user("Taylor").await;
+    let mut domains = Vec::new();
+    for name in ["Acme", "Globex", "Initech", "Umbrella", "Hooli", "Stark"] {
+        let racer = organization(name, &taylor).await;
+        let domain = racer.domains().add("app.raced.com").await.unwrap();
+        DNS.publish(domain.txt_record());
+        domains.push(domain);
+    }
+
+    let results =
+        futures_util::future::join_all(domains.iter_mut().map(|domain| domain.verify())).await;
+    let verified = results.iter().filter(|result| matches!(result, Ok(true)));
+    assert_eq!(verified.count(), 1, "{results:?}");
+    for failure in results.iter().filter_map(|result| result.as_ref().err()) {
+        assert!(
+            matches!(error(failure), Error::DomainTaken { .. }),
+            "{failure}"
+        );
+    }
+    assert_eq!(domains.iter().filter(|domain| domain.verified()).count(), 1);
+    let stored = laravel_organization::Domain::query()
+        .filter(laravel_organization::Domain::verified_at.is_not_null())
+        .count()
+        .await
+        .unwrap();
+    assert_eq!(stored, 1);
+}

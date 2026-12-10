@@ -55,9 +55,9 @@ async fn adding_a_member_twice_or_removing_a_stranger_fails() {
 
     let stranger = user("Sam").await;
     let removed = acme.remove_member(&stranger).await.unwrap_err();
-    assert!(matches!(error(&removed), Error::NotAMember { .. }));
+    assert!(matches!(error(&removed), Error::NotAMember));
     let updated = acme.update_role(&stranger, Role::Admin).await.unwrap_err();
-    assert!(matches!(error(&updated), Error::NotAMember { .. }));
+    assert!(matches!(error(&updated), Error::NotAMember));
 }
 
 #[laravel::test(app = common::create)]
@@ -88,7 +88,7 @@ async fn ownership_transfers_to_a_member() {
     let mut acme = organization("Acme", &taylor).await;
 
     let stranger = acme.transfer_ownership(&dana).await.unwrap_err();
-    assert!(matches!(error(&stranger), Error::NotAMember { .. }));
+    assert!(matches!(error(&stranger), Error::NotAMember));
 
     acme.add_member(&dana, Role::Member).await.unwrap();
     acme.transfer_ownership(&dana).await.unwrap();

@@ -107,6 +107,7 @@ assert_eq!(website.owner_id, user.id); // the organization's owner unless the cr
 
 - Each has a name, a slug made from the name, an owner, `settings` (a JSON object), soft deletes and timestamps.
 - A slug is unique: among organizations for an organization, within its organization for a project. A taken one gets `-2`, `-3` and so on.
+- A slug is lowercase letters, digits and dashes, since it goes in URLs, subdomains, headers and file names: one made from the name keeps only those (`organization` when none are left), and one you give, at a create or a rename, fails with `InvalidSlug` otherwise.
 - Route model binding finds both by slug, as in `/{organization}/projects/{project}`.
 - Trashing, suspending, purging and exporting are under [Lifecycle](#lifecycle).
 
@@ -257,7 +258,7 @@ acme.execute(|| async { /* .. */ }).await; // as Acme, then back
 acme.make_current();                       // and Organization::forget_current()
 ```
 
-- A name that matches nothing is a `404`, a guest is a `401`, and a user who isn't a member is a `403`.
+- A name that matches nothing is a `404`, a guest is a `401`, and a user who isn't a member is a `403` that doesn't name the organization, so trying slugs tells nobody what's behind them.
 - A route with `{organization}` is for that organization alone: a request whose domain, subdomain or header names another is a `404`, so a handler that binds `organization: Organization` itself gets the one the membership check passed.
 - The route's `{project}` or the `X-Project` header names the current project, within the organization.
 - `Current<Organization>` fails closed, with `NoCurrentOrganization`.
@@ -501,7 +502,7 @@ acme.domains().remove("app.acme.com").await?;
 ```
 
 - The provider schedules `organization:verify-domains` daily, which checks every domain again: one whose record is gone is unverified, and one whose lookup fails stays as it was.
-- Several organizations may add the same domain, so nobody can squat one and block its owner, but only one may have it verified: verifying a domain another organization holds fails with `DomainTaken` until that one's record is gone.
+- Several organizations may add the same domain, so nobody can squat one and block its owner, but only one may have it verified: verifying a domain another organization holds fails with `DomainTaken` until that one's record is gone. A unique column holds it to one, even when several organizations verify the same domain at once, on several servers.
 - The lookup goes through the `Dns` trait, the system's resolver by default through hickory-resolver. Tests use `FakeDns`, which answers only with what they publish:
 
 ```rust

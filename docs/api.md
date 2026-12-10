@@ -22,7 +22,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 
 | Item | Signature | Does |
 | --- | --- | --- |
-| `Organization` | `#[model]`: `id, owner_id, name, slug, personal, settings, deleted_at, suspended_at, created_at, updated_at` | Created with `create!(Organization { name, owner_id })`; slug from the name, unique; route key `slug` |
+| `Organization` | `#[model]`: `id, owner_id, name, slug, personal, settings, deleted_at, suspended_at, created_at, updated_at` | Created with `create!(Organization { name, owner_id })`; slug from the name, unique, lowercase letters, digits and dashes; route key `slug` |
 | | `.projects()`, `.invitations()` | Relation queries |
 | | `Organization::current() -> Option<Organization>` | The current organization |
 | | `.make_current()`, `Organization::forget_current()` | Set or clear it |
@@ -35,7 +35,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.transfer_ownership(&user)` | Make a member the owner; the old owner becomes the highest role below owner |
 | | `.invite(email) -> PendingInvitation` | Start an email invitation |
 | | `.invite_link() -> PendingInviteLink` | Start an invitation link |
-| `Project` | `#[model]`, `#[belongs_to_organization]`: `id, organization_id, owner_id, name, slug, settings, deleted_at, created_at, updated_at` | Created with `create!(org.projects() { name })`; slug unique in the organization; owner defaults to the organization's |
+| `Project` | `#[model]`, `#[belongs_to_organization]`: `id, organization_id, owner_id, name, slug, settings, deleted_at, created_at, updated_at` | Created with `create!(org.projects() { name })`; slug unique in the organization, lowercase letters, digits and dashes; owner defaults to the organization's |
 | | `Project::current() -> Option<Project>` | The current project |
 | | `.execute(\|\| work).await -> Result<output>` | Run `work` with this project and its organization current |
 | | `.trash()`, `.restore()`, `.trashed()` | Soft deletes |
@@ -227,7 +227,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `OrganizationNotFound(name)`, `ProjectNotFound(name)` | 404 | The request names nothing that exists, or its route names another organization than its host or header |
 | `NoOrganizationNamed` | 404 | No resolver found a name |
 | `Unauthenticated` | 401 | A guest on an organization's route |
-| `NotAMember { organization }` | 403 | Not a member |
+| `NotAMember` | 403 | Not a member; it doesn't name the organization |
 | `Suspended { organization }` | 403 | A member's request to a suspended organization |
 | `AlreadyAMember { organization }`, `AlreadyInvited { email, organization }` | 409 | Duplicate membership or invitation |
 | `SeatLimitReached { organization, seats }` | 403 | The plan is full |
@@ -246,9 +246,10 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `NoSession` | 500 | `switch_to` on a route without a session |
 | `InvalidSetting { key, reason }` | 500 | A setting that doesn't decode as the type asked for |
 | `CannotImpersonate { organization }` | 403 | The policy doesn't let the user impersonate the member, or an impersonation reaches another organization |
+| `InvalidSlug { slug }` | 422 | A slug, given at a create or a rename, that isn't lowercase letters, digits and dashes |
 | `InvalidDomain { domain }` | 422 | Not a host name, such as a URL |
 | `DomainNotFound { domain, organization }` | 404 | The organization hasn't added the domain |
-| `DomainTaken { domain }` | 409 | Another organization has the domain verified |
+| `DomainTaken { domain }` | 409 | Another organization has the domain verified, or verified it at the same moment |
 | `DomainNotVerified { domain }` | 409 | `auto_join` of a domain that isn't verified |
 | `EmailNotVerified` | 403 | `join` with an unverified address |
 | `CannotJoin { organization }` | 403 | The organization doesn't take the address's domain |

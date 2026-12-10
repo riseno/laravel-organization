@@ -5,7 +5,7 @@ use serde::Deserialize;
 use tracing::Instrument;
 
 use crate::models::membership::Membership;
-use crate::models::organization::unique_slug;
+use crate::models::organization::{check_slug, unique_slug};
 use crate::{
     Error, Organization, OrganizationConfig, ProjectRestored, ProjectTrashed, Tenant,
     belongs_to_organization, central, hooks, http::current,
@@ -42,7 +42,8 @@ pub struct Project {
     pub owner_id: i64,
     /// The project's name.
     pub name: String,
-    /// Unique within the organization, for URLs and the `X-Project` header.
+    /// Unique within the organization, for URLs and the `X-Project` header: lowercase letters,
+    /// digits and dashes.
     pub slug: String,
     /// The project's own settings, a JSON object.
     #[default]
@@ -74,7 +75,9 @@ impl Hooks for Project {
         if project.get(Self::owner_id).is_none() {
             project.set(Self::owner_id, organization.owner_id);
         }
-        if project.get(Self::slug).is_none() {
+        if let Some(slug) = project.get(Self::slug) {
+            check_slug(slug)?;
+        } else {
             let name = project.get(Self::name).cloned().unwrap_or_default();
             let slug = central(|| {
                 unique_slug(&name, |slug| {
@@ -90,6 +93,9 @@ impl Hooks for Project {
     }
 
     async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
+        if changes.has(Self::slug) {
+            check_slug(&self.slug)?;
+        }
         hooks::updating(self, changes).await
     }
 

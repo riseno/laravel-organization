@@ -391,3 +391,25 @@ async fn the_header_cant_name_another_organization_than_the_route(app: Applicati
         .await
         .assert_not_found();
 }
+
+/// Someone who tries a slug they don't belong to learns nothing of the organization behind it,
+/// not even its name: they're told what to do instead.
+#[laravel::test(app = common::create)]
+async fn an_outsider_isnt_told_the_organizations_name(app: Application) {
+    let World { .. } = world().await;
+    let sam = user("Sam").await;
+
+    app.get("/acme/dashboard")
+        .header("accept", "application/json")
+        .acting_as(&sam)
+        .await
+        .assert_forbidden()
+        .assert_dont_see("Acme")
+        .assert_see("Ask one of its admins to invite you");
+    app.post("/organizations/acme/switch")
+        .header("accept", "application/json")
+        .acting_as(&sam)
+        .await
+        .assert_forbidden()
+        .assert_dont_see("Acme");
+}

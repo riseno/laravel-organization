@@ -89,13 +89,13 @@ pub enum Error {
     #[error("Sign in first: put `Authenticate` before `IdentifyOrganization` on the route.")]
     #[status(401)]
     Unauthenticated,
-    /// The user isn't a member of the organization.
-    #[error("You aren't a member of {organization}.")]
+    /// The user isn't a member of the organization. It doesn't name the organization, which
+    /// someone who tries its slug shouldn't learn.
+    #[error(
+        "You aren't a member of this organization. Ask one of its admins to invite you, or switch to one of your own."
+    )]
     #[status(403)]
-    NotAMember {
-        /// The organization's name.
-        organization: String,
-    },
+    NotAMember,
     /// The organization is suspended, so its pages are closed until it's unsuspended.
     #[error(
         "{organization} is suspended. Ask its owner, or support, to restore it; nothing in it was deleted."
@@ -251,6 +251,14 @@ pub enum Error {
     )]
     #[status(403)]
     ProtectedFromImpersonation,
+    /// A slug given to an organization or project that isn't lowercase letters, digits and
+    /// dashes.
+    #[error("`{slug}` can't be a slug: use lowercase letters, digits and dashes, as `acme-inc`.")]
+    #[status(422)]
+    InvalidSlug {
+        /// The slug.
+        slug: String,
+    },
     /// Not a domain name, such as a URL.
     #[error("`{domain}` isn't a domain name: give the host alone, as `app.acme.com`.")]
     #[status(422)]

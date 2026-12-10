@@ -44,6 +44,10 @@ pub struct Domain {
     pub token: String,
     /// When its TXT record was found, or `None` while it's unverified.
     pub verified_at: Option<Timestamp>,
+    /// The domain while it's verified, else `None`: the column is unique, so only one
+    /// organization can have it verified, however many verify it at once.
+    #[serde(skip)]
+    pub(crate) verified_domain: Option<String>,
     /// When its TXT record was last looked up.
     pub checked_at: Option<Timestamp>,
     /// The role users with a verified address here may [join](crate::HasOrganizations::join)
@@ -134,36 +138,35 @@ impl Domain {
             .any(|value| value.trim() == record.value);
         let was = self.verified();
         let domain = self;
-        central(|| async {
-            if found && !was {
-                let taken = Domain::query()
-                    .filter(
-                        Domain::domain.eq(domain.domain.as_str())
-                            & Domain::organization_id.ne(domain.organization_id)
-                            & Domain::verified_at.is_not_null(),
-                    )
-                    .exists()
-                    .await?;
-                if taken {
-                    return Err(Error::DomainTaken {
-                        domain: domain.domain.clone(),
-                    }
-                    .into());
-                }
-            }
-            let now = laravel::now().timestamp();
-            let verified_at = if found {
-                domain.verified_at.or(Some(now))
-            } else {
-                None
-            };
-            update!(domain {
-                verified_at: verified_at,
-                checked_at: now
+        let now = laravel::now().timestamp();
+        let verified_at = if found {
+            domain.verified_at.or(Some(now))
+        } else {
+            None
+        };
+        let verified_domain = verified_at.map(|_| domain.domain.clone());
+        // In a savepoint, so the unique column's refusal, when another organization has it
+        // verified, doesn't end a transaction around it...
+        let saved = central(|| {
+            laravel::db::transaction(async |_| {
+                update!(domain {
+                    verified_at: verified_at,
+                    verified_domain: verified_domain,
+                    checked_at: now
+                })
+                .await
             })
-            .await
         })
-        .await?;
+        .await;
+        match saved {
+            Err(error) if laravel::db::is_unique_violation(&error) => {
+                return Err(Error::DomainTaken {
+                    domain: domain.domain.clone(),
+                }
+                .into());
+            }
+            saved => saved?,
+        }
 
         if found != was {
             let organization =

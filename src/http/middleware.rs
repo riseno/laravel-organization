@@ -68,10 +68,7 @@ impl Middleware for IdentifyOrganization {
             return Err(Error::OrganizationNotFound(slug.to_owned()).into());
         }
         if membership::role_of(&organization, user).await?.is_none() {
-            return Err(Error::NotAMember {
-                organization: organization.name,
-            }
-            .into());
+            return Err(Error::NotAMember.into());
         }
         crate::tenancy::impersonation::check_reach(&organization).await?;
         if organization.suspended() {
