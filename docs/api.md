@@ -261,6 +261,7 @@ plain words. What the developer can do instead, as raising a plan's limit, is in
 | `InvitationNotFound` | 404 | No invitation has the token |
 | `OwnerCannotChange { organization }` | 409 | Removing, demoting or overriding the owner |
 | `OwnerIsTransferred` | 422 | Giving `Role::Owner` as a role |
+| `OwnershipChanged { organization }` | 409 | `transfer_ownership` from a copy whose owner no longer owns the organization; reload it with `Organization::find_or_fail(id)` |
 | `NotInOrganization { organization }` | 409 | A project role for a non-member |
 | `UnknownRole { role, roles }` | 500 | A role that isn't configured |
 | `ProjectsTurnedOff` | 500 | Creating a project with `ORGANIZATION_PROJECTS=false` |

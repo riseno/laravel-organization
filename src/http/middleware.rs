@@ -61,9 +61,9 @@ impl Middleware for IdentifyOrganization {
 
         crate::models::audit::remember_request(Some(user), request.ip().to_string());
         let organization = find(&request, &config, user).await?;
-        if membership::role_of(&organization, user).await?.is_none() {
-            return Err(Error::NotAMember.into());
-        }
+        let rows = membership::rows_of(&organization, user).await?;
+        let role = membership::role_from(&organization, &organization, user, &rows)
+            .ok_or(Error::NotAMember)?;
         crate::tenancy::impersonation::check_reach(&organization).await?;
         if organization.suspended() {
             return Err(Error::Suspended {
@@ -88,8 +88,14 @@ impl Middleware for IdentifyOrganization {
             None => None,
         };
 
+        let role = project
+            .as_ref()
+            .and_then(|project| membership::role_from(&organization, project, user, &rows))
+            .unwrap_or(role);
+
         current::set_organization(Some(&organization));
         current::set_project(project.as_ref());
+        current::set_role(user, role);
         laravel::view::share("organization", &organization);
         laravel::view::share("project", &project);
         #[cfg(feature = "inertia")]
@@ -354,11 +360,15 @@ impl Middleware for RequirePermission {
 }
 
 /// The signed-in user's role in the current project, else the current organization, and that
-/// level's name.
+/// level's name: the role `IdentifyOrganization` found, unless the tenant changed since.
 async fn role_here(tenancy: &Tenancy, request: &Request) -> laravel::Result<(Role, &'static str)> {
     let user = (tenancy.users.current)(request)
         .await?
         .ok_or(Error::Unauthenticated)?;
+    if let Some(role) = current::role(user) {
+        let level = Project::current().map_or(Organization::LEVEL, |_| Project::LEVEL);
+        return Ok((role, level));
+    }
     let (role, level) = match Project::current() {
         Some(project) => (membership::role_of(&project, user).await?, Project::LEVEL),
         None => {

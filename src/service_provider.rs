@@ -11,7 +11,7 @@ use laravel::db::{self, col};
 use laravel::event::Event;
 use laravel::foundation::ServiceProvider;
 use laravel::http::Request;
-use laravel::model::{Created, Deleted, Updated, create};
+use laravel::model::{Created, Deleted, Updated, create, update};
 use serde_json::json;
 
 use crate::console::{
@@ -23,9 +23,9 @@ use crate::tenancy::plan::PlanProvider;
 use crate::user::text_column;
 use crate::{
     Dns, Error, FakeDns, HasOrganizations, ImpersonationStarted, ImpersonationStopped, Isolation,
-    MemberRemoved, Organization, OrganizationConfig, OrganizationCreated, OwnershipTransferred,
-    Project, ProjectCreated, Role, RoleChanged, SharedDatabase, SystemDns, Tenant, Unlimited,
-    central, models::audit, role, scoping::scope, tenancy::auto_join,
+    MemberRemoved, Organization, OrganizationConfig, OrganizationCreated, OrganizationTrashed,
+    OwnershipTransferred, Project, ProjectCreated, Role, RoleChanged, SharedDatabase, SystemDns,
+    Tenant, Unlimited, central, models::audit, role, scoping::scope, tenancy::auto_join,
 };
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -390,24 +390,34 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
 
 /// What a deleted user leaves: the organizations they own are trashed, as Jetstream's
 /// `DeleteUser` deletes their teams, so they can still be restored until the purge, and their
-/// memberships elsewhere are removed.
+/// memberships elsewhere are removed. All at once, then the events: the framework's `Deleted` comes
+/// after the user row's commit, so a failure here can't keep the user, but leaves no half.
 async fn user_deleted(user: i64) -> laravel::Result<()> {
-    let owned = central(|| {
+    let mut owned = central(|| {
         Organization::query()
             .filter(Organization::owner_id.eq(user) & Organization::deleted_at.is_null())
             .get()
     })
     .await?;
-    for mut organization in owned {
-        organization.trash().await?;
-    }
     central(|| {
-        Membership::query()
-            .filter(Membership::user_id.eq(user))
-            .delete()
+        db::transaction(async |_| {
+            for organization in &mut owned {
+                update!(organization {
+                    deleted_at: laravel::now()
+                })
+                .await?;
+            }
+            Membership::query()
+                .filter(Membership::user_id.eq(user))
+                .delete()
+                .await
+        })
     })
-    .await
-    .map(drop)
+    .await?;
+    for organization in owned {
+        OrganizationTrashed { organization }.dispatch().await?;
+    }
+    Ok(())
 }
 
 /// The personal organization a new user gets with `ORGANIZATION_PERSONAL=true`, named after

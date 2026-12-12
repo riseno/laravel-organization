@@ -244,6 +244,15 @@ pub enum Error {
     #[error("Nobody can be given the owner role: the owner transfers ownership instead.")]
     #[status(422)]
     OwnerIsTransferred,
+    /// A transfer of ownership from an owner who no longer is one, as another transfer, from
+    /// another copy of the organization or another server, went first. Load the organization
+    /// again, with `Organization::find_or_fail(id)`, and transfer from that.
+    #[error("Who owns {organization} changed meanwhile. Reload the page and try again.")]
+    #[status(409)]
+    OwnershipChanged {
+        /// The organization's name.
+        organization: String,
+    },
     /// A project's role needs the user in the organization first, with
     /// `organization.add_member(&user, role)`.
     #[error("This user isn't a member of {organization}. Add them to it first.")]
@@ -396,6 +405,7 @@ impl Error {
                     .to_owned()
             }
             Self::OwnerIsTransferred => "Make someone the owner with `organization.transfer_ownership(&user)`, not with `Role::Owner`.".to_owned(),
+            Self::OwnershipChanged { .. } => "This copy's `owner_id` is stale: load the organization again with `Organization::find_or_fail(id)`.".to_owned(),
             Self::NotInOrganization { .. } => {
                 "Add the user with `organization.add_member(&user, role)` first.".to_owned()
             }
@@ -537,6 +547,9 @@ mod tests {
                 organization: organization(),
             },
             Error::OwnerIsTransferred,
+            Error::OwnershipChanged {
+                organization: organization(),
+            },
             Error::NotInOrganization {
                 organization: organization(),
             },

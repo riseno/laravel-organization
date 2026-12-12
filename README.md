@@ -178,9 +178,9 @@ acme.remove_member(&dana).await?;              // out of Acme and its projects
 - `has_role_in` asks for a role or a higher one, by the order of the roles.
 - `acme.members()` lists everyone with their role there, the owner first, and whether the role is inherited. `acme.members().with_users::<User>()` gives each with their user, as Jetstream's `$team->users` does: `member.user.name`, `member.role`.
 - `user.organizations()` lists what the user owns or belongs to; `user.is_member_of(&acme)` and `user.owns(&acme)` answer the obvious.
-- The owner can't be removed, demoted or overridden. `acme.transfer_ownership(&dana)` makes a member the owner, and the previous owner becomes the highest role below owner.
+- The owner can't be removed, demoted or overridden. `acme.transfer_ownership(&dana)` makes a member the owner, and the previous owner becomes the highest role below owner. A transfer from a copy whose owner changed meanwhile, as another transfer went first, fails with `OwnershipChanged`, a `409`, and changes nothing.
 - A project role needs the user in the organization first.
-- Deleting a user trashes the organizations they own, their personal one too, as Jetstream's `DeleteUser` deletes their teams, with an `OrganizationTrashed` each, and removes their memberships of the others. A trashed one keeps its members and can be restored until it's [purged](#lifecycle). It takes `user.delete()` or `User::destroy(..)`: a query delete, as `User::query().filter(..).delete()`, runs no model events, so it leaves the organizations as they are.
+- Deleting a user trashes the organizations they own, their personal one too, as Jetstream's `DeleteUser` deletes their teams, with an `OrganizationTrashed` each, and removes their memberships of the others, all at once: a failure leaves neither half. A trashed one keeps its members and can be restored until it's [purged](#lifecycle). It takes `user.delete()` or `User::destroy(..)`: a query delete, as `User::query().filter(..).delete()`, runs no model events, so it leaves the organizations as they are.
 
 **Roles of your own.** The roles are `Role::Owner`, `Role::Admin` and `Role::Member` by default. List your own, highest first:
 

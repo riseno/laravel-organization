@@ -460,3 +460,59 @@ async fn servers_setting_different_keys_at_once_keep_every_one() {
         }
     }
 }
+
+/// A transfer whose heir another server removes between the transfer's read of the heir and its
+/// writes fails, and the owner keeps the organization: the removed member never owns it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_racing_the_removal_of_its_heir_fails_and_keeps_the_owner() {
+    let servers = common::servers(2).await;
+    let (taylor, dana, acme) = servers
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            let dana = user("Dana").await;
+            let acme = organization("Acme", &taylor).await;
+            acme.add_member(&dana, Role::Admin).await.unwrap();
+            (taylor, dana, acme)
+        })
+        .await;
+
+    // Server 0 read Dana's row and is about to open its transaction when server 1 removes Dana...
+    let (reached, removal_may_start) = tokio::sync::oneshot::channel();
+    let (removed, transfer_may_go_on) = std::sync::mpsc::channel::<()>();
+    let removal = {
+        let app = servers.apps[1].clone();
+        let (acme, dana) = (acme.clone(), dana.clone());
+        tokio::spawn(async move {
+            removal_may_start.await.unwrap();
+            app.scope(async || acme.remove_member(&dana).await)
+                .await
+                .unwrap();
+            removed.send(()).unwrap();
+        })
+    };
+    let transfer = servers
+        .on(0, async || {
+            let reached = std::sync::Mutex::new(Some(reached));
+            let transfer_may_go_on = std::sync::Mutex::new(transfer_may_go_on);
+            laravel::db::manager().before_starting_transaction(move |_, _| {
+                if let Some(reached) = reached.lock().unwrap().take() {
+                    reached.send(()).unwrap();
+                    transfer_may_go_on.lock().unwrap().recv().unwrap();
+                }
+                Ok(())
+            });
+            acme.clone().transfer_ownership(&dana).await
+        })
+        .await;
+    removal.await.unwrap();
+
+    assert_eq!(error(&transfer.unwrap_err()), Error::NotAMember);
+    servers
+        .on(0, async || {
+            let acme = Organization::find_or_fail(acme.id).await.unwrap();
+            assert!(taylor.owns(&acme));
+            assert_eq!(taylor.role_in(&acme).await.unwrap(), Some(Role::Owner));
+            assert_eq!(dana.role_in(&acme).await.unwrap(), None);
+        })
+        .await;
+}

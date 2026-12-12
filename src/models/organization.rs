@@ -271,16 +271,18 @@ impl Organization {
     ///
     /// # Errors
     ///
-    /// [`Error::NotAMember`] when `user` isn't a member.
+    /// [`Error::NotAMember`] when `user` isn't a member, or stops being one meanwhile, and
+    /// [`Error::OwnershipChanged`] when this copy's owner no longer owns the organization, as
+    /// another transfer went first. Either changes nothing.
     pub async fn transfer_ownership(
         &mut self,
         user: &impl HasOrganizations,
     ) -> laravel::Result<()> {
-        let (from, to) = (self.owner_id, user.user_id());
+        let (id, from, to) = (self.id, self.owner_id, user.user_id());
         if from == to {
             return Ok(());
         }
-        let mut row = Membership::of(self.id, to, Self::LEVEL, self.id)
+        let row = Membership::of(id, to, Self::LEVEL, id)
             .await?
             .ok_or(Error::NotAMember)?;
         let below_owner = role::configured()
@@ -288,21 +290,34 @@ impl Organization {
             .find(|role| *role != Role::Owner)
             .unwrap_or(Role::Admin);
 
-        let organization = self;
+        // Each write checks the row is still as read, so a stale copy or a removal of the heir
+        // meanwhile rolls back; then the model's own update stamps it and dispatches `Updated`.
+        let mut organization = self.clone();
         central(|| {
             laravel::db::transaction(async |_| {
-                update!(organization { owner_id: to }).await?;
-                update!(row {
+                let owner = Self::query().filter(Self::id.eq(id) & Self::owner_id.eq(from));
+                if update!(owner { owner_id: to }).await? != 1 {
+                    let name = organization.name.clone();
+                    return Err(Error::OwnershipChanged { organization: name }.into());
+                }
+                let heir = Membership::query()
+                    .filter(Membership::id.eq(row.id) & Membership::user_id.eq(to));
+                if update!(heir {
                     user_id: from,
                     role: below_owner
                 })
-                .await?;
-                Ok(())
+                .await?
+                    != 1
+                {
+                    return Err(Error::NotAMember.into());
+                }
+                update!(organization { owner_id: to }).await
             })
         })
         .await?;
+        *self = organization;
         OwnershipTransferred {
-            organization: organization.clone(),
+            organization: self.clone(),
             from,
             to,
         }

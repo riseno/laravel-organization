@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+Fixes for 0.2.1, with the same API: nothing to change but the version.
+
+- `transfer_ownership` checks, inside its transaction, that the organization's owner and the heir's membership are still as it read them, and rolls back otherwise: a copy from before another transfer fails with the new `Error::OwnershipChanged`, a `409`, where it took the organization from its new owner, and a transfer whose heir was removed meanwhile fails with `NotAMember`, where it made the removed member the owner and left the former owner with no role. The model takes the new owner only once the transfer commits.
+- Removing a member with a copy of the organization from before a transfer never removes its new owner.
+- Deleting a user trashes the organizations they own and removes their memberships all at once, then dispatches the `OrganizationTrashed` events: a failure, of the database or of a listener, no longer leaves the organizations trashed and the memberships in place.
+- `members()` takes time in proportion to the members, not their square: 10,001 take about 45 ms where they took 145.
+- `members().with_users()` reads the users 10,000 at a time, so an organization with more members than a statement binds, 32,766 on SQLite and 65,535 on PostgreSQL and MySQL, lists them instead of failing.
+- `RequireRole` and `RequirePermission` take the role `IdentifyOrganization` found, so they add no queries.
+- The session resolver reads the user's organizations by the owner and membership indexes, not every organization.
+- Deleting a project removes its members' overrides by the memberships' organization index, not a scan of every membership.
+
 ## 0.2.0
 
 Released on 2026-12-10, for `laravel-rust` 0.3.0. Some behavior changed: read Upgrading, below, before you update.

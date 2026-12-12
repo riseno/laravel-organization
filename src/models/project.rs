@@ -127,7 +127,11 @@ impl Hooks for Project {
         hooks::deleting(self).await?;
         central(|| {
             Membership::query()
-                .filter(Membership::level.eq(Self::LEVEL) & Membership::tenant_id.eq(self.id))
+                .filter(
+                    Membership::organization_id.eq(self.organization_id)
+                        & Membership::level.eq(Self::LEVEL)
+                        & Membership::tenant_id.eq(self.id),
+                )
                 .delete()
         })
         .await?;

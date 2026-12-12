@@ -112,20 +112,21 @@ impl<T: Tenant> Members<'_, T> {
     /// The database's errors.
     pub async fn with_users<U: HasOrganizations>(self) -> laravel::Result<Vec<MemberWithUser<U>>> {
         let members = members(self.0).await?;
-        let keys: Vec<U::Key> = members
-            .iter()
-            .map(|member| U::Key::from_i64(member.user_id))
-            .collect();
-        let users = central(|| {
-            laravel::model::__query::<U>()
-                .filter(U::META.key.is_in(keys))
-                .get()
-        })
-        .await?;
-        let mut users: HashMap<i64, U> = users
-            .into_iter()
-            .map(|user| (user.user_id(), user))
-            .collect();
+        let mut users: HashMap<i64, U> = HashMap::new();
+        // A read per 10,000, below what a statement binds on every database...
+        for chunk in members.chunks(10_000) {
+            let keys: Vec<U::Key> = chunk
+                .iter()
+                .map(|member| U::Key::from_i64(member.user_id))
+                .collect();
+            let found = central(|| {
+                laravel::model::__query::<U>()
+                    .filter(U::META.key.is_in(keys))
+                    .get()
+            })
+            .await?;
+            users.extend(found.into_iter().map(|user| (user.user_id(), user)));
+        }
         Ok(members
             .into_iter()
             .filter_map(|member| {
@@ -198,11 +199,33 @@ fn effective<T: Tenant>(tenant: &T, user_id: i64, rows: &[Membership]) -> Option
 
 pub(crate) async fn role_of<T: Tenant>(tenant: &T, user_id: i64) -> laravel::Result<Option<Role>> {
     let organization = organization_of(tenant).await?;
+    let rows = rows_of(&organization, user_id).await?;
+    Ok(role_from(&organization, tenant, user_id, &rows))
+}
+
+/// The user's rows in `organization`, which [`role_from`] reads: none for its owner, who needs
+/// none.
+pub(crate) async fn rows_of(
+    organization: &Organization,
+    user_id: i64,
+) -> laravel::Result<Vec<Membership>> {
     if organization.owner_id == user_id {
-        return Ok(Some(Role::Owner));
+        return Ok(Vec::new());
     }
-    let rows = rows(organization.id, Some(user_id)).await?;
-    Ok(effective(tenant, user_id, &rows).map(|(role, _)| role))
+    rows(organization.id, Some(user_id)).await
+}
+
+/// The user's role in `tenant`, `organization` or one of its projects, from their [`rows_of`] it.
+pub(crate) fn role_from<T: Tenant>(
+    organization: &Organization,
+    tenant: &T,
+    user_id: i64,
+    rows: &[Membership],
+) -> Option<Role> {
+    if organization.owner_id == user_id {
+        return Some(Role::Owner);
+    }
+    effective(tenant, user_id, rows).map(|(role, _)| role)
 }
 
 pub(crate) async fn members<T: Tenant>(tenant: &T) -> laravel::Result<Vec<Member>> {
@@ -214,18 +237,24 @@ pub(crate) async fn members<T: Tenant>(tenant: &T) -> laravel::Result<Vec<Member
         inherited: T::LEVEL != Organization::LEVEL,
         joined_at: organization.created_at,
     };
-    let members = rows
-        .iter()
-        .filter(|row| row.level == Organization::LEVEL)
-        .filter_map(|row| {
-            let (role, inherited) = effective(tenant, row.user_id, &rows)?;
-            Some(Member {
-                user_id: row.user_id,
-                role,
-                inherited,
-                joined_at: row.created_at,
-            })
-        });
+    // Each member's rows apart, so finding their role reads theirs alone...
+    let mut joined = Vec::new();
+    let mut by_user: HashMap<i64, Vec<Membership>> = HashMap::new();
+    for row in rows {
+        if row.level == Organization::LEVEL {
+            joined.push((row.user_id, row.created_at));
+        }
+        by_user.entry(row.user_id).or_default().push(row);
+    }
+    let members = joined.into_iter().filter_map(|(user_id, joined_at)| {
+        let (role, inherited) = effective(tenant, user_id, &by_user[&user_id])?;
+        Some(Member {
+            user_id,
+            role,
+            inherited,
+            joined_at,
+        })
+    });
     Ok(std::iter::once(owner).chain(members).collect())
 }
 
@@ -430,10 +459,16 @@ pub(crate) async fn remove<T: Tenant>(tenant: &T, user_id: i64) -> laravel::Resu
         }
         return Ok(());
     }
+    // Never the owner as stored, whom a copy from before a transfer doesn't know...
+    let owner = Organization::query()
+        .filter(Organization::id.eq(organization.id))
+        .select_column(Organization::owner_id);
     let removed = central(|| {
         Membership::query()
             .filter(
-                Membership::organization_id.eq(organization.id) & Membership::user_id.eq(user_id),
+                Membership::organization_id.eq(organization.id)
+                    & Membership::user_id.eq(user_id)
+                    & Membership::user_id.is_not_in(owner),
             )
             .delete()
     })
@@ -454,12 +489,17 @@ pub(crate) async fn organizations_of(user_id: i64) -> laravel::Result<Vec<Organi
     let joined = Membership::query()
         .filter(Membership::user_id.eq(user_id) & Membership::level.eq(Organization::LEVEL))
         .select_column(Membership::organization_id);
-    central(|| {
-        Organization::query()
-            .filter(Organization::deleted_at.is_null())
-            .filter(Organization::owner_id.eq(user_id) | Organization::id.is_in(joined))
-            .order_by(Organization::id)
-            .get()
+    // Two reads in one, each by its index, which an `or` of the two would scan past...
+    let active = || Organization::query().filter(Organization::deleted_at.is_null());
+    let mut organizations = central(|| {
+        laravel::db::union_all([
+            active().filter(Organization::owner_id.eq(user_id)),
+            active().filter(Organization::id.is_in(joined)),
+        ])
+        .get()
     })
-    .await
+    .await?;
+    organizations.sort_unstable_by_key(|organization| organization.id);
+    organizations.dedup_by_key(|organization| organization.id);
+    Ok(organizations)
 }

@@ -10,7 +10,7 @@ use laravel_core::context::Internals as _;
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
-use crate::{Error, Organization, Project};
+use crate::{Error, Organization, Project, Role};
 
 const ORGANIZATION: &str = "laravel_organization.organization";
 const PROJECT: &str = "laravel_organization.project";
@@ -207,6 +207,39 @@ pub(crate) fn set_organization(organization: Option<&Organization>) {
 
 pub(crate) fn set_project(project: Option<&Project>) {
     change(|tenant| tenant.project = project.cloned());
+}
+
+/// Whose role and where: the user's key, and the organization's and project's.
+type Whose = (i64, (i64, Option<i64>));
+
+/// The role `IdentifyOrganization` found.
+#[derive(Default)]
+struct FoundRole(Mutex<Option<(Whose, Role)>>);
+
+/// Keeps `user`'s role in the current tenant, for the route middleware after it.
+pub(crate) fn set_role(user: i64, role: Role) {
+    let (Some(context), Some(tenant)) = (Context::current(), tenant_keys()) else {
+        return;
+    };
+    let found = context.local::<FoundRole>();
+    *found.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(((user, tenant), role));
+}
+
+/// `user`'s role that [`set_role`] kept, unless the current tenant changed since.
+pub(crate) fn role(user: i64) -> Option<Role> {
+    let whose = (user, tenant_keys()?);
+    let found = Context::current()?.local::<FoundRole>();
+    let (kept, role) = (*found.0.lock().unwrap_or_else(PoisonError::into_inner))?;
+    (kept == whose).then_some(role)
+}
+
+/// The current organization's key and project's.
+fn tenant_keys() -> Option<(i64, Option<i64>)> {
+    let tenant = current()?;
+    Some((
+        tenant.organization?.id,
+        tenant.project.map(|project| project.id),
+    ))
 }
 
 /// Runs `work` with `organization` and `project` current for it alone, as `execute` does: its

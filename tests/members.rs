@@ -4,6 +4,7 @@
 mod common;
 
 use common::{User, error, organization, user};
+use laravel::db::{self, col, values};
 use laravel::event;
 use laravel::model::create;
 use laravel::testing::prelude::*;
@@ -101,6 +102,59 @@ async fn ownership_transfers_to_a_member() {
     events.assert_dispatched_where::<OwnershipTransferred>(|event| {
         event.from == taylor.id && event.to == dana.id
     });
+}
+
+/// A transfer from a copy another transfer made stale fails and changes nothing: it never brings
+/// back a removed owner, nor takes the organization from the new one.
+#[laravel::test(app = common::create)]
+async fn a_transfer_from_a_stale_copy_fails_and_changes_nothing() {
+    let taylor = user("Taylor").await;
+    let dana = user("Dana").await;
+    let sam = user("Sam").await;
+    let mut acme = organization("Acme", &taylor).await;
+    acme.add_member(&dana, Role::Admin).await.unwrap();
+    acme.add_member(&sam, Role::Member).await.unwrap();
+    let mut stale = acme.clone();
+    acme.transfer_ownership(&dana).await.unwrap();
+    let changed = Error::OwnershipChanged {
+        organization: "Acme".to_owned(),
+    };
+
+    let again = stale.transfer_ownership(&sam).await.unwrap_err();
+    assert_eq!(error(&again), changed);
+    acme.remove_member(&taylor).await.unwrap();
+    let late = stale.transfer_ownership(&sam).await.unwrap_err();
+    assert_eq!(error(&late), changed);
+    assert_eq!(stale.owner_id, taylor.id, "the copy stays as it was");
+
+    let acme = Organization::find_or_fail(acme.id).await.unwrap();
+    assert!(dana.owns(&acme));
+    assert_eq!(taylor.role_in(&acme).await.unwrap(), None);
+    assert_eq!(sam.role_in(&acme).await.unwrap(), Some(Role::Member));
+}
+
+/// A copy from before a transfer never removes the new owner, nor their overrides.
+#[laravel::test(app = common::create)]
+async fn a_stale_copy_doesnt_remove_the_new_owner() {
+    let events = event::fake().only::<MemberRemoved>();
+    let taylor = user("Taylor").await;
+    let dana = user("Dana").await;
+    let mut acme = organization("Acme", &taylor).await;
+    let website = create!(acme.projects() { name: "Website" }).await.unwrap();
+    acme.add_member(&dana, Role::Member).await.unwrap();
+    website.add_member(&dana, Role::Admin).await.unwrap();
+    let stale = acme.clone();
+    acme.transfer_ownership(&dana).await.unwrap();
+
+    let removed = stale.remove_member(&dana).await.unwrap_err();
+    assert_eq!(error(&removed), Error::NotAMember);
+    events.assert_not_dispatched::<MemberRemoved>();
+    let overrides = db::table("memberships")
+        .filter(col("user_id").eq(dana.id) & col("level").eq("project"))
+        .count()
+        .await
+        .unwrap();
+    assert_eq!(overrides, 1);
 }
 
 #[laravel::test(app = common::create)]
@@ -314,6 +368,70 @@ async fn deleting_a_user_trashes_the_organizations_they_own() {
     assert!(dana.is_member_of(&acme).await.unwrap());
 }
 
+/// Whether Dana's user row is left, how many memberships, and whether Dana Co is trashed.
+async fn left_of(dana: &User, dana_co: &Organization) -> (bool, u64, bool) {
+    let user = User::find(dana.id).await.unwrap().is_some();
+    let memberships = db::table("memberships")
+        .filter(col("user_id").eq(dana.id))
+        .count()
+        .await
+        .unwrap();
+    let trashed = Organization::find_or_fail(dana_co.id)
+        .await
+        .unwrap()
+        .trashed();
+    (user, memberships, trashed)
+}
+
+/// A user's deletion that fails at the database leaves the package's part undone as a whole: their
+/// memberships and organizations together. The user row is gone by then, as the framework's
+/// `Deleted` comes after its commit, in a transaction too.
+#[laravel::test(app = common::create)]
+async fn a_user_deletion_that_fails_leaves_no_half() {
+    let taylor = user("Taylor").await;
+    let dana = user("Dana").await;
+    let acme = organization("Acme", &taylor).await;
+    acme.add_member(&dana, Role::Admin).await.unwrap();
+    let dana_co = organization("Dana Co", &dana).await;
+    db::manager().before_executing(|query| {
+        let sql = query.sql.to_lowercase();
+        if sql.starts_with("delete") && sql.contains("memberships") {
+            return Err(laravel::Error::msg("the database went away"));
+        }
+        Ok(())
+    });
+
+    assert!(dana.clone().delete().await.is_err());
+    assert_eq!(left_of(&dana, &dana_co).await, (false, 1, false));
+}
+
+fn with_a_failing_trashed_listener() -> Application {
+    common::configure()
+        .with_events(|events, _| {
+            events.listen(
+                async |_: event::Event<OrganizationTrashed>| -> laravel::Result<()> {
+                    Err(laravel::Error::msg("billing is down"))
+                },
+            );
+        })
+        .create()
+}
+
+/// A listener of the organizations' trashing that fails, as a billing webhook may, does so once
+/// the package's part is done: the deletion fails with its error, and leaves no half.
+#[laravel::test(app = with_a_failing_trashed_listener)]
+async fn a_failing_trashed_listener_leaves_no_half_deleted_user() {
+    let taylor = user("Taylor").await;
+    let dana = user("Dana").await;
+    let acme = organization("Acme", &taylor).await;
+    acme.add_member(&dana, Role::Member).await.unwrap();
+    let dana_co = organization("Dana Co", &dana).await;
+
+    let deleted = dana.clone().delete().await.unwrap_err();
+    assert_eq!(deleted.to_string(), "billing is down");
+    assert_eq!(left_of(&dana, &dana_co).await, (false, 0, true));
+}
+
 /// `with_users` gives each member's user beside their role, in the members' order, as Jetstream's
 /// `$team->users` does.
 #[laravel::test(app = common::create)]
@@ -345,6 +463,36 @@ async fn members_come_with_their_users() {
             ("Dana".to_owned(), Role::Admin, false)
         ]
     );
+}
+
+/// The users of more members than a query binds, 32,766 on SQLite and 65,535 on PostgreSQL and
+/// MySQL, load too: members without a user are left out.
+#[laravel::test(app = common::create)]
+async fn the_users_of_seventy_thousand_members_load() {
+    let taylor = user("Taylor").await;
+    let dana = user("Dana").await;
+    let acme = organization("Acme", &taylor).await;
+    acme.add_member(&dana, Role::Member).await.unwrap();
+    let now = &laravel::now();
+    let rows: Vec<_> = (0..70_000_i64)
+        .map(|i| {
+            values! {
+                organization_id: acme.id, user_id: 1_000_000 + i, level: "organization",
+                tenant_id: acme.id, role: "member", created_at: now, updated_at: now,
+            }
+        })
+        .collect();
+    for chunk in rows.chunks(1_000) {
+        db::table("memberships")
+            .insert(chunk.to_vec())
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(acme.members().await.unwrap().len(), 70_002);
+    let members = acme.members().with_users::<User>().await.unwrap();
+    let names: Vec<_> = members.iter().map(|member| &member.user.name).collect();
+    assert_eq!(names, ["Taylor", "Dana"]);
 }
 
 /// A role is a form field: a configured role's name, never the owner's, and nothing else, which

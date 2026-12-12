@@ -394,3 +394,42 @@ async fn route_middleware_refuses_a_missing_role_or_permission_with_a_403_that_n
         .assert_status(500)
         .assert_see("Put `IdentifyOrganization` on the route");
 }
+
+/// The route middleware checks the role `IdentifyOrganization` found, with no queries of its own.
+#[laravel::test(app = with_permissions)]
+async fn route_middleware_adds_no_queries(app: Application) {
+    let taylor = user("Taylor").await;
+    let dana = user("Dana").await;
+    let acme = organization("Acme", &taylor).await;
+    acme.add_member(&dana, Role::Admin).await.unwrap();
+    create!(acme.projects() { name: "Website" }).await.unwrap();
+    let queries = Arc::new(Mutex::new(0));
+    let counted = queries.clone();
+    laravel::db::listen(move |_| *counted.lock().unwrap() += 1);
+
+    let mut counts = Vec::new();
+    for uri in [
+        "/acme/dashboard",
+        "/acme/members",
+        "/acme/invoices/edit",
+        "/acme/projects/website",
+        "/acme/projects/website/settings",
+        "/acme/projects/website/tasks/new",
+    ] {
+        *queries.lock().unwrap() = 0;
+        app.get(uri).acting_as(&dana).await.assert_ok();
+        counts.push(*queries.lock().unwrap());
+    }
+    let (organization, project) = (counts[0], counts[3]);
+    assert_eq!(
+        counts,
+        [
+            organization,
+            organization,
+            organization,
+            project,
+            project,
+            project
+        ]
+    );
+}
