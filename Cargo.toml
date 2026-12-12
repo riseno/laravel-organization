@@ -1,6 +1,6 @@
 [package]
 name = "laravel-organization"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.99"
 description = "SaaS accounts and tenancy for Laravel Rust: organizations, projects, members, roles, invitations, the current tenant, and models scoped to it."
@@ -31,7 +31,7 @@ laravel-database = { package = "laravel-rust-database", version = "=0.3.0", defa
 # The current organization and project stay in the context's own memory (`Context::local`, which
 # the `laravel` crate keeps to its own crates), so a queued job's payload carries their keys alone.
 laravel-core = { package = "laravel-rust-core", version = "=0.3.0", default-features = false }
-laravel-organization-macros = { path = "macros", version = "=0.2.0" }
+laravel-organization-macros = { path = "macros", version = "=0.2.1" }
 # `PlanProvider` and `Isolation` are trait objects, which `async fn` in traits can't be yet.
 async-trait = "0.1"
 # The rest are already in laravel-rust's dependency tree. `inventory` collects the scoped models,

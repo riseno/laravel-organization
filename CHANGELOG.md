@@ -1,8 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
-Fixes for 0.2.1, with the same API: nothing to change but the version.
+Released on 2026-12-12, for `laravel-rust` 0.3.0. Fixes only, with the same API.
+
+### Upgrading
+
+Set `laravel-organization = "0.2"` (or `"0.2.1"`) and update. This release adds no migrations, so there is nothing to run with `laravel migrate`. One new error to handle: `Error::OwnershipChanged`, a `409`, which `transfer_ownership` returns when the organization's owner changed since the copy it was called on was read; reload the organization and try again. A transfer whose heir was removed meanwhile now fails with `NotAMember`.
 
 - `transfer_ownership` checks, inside its transaction, that the organization's owner and the heir's membership are still as it read them, and rolls back otherwise: a copy from before another transfer fails with the new `Error::OwnershipChanged`, a `409`, where it took the organization from its new owner, and a transfer whose heir was removed meanwhile fails with `NotAMember`, where it made the removed member the owner and left the former owner with no role. The model takes the new owner only once the transfer commits.
 - Removing a member with a copy of the organization from before a transfer never removes its new owner.

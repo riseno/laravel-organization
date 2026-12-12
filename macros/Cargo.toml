@@ -1,6 +1,6 @@
 [package]
 name = "laravel-organization-macros"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.99"
 description = "The `#[belongs_to_organization]` and `#[belongs_to_project]` attributes of laravel-organization."
