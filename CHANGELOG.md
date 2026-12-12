@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.2
 
-For 0.2.2, for `laravel-rust` 0.3.0. Fixes only, with the same API.
+Released on 2026-12-12, for `laravel-rust` 0.3.0. Fixes only, with the same API.
 
 ### Upgrading
 
