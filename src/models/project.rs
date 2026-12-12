@@ -80,6 +80,15 @@ impl Hooks for Project {
             .expect("`hooks::creating` fills in the organization");
 
         let organization = central(|| Organization::find_or_fail(organization_id)).await?;
+        if organization.trashed() {
+            return Err(Error::OrganizationNotFound(organization.slug).into());
+        }
+        if organization.suspended() {
+            return Err(Error::Suspended {
+                organization: organization.name,
+            }
+            .into());
+        }
         if project.get(Self::owner_id).is_none() {
             project.set(Self::owner_id, organization.owner_id);
         }

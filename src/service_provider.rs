@@ -500,9 +500,20 @@ impl Users {
             },
             find_by_email: |email| {
                 Box::pin(async move {
-                    db::table(U::META.table)
-                        .filter(col("email").eq(email))
-                        .value(U::META.key.name())
+                    let users = || db::table(U::META.table);
+                    let key = U::META.key.name();
+                    if let Some(id) = users()
+                        .filter(col("email").eq(email.clone()))
+                        .value(key)
+                        .await?
+                    {
+                        return Ok(Some(id));
+                    }
+                    // Else stored in another case, which PostgreSQL and SQLite compare apart...
+                    // ponytail: a miss scans the users there, an index on lower(email) would serve it.
+                    users()
+                        .filter(db::expr(db::raw!("lower(email)")).eq(email))
+                        .value(key)
                         .await
                 })
             },
@@ -534,7 +545,13 @@ where
     Fut: Future<Output = laravel::Result<T>>,
 {
     let name = format!("laravel_organization:joins:{}", organization.id);
+    // Waiters that arrive together look again together, so one gets through per attempt: every
+    // 25 ms lets 400 through the wait, where the default quarter second let 40...
+    // ponytail: joins to one organization stay one at a time without a seat limit too, since the
+    // lock also keeps an email invitation to one use and a second join to `AlreadyAMember`.
+    // Upgrade: a lock per user without a limit, with those two guarded in the database.
     laravel::cache::lock(&name, Duration::from_secs(30))?
+        .between_attempts(Duration::from_millis(25))
         .block(Duration::from_secs(10))
         .get(work)
         .await

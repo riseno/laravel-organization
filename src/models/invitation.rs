@@ -148,8 +148,8 @@ impl Invitation {
     ///
     /// [`InvitationExpired`](Error::InvitationExpired),
     /// [`InvitationClosed`](Error::InvitationClosed),
-    /// [`WrongRecipient`](Error::WrongRecipient), [`AlreadyAMember`](Error::AlreadyAMember) and
-    /// [`SeatLimitReached`](Error::SeatLimitReached).
+    /// [`WrongRecipient`](Error::WrongRecipient), [`Suspended`](Error::Suspended),
+    /// [`AlreadyAMember`](Error::AlreadyAMember) and [`SeatLimitReached`](Error::SeatLimitReached).
     pub async fn accept(&self, user: &impl HasOrganizations) -> laravel::Result<Member> {
         self.check_open()?;
         if let Some(email) = &self.email {
@@ -166,6 +166,12 @@ impl Invitation {
         let organization = central(|| Organization::find_or_fail(self.organization_id)).await?;
         if organization.trashed() {
             return Err(Error::InvitationClosed("revoked").into());
+        }
+        if organization.suspended() {
+            return Err(Error::Suspended {
+                organization: organization.name,
+            }
+            .into());
         }
         let (row, invitation) = service_provider::one_join_at_a_time(&organization, || async {
             // Read again under the lock: another accept of an email invitation may have used it...
@@ -544,24 +550,21 @@ impl PendingInvitation {
             }
             .into());
         }
-        let pending = central(|| {
+        let pending = || {
             organization
                 .invitations()
                 .filter(Invitation::is_pending() & Invitation::email.is_not_null())
-                .get()
-        })
-        .await?;
-        if pending
-            .iter()
-            .any(|invitation| invitation.email.as_deref() == Some(&self.email))
-        {
+        };
+        let invited = pending().filter(Invitation::email.eq(self.email.as_str()));
+        if central(|| invited.exists()).await? {
             return Err(Error::AlreadyInvited {
                 email: self.email,
                 organization: organization.name.clone(),
             }
             .into());
         }
-        service_provider::check_seats(organization, pending.len() as u64 + 1).await?;
+        let pending = central(|| pending().count()).await?;
+        service_provider::check_seats(organization, pending + 1).await?;
         self.options.create(Some(self.email)).await
     }
 }
@@ -617,7 +620,7 @@ pub struct InvitationMail {
     pub role: String,
     /// The page that accepts it.
     pub url: String,
-    /// When it expires, as `2026-12-16`.
+    /// When it expires, in UTC, as `2026-12-16 14:30 UTC`.
     pub expires_on: Option<String>,
 }
 
@@ -630,7 +633,7 @@ impl InvitationMail {
             url: invitation.url(),
             expires_on: invitation
                 .expires_at
-                .map(|expires_at| expires_at.to_string()[..10].to_owned()),
+                .map(|expires_at| expires_at.strftime("%Y-%m-%d %H:%M UTC").to_string()),
         }
     }
 }

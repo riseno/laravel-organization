@@ -2,7 +2,8 @@
 
 mod common;
 
-use common::{organization, user};
+use common::{User, organization, user};
+use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel_organization::prelude::*;
 
@@ -33,6 +34,22 @@ async fn create_needs_a_known_owner(app: Application) {
         .await
         .assert_failed()
         .assert_error_output_contains("No user has the address nobody@example.com");
+}
+
+#[laravel::test(app = common::create)]
+async fn create_finds_an_owner_stored_with_capitals(app: Application) {
+    let dana = create!(User {
+        name: "Dana",
+        email: "Dana@Example.com",
+        password: "password",
+    })
+    .await
+    .unwrap();
+
+    app.command("organization:create Acme --owner dana@example.com")
+        .await
+        .assert_successful();
+    assert_eq!(dana.organizations().await.unwrap().len(), 1);
 }
 
 #[laravel::test(app = common::create)]

@@ -144,13 +144,17 @@ pub fn organizations_only() -> ApplicationBuilder {
 }
 
 fn base(provider: OrganizationServiceProvider<User>) -> ApplicationBuilder {
+    // No test asks the network: a test that verifies domains publishes records on `dns::fake()`...
+    with_dns(provider.dns(FakeDns::default()))
+}
+
+/// The app with the provider's own `Dns`, which the others replace with a fake.
+pub fn with_dns(provider: OrganizationServiceProvider<User>) -> ApplicationBuilder {
     on_database(provider, &database_url()).refresh_database()
 }
 
 /// The app on the database at `url`, without a test's transaction around it.
 fn on_database(provider: OrganizationServiceProvider<User>, url: &str) -> ApplicationBuilder {
-    // No test asks the network: a test that verifies domains publishes records on `dns::fake()`...
-    let provider = provider.dns(FakeDns::default());
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([("DATABASE_URL", url), ("APP_URL", "http://example.test")])
@@ -228,7 +232,7 @@ pub async fn servers_with(
     };
     let apps: Vec<Application> = (0..n)
         .map(|_| {
-            on_database(provider(), &url)
+            on_database(provider().dns(FakeDns::default()), &url)
                 .with_migrations(project_migrations())
                 .create()
         })
@@ -630,4 +634,32 @@ pub fn error(error: &laravel::Error) -> laravel_organization::Error {
         .downcast_ref::<laravel_organization::Error>()
         .unwrap_or_else(|| panic!("not an organization error: {error}"))
         .clone()
+}
+
+/// The log lines of the package's own target, on this thread.
+#[derive(Clone, Default)]
+pub struct Log(pub std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Log {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target() == "laravel_organization" {
+            let mut line = format!("{} ", event.metadata().level());
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    line += &format!("{field}={value:?} ");
+                },
+            );
+            self.0.lock().unwrap().push(line);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
 }

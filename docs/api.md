@@ -88,10 +88,10 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `Invitation::find_by_token(token) -> Option<Invitation>` | Hash the token and look it up |
 | | `Invitation::find_by_token_or_fail(token) -> Invitation` | Or a `404`; the link's `GET` page, open to guests, shows it from here |
 | | `Invitation::is_pending() -> Condition` | Open and unexpired, for `.filter(..)` |
-| | `.accept(&user) -> Member` | Join with its role; checks expiry, recipient, membership, seats. The page's `POST`, behind `Authenticate`: a guest signs up or logs in first |
+| | `.accept(&user) -> Member` | Join with its role; checks expiry, recipient, suspension, membership, seats. The page's `POST`, behind `Authenticate`: a guest signs up or logs in first |
 | | `.decline()`, `.revoke()` | Close it |
 | | `.is_link() -> bool` | Link or email |
-| `InvitationMail` | `#[derive(Mailable)]`: `organization, email, role, url, expires_on` | The email; view `organization::mail.invitation` |
+| `InvitationMail` | `#[derive(Mailable)]`: `organization, email, role, url, expires_on` | The email; view `organization::mail.invitation`. `expires_on` is in UTC, as `2026-12-16 14:30 UTC` |
 | `Organization` | `.auto_join(domain) -> AutoJoin` | Let verified addresses at a verified domain join; await to save |
 | | `.stop_auto_join(domain)` | Stop it |
 | `AutoJoin` | `.as_role(role)`, `.at_signup()` | `Role::Member` by default; join by themselves once verified |
@@ -245,12 +245,12 @@ plain words. What the developer can do instead, as raising a plan's limit, is in
 | `UnscopedQuery { model, table, column, level }` | 500 | A query of a scoped table without its tenant column, or an upsert, `insert_or_ignore` or `REPLACE` of one |
 | `UnscopedInsert { model, table, column, level }` | 500 | An insert of a scoped table that ran no hooks, such as `Invoice::insert`, inside a tenant |
 | `CrossTenantWrite { model, level }` | 403 | A write to another tenant's row, or moving a row |
-| `OrganizationNotFound(name)`, `ProjectNotFound(name)` | 404 | The request names nothing that exists, or its route names another organization than its domain, subdomain or header |
+| `OrganizationNotFound(name)`, `ProjectNotFound(name)` | 404 | The request names nothing that exists, or its route names another organization than its domain, subdomain or header; or a project's create in a trashed organization |
 | `NoOrganizationNamed` | 404 | No resolver found a name; with a session, the user belongs to no organization |
 | `Unauthenticated` | 401 | A guest on an organization's route |
 | `NotAMember` | 403 | Not a member; it doesn't name the organization |
 | `MissingRole { role, level }`, `MissingPermission { permission, level, owner_only }` | 403 | A route behind `RequireRole` or `RequirePermission` for a member without it; the message says to ask the owner or an admin, or the owner alone for a permission no role has |
-| `Suspended { organization }` | 403 | A member's request to a suspended organization, or a job of one |
+| `Suspended { organization }` | 403 | A member's request to a suspended organization, a job of one, or accepting an invitation to one or creating a project in one |
 | `AlreadyAMember { organization }`, `AlreadyInvited { email, organization }` | 409 | Duplicate membership or invitation |
 | `SeatLimitReached { organization, seats }` | 403 | The plan is full |
 | `PlanLimitReached { plan, limit, allowed }` | 403 | A create past a plan's limit, such as `projects` |
@@ -263,7 +263,7 @@ plain words. What the developer can do instead, as raising a plan's limit, is in
 | `OwnerIsTransferred` | 422 | Giving `Role::Owner` as a role |
 | `OwnershipChanged { organization }` | 409 | `transfer_ownership` from a copy whose owner no longer owns the organization; reload it with `Organization::find_or_fail(id)` |
 | `NotInOrganization { organization }` | 409 | A project role for a non-member |
-| `UnknownRole { role, roles }` | 500 | A role that isn't configured |
+| `UnknownRole { role, roles }` | 500 | A role that isn't configured, as an invitation's or a domain's that the application took out. A membership's loads instead, below every role and with no permissions |
 | `ProjectsTurnedOff` | 500 | Creating a project with `ORGANIZATION_PROJECTS=false` |
 | `NoEmail(type)` | 500 | The user type has no `email` for an email invitation |
 | `NoSession` | 500 | `switch_to` on a route without a session |

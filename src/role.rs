@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::sync::{Mutex, PoisonError};
 
 use laravel::db::{Decode, Nullable, Row, Value};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -261,8 +262,30 @@ impl Nullable for Role {
 
 impl Decode for Role {
     fn decode(row: &Row, index: usize) -> laravel::Result<Self> {
-        Ok(Self::from_name(&String::decode(row, index)?)?)
+        let name = String::decode(row, index)?;
+        Ok(Self::from_name(&name).unwrap_or_else(|_| unlisted(&name)))
     }
+}
+
+/// A role a row keeps that the application no longer lists. It ranks below every listed role and
+/// has no permissions, so its members keep their place in the lists but can do nothing a role
+/// allows. Warns the first time each one turns up.
+fn unlisted(name: &str) -> Role {
+    static UNLISTED: Mutex<Vec<Role>> = Mutex::new(Vec::new());
+    let mut unlisted = UNLISTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(role) = unlisted.iter().find(|role| role.name() == name) {
+        return *role;
+    }
+    tracing::warn!(
+        target: "laravel_organization",
+        role = name,
+        "rows keep the role `{name}`, which `OrganizationServiceProvider::roles` doesn't list: its members rank below every role and have no permissions until the rows move to a listed role"
+    );
+    // A custom role's name is `'static`: leaked once for each name the rows keep. Roles compare by
+    // name, so a built-in one's, as `member`, is that role still...
+    let role = Role::Custom(Box::leak(name.into()));
+    unlisted.push(role);
+    role
 }
 
 #[cfg(test)]

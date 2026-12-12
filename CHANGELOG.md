@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+For 0.2.2, for `laravel-rust` 0.3.0. Fixes only, with the same API.
+
+### Upgrading
+
+This release adds no migrations. `InvitationMail.expires_on` now gives the time with the date, in UTC, as `2026-12-16 14:30 UTC` where it was `2026-12-16`, so a mail template that formats it should expect both. Accepting an invitation to a suspended organization now fails with `Suspended`, and creating a project in a trashed or suspended one fails with `OrganizationNotFound` or `Suspended`. Before you take a role out of `OrganizationServiceProvider::roles`, move the rows that keep it to another role, as the README's Roles section shows.
+
+- A membership whose role the configuration no longer lists still loads, so the member list, `role_in` and the rest no longer fail on it: the role ranks below every listed one and has no permissions, and the first such row logs a warning. An invitation or a domain's auto-join role left with it fails with `UnknownRole` when it would make someone a member.
+- The default `find_by_email` finds an address stored with capitals on every database, as MySQL already did, so an invitation to one finds its user, and a member stored with capitals can't be invited again.
+- Accepting an invitation to a suspended organization fails with `Suspended`.
+- Creating a project in a trashed organization fails with `OrganizationNotFound`, and in a suspended one with `Suspended`.
+- `InvitationMail.expires_on` says the time an invitation expires, in UTC, not only the day.
+- Giving a member a project role, or adding one domain, from two servers at once succeeds for both, where the later one failed with the database's unique violation.
+- Inviting by email reads whether the address is invited and how many are pending, where it loaded every pending invitation: with 10,000 pending, 0.9 ms where it took 7.2 on SQLite.
+- Members joining one organization at once look for their turn every 25 ms, not every quarter second, so 300 at once all join where only 40 of 100 did before the rest timed out with `LockTimeout`.
+- A domain checked twice at once, by a user and the daily check, dispatches `DomainVerified` or `DomainUnverified` once, from the check that changed it.
+- `organization:verify-domains` looks up eight domains at a time, so 40 lookups of a tenth of a second take 0.6 s where they took 4.2.
+- The `Domain` and `Subdomain` resolvers find a host given with capitals.
+- Documented: two servers creating one name at once can both pick one slug, and the later insert fails with the database's unique violation, which a retry gets past; and roles and permissions don't look at whether an organization is trashed or suspended.
+
 ## 0.2.1
 
 Released on 2026-12-12, for `laravel-rust` 0.3.0. Fixes only, with the same API.

@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Invoice, InvoiceLine, Task, organization, user};
+use common::{Invoice, InvoiceLine, Task, error, organization, user};
 use laravel::event;
 use laravel::feature::{HasFeatures, flag};
 use laravel::model::create;
@@ -12,7 +12,7 @@ use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use laravel_organization::prelude::*;
 use laravel_organization::{
-    OrganizationExported, OrganizationPurged, OrganizationSuspended, OrganizationUnsuspended,
+    Error, OrganizationExported, OrganizationPurged, OrganizationSuspended, OrganizationUnsuspended,
 };
 
 struct World {
@@ -93,6 +93,35 @@ async fn a_suspended_organization_is_refused_until_its_unsuspended(app: Applicat
     dashboard(&taylor).await.assert_ok();
     events.assert_dispatched_times::<OrganizationSuspended>(1);
     events.assert_dispatched_times::<OrganizationUnsuspended>(1);
+}
+
+/// A job or a command can't add a project to a suspended or trashed organization, which would
+/// take a place in its plan.
+#[laravel::test(app = common::create)]
+async fn a_suspended_or_trashed_organization_gets_no_new_project() {
+    let taylor = user("Taylor").await;
+    let mut acme = organization("Acme", &taylor).await;
+    acme.suspend().await.unwrap();
+    let suspended = acme
+        .execute(|| create!(Project { name: "Website" }))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error(&suspended), Error::Suspended { .. }),
+        "{suspended}"
+    );
+    acme.unsuspend().await.unwrap();
+    acme.trash().await.unwrap();
+    let trashed = acme
+        .execute(|| create!(Project { name: "Website" }))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error(&trashed), Error::OrganizationNotFound(_)),
+        "{trashed}"
+    );
+    let projects = without_organization_scope(Project::query().count()).await;
+    assert_eq!(projects.unwrap(), 0);
 }
 
 /// Every row of these tables that belongs to the organization, read across tenants.

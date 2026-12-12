@@ -325,6 +325,29 @@ async fn adding_two_members_at_once_respects_the_last_seat() {
     assert_eq!(acme.members().await.unwrap().len(), 2);
 }
 
+/// Joins at once wait their turn for the organization's lock, and every one gets it within the
+/// wait, where checking for it every quarter second let 40 through.
+#[laravel::test(app = common::create)]
+async fn sixty_members_added_at_once_all_join() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let mut users = Vec::new();
+    for n in 0..60 {
+        users.push(user(&format!("Member{n}")).await);
+    }
+
+    let added = futures_util::future::join_all(
+        users
+            .iter()
+            .map(|member| acme.add_member(member, Role::Member)),
+    )
+    .await;
+    for result in &added {
+        assert!(result.is_ok(), "{result:?}");
+    }
+    assert_eq!(acme.members().await.unwrap().len(), 61);
+}
+
 #[laravel::test(app = common::create)]
 async fn a_link_accepted_twice_at_once_joins_once() {
     let events = event::fake().only::<MemberJoined>();
@@ -515,4 +538,137 @@ async fn a_transfer_racing_the_removal_of_its_heir_fails_and_keeps_the_owner() {
             assert_eq!(dana.role_in(&acme).await.unwrap(), None);
         })
         .await;
+}
+
+/// Runs `late` on server 0, holding its first statement that `holds` matches, lowercased, until
+/// `early` has run on server 1: so the other server's write lands between `late`'s check and its
+/// own.
+async fn between<T: Send + 'static, U>(
+    servers: &common::Servers,
+    holds: fn(&str) -> bool,
+    early: impl Future<Output = T> + Send + 'static,
+    late: impl AsyncFnOnce() -> U,
+) -> (T, U) {
+    let (reached, early_may_start) = tokio::sync::oneshot::channel();
+    let (done, late_may_go_on) = std::sync::mpsc::channel::<()>();
+    let app = servers.apps[1].clone();
+    let early = tokio::spawn(async move {
+        early_may_start.await.unwrap();
+        let output = app.scope(async || early.await).await;
+        done.send(()).unwrap();
+        output
+    });
+    let late = servers
+        .on(0, async || {
+            let held = std::sync::Mutex::new(Some((reached, late_may_go_on)));
+            laravel::db::manager().before_executing(move |query| {
+                if holds(&query.sql.to_lowercase())
+                    && let Some((reached, go_on)) = held.lock().unwrap().take()
+                {
+                    reached.send(()).unwrap();
+                    go_on.recv().unwrap();
+                }
+                Ok(())
+            });
+            late().await
+        })
+        .await;
+    (early.await.unwrap(), late)
+}
+
+/// Two servers creating an organization of the same name at once may both pick its slug: the
+/// database refuses the later insert, as the README says, and trying again takes the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_creating_organizations_of_one_name_at_once_get_slugs_apart_on_a_retry() {
+    let servers = common::servers(2).await;
+    let taylor = servers.on(0, async || user("Taylor").await).await;
+    let theirs = {
+        let taylor = taylor.clone();
+        async move { organization("Acme", &taylor).await }
+    };
+    let (theirs, ours) = between(
+        &servers,
+        |sql| sql.starts_with("insert into") && sql.contains("organizations"),
+        theirs,
+        async || {
+            let lost = create!(Organization {
+                name: "Acme",
+                owner_id: taylor.id
+            })
+            .await;
+            let again = create!(Organization {
+                name: "Acme",
+                owner_id: taylor.id
+            })
+            .await;
+            (lost, again)
+        },
+    )
+    .await;
+
+    assert_eq!(theirs.slug, "acme");
+    let (lost, again) = ours;
+    assert!(laravel::db::is_unique_violation(&lost.unwrap_err()));
+    assert_eq!(again.unwrap().slug, "acme-2");
+}
+
+/// Two servers giving a member a role in a project at once, where they had none of their own,
+/// both succeed, and the member keeps one row there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_giving_a_project_role_at_once_both_succeed() {
+    let servers = common::servers(2).await;
+    let (dana, website) = servers
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            let dana = user("Dana").await;
+            let acme = organization("Acme", &taylor).await;
+            acme.add_member(&dana, Role::Member).await.unwrap();
+            let website = create!(acme.projects() { name: "Website" }).await.unwrap();
+            (dana, website)
+        })
+        .await;
+    let theirs = {
+        let (dana, website) = (dana.clone(), website.clone());
+        async move { website.update_role(&dana, Role::Member).await }
+    };
+    let (theirs, ours) = between(
+        &servers,
+        |sql| sql.starts_with("insert into") && sql.contains("memberships"),
+        theirs,
+        async || website.update_role(&dana, Role::Admin).await,
+    )
+    .await;
+
+    theirs.unwrap();
+    assert_eq!(ours.unwrap().role, Role::Admin);
+    servers
+        .on(1, async || {
+            assert_eq!(dana.role_in(&website).await.unwrap(), Some(Role::Admin));
+        })
+        .await;
+}
+
+/// Two servers adding the same domain at once both get it, as adding one the organization has
+/// does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_adding_the_same_domain_at_once_both_get_it() {
+    let servers = common::servers(2).await;
+    let acme = servers
+        .on(0, async || {
+            organization("Acme", &user("Taylor").await).await
+        })
+        .await;
+    let theirs = {
+        let acme = acme.clone();
+        async move { acme.domains().add("app.acme.com").await }
+    };
+    let (theirs, ours) = between(
+        &servers,
+        |sql| sql.starts_with("insert into") && sql.contains("organization_domains"),
+        theirs,
+        async || acme.domains().add("app.acme.com").await,
+    )
+    .await;
+
+    assert_eq!(ours.unwrap().id, theirs.unwrap().id);
 }

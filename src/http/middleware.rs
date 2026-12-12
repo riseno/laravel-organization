@@ -192,7 +192,8 @@ async fn name(
     config: &OrganizationConfig,
     user: i64,
 ) -> laravel::Result<Option<Named>> {
-    let host = request.host();
+    // Domains are kept in lower case, and a client other than a browser may not lower the host...
+    let host = request.host().to_ascii_lowercase();
     let domain = config.domain.clone().unwrap_or_else(app_host);
     let named = match resolver {
         Resolver::Domain => {

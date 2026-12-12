@@ -73,6 +73,24 @@ async fn a_domain_names_its_organization_once_its_record_is_verified(app: Applic
         .assert_json(names("first"));
 }
 
+/// A client that doesn't lower the host, as a browser does, still names the organization by its
+/// domain or its subdomain.
+#[laravel::test(app = common::create)]
+async fn a_host_in_capitals_names_its_organization(app: Application) {
+    let dns = laravel_organization::dns::fake();
+    let (taylor, acme) = taylor_and_acme().await;
+    let mut domain = acme.domains().add("app.cased-acme.com").await.unwrap();
+    dns.publish(domain.txt_record());
+    domain.verify().await.unwrap();
+
+    for host in ["App.Cased-Acme.COM", "ACME.example.test"] {
+        dashboard(&app, host, &taylor)
+            .await
+            .assert_ok()
+            .assert_json(names("acme"));
+    }
+}
+
 #[laravel::test(app = common::create)]
 async fn another_organizations_record_doesnt_verify_a_domain() {
     let dns = laravel_organization::dns::fake();
@@ -142,6 +160,84 @@ async fn the_daily_check_unverifies_a_domain_whose_record_is_gone(app: Applicati
     app.command("schedule:list")
         .await
         .assert_output_contains("organization:verify-domains");
+}
+
+/// A user's check and the daily one at the same moment each read the domain before either keeps
+/// what it found: only the one that changes it says so.
+#[laravel::test(app = common::create)]
+async fn a_domain_checked_twice_at_once_is_verified_and_unverified_once() {
+    let dns = laravel_organization::dns::fake();
+    let events = event::fake()
+        .only::<DomainVerified>()
+        .only::<DomainUnverified>();
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let domain = acme.domains().add("app.twice-acme.com").await.unwrap();
+    let copies = || async {
+        let find = || async {
+            acme.domains()
+                .find("app.twice-acme.com")
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        (find().await, find().await)
+    };
+
+    dns.publish(domain.txt_record());
+    let (mut first, mut second) = copies().await;
+    assert!(first.verify().await.unwrap() && second.verify().await.unwrap());
+    events.assert_dispatched_times::<DomainVerified>(1);
+
+    dns.unpublish(&domain.txt_record().name);
+    let (mut first, mut second) = copies().await;
+    assert!(!first.verify().await.unwrap() && !second.verify().await.unwrap());
+    events.assert_dispatched_times::<DomainUnverified>(1);
+}
+
+/// A name server that takes a tenth of a second to find no record.
+struct SlowDns;
+
+#[laravel_organization::async_trait]
+impl laravel_organization::Dns for SlowDns {
+    async fn txt(&self, _name: &str) -> laravel::Result<Vec<String>> {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        Ok(Vec::new())
+    }
+}
+
+fn slow_dns() -> Application {
+    common::with_dns(laravel_organization::OrganizationServiceProvider::new().dns(SlowDns)).create()
+}
+
+/// The daily check looks domains up a few at a time, so slow lookups don't add up: 40 take a
+/// tenth of a second each, four seconds one after another.
+#[laravel::test(app = slow_dns)]
+async fn the_daily_check_looks_domains_up_a_few_at_a_time(app: Application) {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    for n in 0..40 {
+        acme.domains()
+            .add(&format!("app{n}.slow-acme.com"))
+            .await
+            .unwrap();
+    }
+
+    let started = std::time::Instant::now();
+    app.command("organization:verify-domains")
+        .await
+        .assert_successful();
+    assert!(
+        started.elapsed().as_secs_f64() < 1.5,
+        "{:?}",
+        started.elapsed()
+    );
+    let checked = laravel_organization::Domain::query()
+        .filter(laravel_organization::Domain::checked_at.is_not_null())
+        .count()
+        .await
+        .unwrap();
+    assert_eq!(checked, 40);
 }
 
 #[laravel::test(app = common::create)]

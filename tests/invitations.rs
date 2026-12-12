@@ -2,10 +2,13 @@
 
 mod common;
 
-use common::{error, organization, user};
+use std::sync::{Arc, Mutex};
+
+use common::{User, error, organization, user};
 use laravel::db;
 use laravel::event;
 use laravel::mail;
+use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use laravel_organization::prelude::*;
@@ -59,6 +62,28 @@ async fn an_email_invitation_is_sent_and_accepted() {
         error(&again.accept(&dana).await.unwrap_err()),
         Error::InvitationClosed("accepted")
     );
+}
+
+#[laravel::test(app = common::create)]
+async fn the_email_says_when_the_invitation_expires_to_the_minute_in_utc() {
+    let mail = mail::fake();
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let invitation = acme
+        .invite("dana@example.com")
+        .expires_in(2.days())
+        .send()
+        .await
+        .unwrap();
+
+    let expires = invitation
+        .expires_at
+        .unwrap()
+        .strftime("%Y-%m-%d %H:%M UTC");
+    mail.assert_sent_where::<InvitationMail>(|sent| {
+        sent.html()
+            .is_some_and(|html| html.contains(&format!("expires on {expires}.")))
+    });
 }
 
 #[laravel::test(app = common::create)]
@@ -207,6 +232,95 @@ async fn a_pending_invitation_or_a_member_cant_be_invited_again() {
     // Another organization may invite the same address.
     let globex = organization("Globex", &taylor).await;
     globex.invite("dana@example.com").send().await.unwrap();
+}
+
+/// Inviting asks whether the address is invited and how many are, without loading every pending
+/// invitation.
+#[laravel::test(app = common::create)]
+async fn inviting_loads_no_pending_invitation() {
+    let _mail = mail::fake();
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    acme.invite("dana@example.com").send().await.unwrap();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let seen = reads.clone();
+    db::listen(move |query| {
+        if query.read && query.sql.contains("invitations") {
+            seen.lock().unwrap().push(query.sql.clone());
+        }
+    });
+
+    acme.invite("sam@example.com").send().await.unwrap();
+    let reads = reads.lock().unwrap();
+    assert!(!reads.is_empty());
+    for sql in reads.iter() {
+        let sql = sql.to_lowercase().replace(['`', '"'], "");
+        // MySQL reads the invitation it inserted back by its key...
+        let inserted = sql.contains("where invitations.id = ");
+        assert!(
+            sql.contains("count(") || sql.contains("exists") || inserted,
+            "{sql}"
+        );
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_member_with_a_capitalized_address_cant_be_invited_again() {
+    let _mail = mail::fake();
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let dana = create!(User {
+        name: "Dana",
+        email: "Dana@Example.com",
+        password: "password",
+    })
+    .await
+    .unwrap();
+    acme.add_member(&dana, Role::Member).await.unwrap();
+
+    let again = acme.invite("dana@example.com").send().await.unwrap_err();
+    assert!(
+        matches!(error(&again), Error::AlreadyAMember { .. }),
+        "{again}"
+    );
+}
+
+#[laravel::test(app = common::create)]
+async fn an_invitation_to_a_role_taken_out_of_the_list_cant_be_accepted() {
+    let _mail = mail::fake();
+    let taylor = user("Taylor").await;
+    let dana = user("Dana").await;
+    let acme = organization("Acme", &taylor).await;
+    let id = acme.invite("dana@example.com").send().await.unwrap().id;
+    db::query!("UPDATE invitations SET role = 'auditor' WHERE id = {id}")
+        .update()
+        .await
+        .unwrap();
+
+    let invitation = Invitation::find_or_fail(id).await.unwrap();
+    assert_eq!(invitation.role, Role::custom("auditor"));
+    let refused = invitation.accept(&dana).await.unwrap_err();
+    assert!(
+        matches!(error(&refused), Error::UnknownRole { .. }),
+        "{refused}"
+    );
+    assert!(!dana.is_member_of(&acme).await.unwrap());
+}
+
+#[laravel::test(app = common::create)]
+async fn a_suspended_organization_cant_be_joined_by_invitation() {
+    let taylor = user("Taylor").await;
+    let dana = user("Dana").await;
+    let mut acme = organization("Acme", &taylor).await;
+    let link = acme.invite_link().create().await.unwrap();
+    acme.suspend().await.unwrap();
+
+    let refused = link.accept(&dana).await.unwrap_err();
+    assert!(
+        matches!(error(&refused), Error::Suspended { .. }),
+        "{refused}"
+    );
+    assert!(!dana.is_member_of(&acme).await.unwrap());
 }
 
 #[laravel::test(app = common::create)]

@@ -4,7 +4,7 @@ use std::ops::Deref;
 
 use futures_util::future::BoxFuture;
 
-use laravel::model::{create, model, update};
+use laravel::model::{create, model, row, update};
 use laravel::time::Timestamp;
 use serde::Serialize;
 
@@ -303,12 +303,14 @@ pub(crate) async fn add<T: Tenant>(
     })
 }
 
-/// Adds the organization's row for a new member.
+/// Adds the organization's row for a new member, with a configured role: an invitation's or a
+/// domain's may be one the application has since taken out.
 pub(crate) async fn join(
     organization: &Organization,
     user_id: i64,
     role: Role,
 ) -> laravel::Result<Membership> {
+    let role = Role::from_name(role.name())?;
     central(|| {
         create!(Membership {
             organization_id: organization.id,
@@ -391,24 +393,26 @@ async fn set_override<T: Tenant>(
         .iter()
         .find(|row| row.level == Organization::LEVEL)
         .map_or(organization.created_at, |row| row.created_at);
-    match rows
-        .into_iter()
-        .find(|row| row.level == T::LEVEL && row.tenant_id == tenant.__id())
-    {
-        Some(mut row) => central(|| update!(row { role })).await?,
-        None => {
-            central(|| {
-                create!(Membership {
-                    organization_id: organization.id,
-                    user_id,
-                    level: T::LEVEL,
-                    tenant_id: tenant.__id(),
-                    role,
-                })
-            })
-            .await?;
-        }
-    }
+    // One statement, so another server giving a role here at once can't fail it...
+    let row = row!([Membership {
+        organization_id: organization.id,
+        user_id,
+        level: T::LEVEL,
+        tenant_id: tenant.__id(),
+        role,
+    }]);
+    central(|| {
+        Membership::upsert(
+            row,
+            (
+                Membership::user_id,
+                Membership::level,
+                Membership::tenant_id,
+            ),
+            [Membership::role],
+        )
+    })
+    .await?;
     if from != role {
         RoleChanged {
             organization: organization.clone(),

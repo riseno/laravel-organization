@@ -207,7 +207,8 @@ pub trait HasOrganizations: Model<Key: UserKey> {
 
     /// The user's role in an organization, a project or another level: the override set there,
     /// else the nearest level above's, else their organization role. `None` when they aren't a
-    /// member.
+    /// member. A trashed or suspended organization keeps its roles, so check `trashed()` and
+    /// `suspended()` where it matters, as `IdentifyOrganization` does.
     ///
     /// ```no_run
     /// # use laravel_organization::{HasOrganizations, Project, Role};

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use futures_util::StreamExt as _;
 use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::rr::RData;
 use laravel::context::Context;
@@ -139,7 +140,6 @@ impl Domain {
             .await?
             .iter()
             .any(|value| value.trim() == record.value);
-        let was = self.verified();
         let domain = self;
         let now = laravel::now().timestamp();
         let verified_at = if found {
@@ -148,20 +148,35 @@ impl Domain {
             None
         };
         let verified_domain = verified_at.map(|_| domain.domain.clone());
+        let id = domain.id;
         // In a savepoint, so the unique column's refusal, when another organization has it
-        // verified, doesn't end a transaction around it...
+        // verified, doesn't end a transaction around it. Only the write that changes the row as
+        // stored tells, so a check at once with another, from a copy read before it, doesn't
+        // tell twice...
         let saved = central(|| {
             laravel::db::transaction(async |_| {
+                let other = if found {
+                    Domain::verified_at.is_null()
+                } else {
+                    Domain::verified_at.is_not_null()
+                };
+                let row = Domain::query().filter(Domain::id.eq(id) & other);
+                let changed = update!(row {
+                    verified_at: verified_at
+                })
+                .await?
+                    == 1;
                 update!(domain {
                     verified_at: verified_at,
                     verified_domain: verified_domain,
                     checked_at: now
                 })
-                .await
+                .await?;
+                Ok(changed)
             })
         })
         .await;
-        match saved {
+        let changed = match saved {
             Err(error) if laravel::db::is_unique_violation(&error) => {
                 return Err(Error::DomainTaken {
                     domain: domain.domain.clone(),
@@ -169,9 +184,9 @@ impl Domain {
                 .into());
             }
             saved => saved?,
-        }
+        };
 
-        if found != was {
+        if changed {
             let organization =
                 central(|| Organization::find_or_fail(domain.organization_id)).await?;
             if found {
@@ -238,14 +253,24 @@ impl Domains<'_> {
         if let Some(existing) = self.find(&domain).await? {
             return Ok(existing);
         }
-        central(|| {
-            create!(Domain {
-                organization_id: self.0.id,
-                domain,
-                token: laravel::str::random(32).to_lowercase(),
+        // In a savepoint, so that when another server adds it first, its row is the one returned...
+        let created = central(|| {
+            laravel::db::transaction(async |_| {
+                create!(Domain {
+                    organization_id: self.0.id,
+                    domain: domain.clone(),
+                    token: laravel::str::random(32).to_lowercase(),
+                })
+                .await
             })
         })
-        .await
+        .await;
+        match created {
+            Err(error) if laravel::db::is_unique_violation(&error) => {
+                self.find(&domain).await?.ok_or(error)
+            }
+            created => created,
+        }
     }
 
     /// The organization's domain named `domain`, verified or not.
@@ -504,9 +529,13 @@ pub fn fake() -> FakeDns {
 /// many are verified and how many lookups failed.
 pub(crate) async fn verify_all() -> laravel::Result<(usize, usize)> {
     let domains = central(|| Domain::query().order_by(Domain::id).get()).await?;
+    // A few lookups at once, so a slow name server holds up only its own...
+    let mut checks = futures_util::stream::iter(domains)
+        .map(|mut domain| async move { (domain.verify().await, domain) })
+        .buffer_unordered(8);
     let (mut verified, mut failed) = (0, 0);
-    for mut domain in domains {
-        match domain.verify().await {
+    while let Some((checked, domain)) = checks.next().await {
+        match checked {
             Ok(true) => verified += 1,
             Ok(false) => {}
             Err(error) => {

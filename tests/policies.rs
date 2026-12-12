@@ -23,6 +23,21 @@ impl InvoicePolicy {
     }
 }
 
+/// Trashing or suspending an organization leaves its roles, so its owner may restore it, as the
+/// README says: a policy that must refuse it checks `trashed()` itself.
+#[laravel::test(app = common::create)]
+async fn a_trashed_or_suspended_organization_keeps_its_roles() {
+    let taylor = user("Taylor").await;
+    let dana = user("Dana").await;
+    let mut acme = organization("Acme", &taylor).await;
+    acme.add_member(&dana, Role::Member).await.unwrap();
+    acme.suspend().await.unwrap();
+    acme.trash().await.unwrap();
+
+    assert!(taylor.can(OrganizationPolicy::delete, &acme).await.unwrap());
+    assert_eq!(dana.role_in(&acme).await.unwrap(), Some(Role::Member));
+}
+
 #[laravel::test(app = common::create)]
 async fn organization_abilities_follow_the_roles() {
     let taylor = user("Taylor").await;
@@ -250,39 +265,11 @@ async fn a_permission_only_the_owner_has_says_to_ask_the_owner(app: Application)
         );
 }
 
-/// The log lines of the package's own target, on this thread.
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<String>>>);
-
-impl tracing::Subscriber for Log {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        if event.metadata().target() == "laravel_organization" {
-            let mut line = format!("{} ", event.metadata().level());
-            event.record(
-                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
-                    line += &format!("{field}={value:?} ");
-                },
-            );
-            self.0.lock().unwrap().push(line);
-        }
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
 #[laravel::test(app = with_permissions)]
 async fn a_refusal_logs_what_the_developer_can_do(app: Application) {
     let taylor = user("Taylor").await;
     organization("Acme", &taylor).await;
-    let log = Log::default();
+    let log = common::Log::default();
     let _logging = tracing::subscriber::set_default(log.clone());
 
     app.get("/acme/unauthenticated")

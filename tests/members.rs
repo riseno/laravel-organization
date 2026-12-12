@@ -271,6 +271,43 @@ async fn a_custom_role_that_isnt_listed_is_refused() {
     assert!(error(&refused).to_string().contains("owner, admin, member"));
 }
 
+#[laravel::test(app = common::create)]
+async fn a_role_taken_out_of_the_list_ranks_below_every_role() {
+    let taylor = user("Taylor").await;
+    let dana = user("Dana").await;
+    let sam = user("Sam").await;
+    let acme = organization("Acme", &taylor).await;
+    acme.add_member(&sam, Role::Member).await.unwrap();
+    // Dana's row keeps a role the application has since taken out of its roles...
+    let now = &laravel::now();
+    db::table("memberships")
+        .insert(values! {
+            organization_id: acme.id, user_id: dana.id, level: "organization", tenant_id: acme.id,
+            role: "billing", created_at: now, updated_at: now,
+        })
+        .await
+        .unwrap();
+    let log = common::Log::default();
+    let _logging = tracing::subscriber::set_default(log.clone());
+
+    let members = acme.members().await.unwrap();
+    assert_eq!(members.len(), 3);
+    assert_eq!(dana.role_in(&acme).await.unwrap(), Some(BILLING));
+    assert!(!dana.has_role_in(&acme, Role::Member).await.unwrap());
+    assert!(dana.permissions_in(&acme).await.unwrap().is_empty());
+    assert_eq!(sam.role_in(&acme).await.unwrap(), Some(Role::Member));
+
+    let lines = log.0.lock().unwrap().clone();
+    assert_eq!(lines.len(), 1, "warned once for the role: {lines:?}");
+    assert!(
+        lines[0].starts_with("WARN ") && lines[0].contains("`billing`"),
+        "{lines:?}"
+    );
+
+    acme.update_role(&dana, Role::Member).await.unwrap();
+    assert_eq!(dana.role_in(&acme).await.unwrap(), Some(Role::Member));
+}
+
 #[laravel::test]
 async fn roles_without_an_owner_stop_the_application_from_booting() {
     let error = common::configure_with(

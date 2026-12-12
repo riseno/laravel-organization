@@ -111,7 +111,7 @@ assert_eq!(website.owner_id, user.user_id()); // the organization's owner unless
 ```
 
 - Each has a name, a slug made from the name, an owner, `settings` (a JSON object), soft deletes and timestamps.
-- A slug is unique: among organizations for an organization, within its organization for a project. A taken one gets `-2`, `-3` and so on.
+- A slug is unique: among organizations for an organization, within its organization for a project. A taken one gets `-2`, `-3` and so on. Two servers creating one name at once may both pick the same free one: the database keeps it unique, so the later insert fails with its unique violation, a 500, and trying the create again gets the next slug.
 - A slug is lowercase letters, digits and dashes, since it goes in URLs, subdomains, headers and file names. One made from the name is transliterated to ASCII first, as Laravel's `Str::slug` does, so "Café Noir" is `cafe-noir`, "Großbäckerei Müller" `grossbackerei-muller` and "北京烤鸭" `bei-jing-kao-ya`, and is `organization` when nothing is left. One you give, at a create or a rename, fails with `InvalidSlug` unless it's those already.
 - Route model binding finds both by slug, as in `/{organization}/projects/{project}`.
 - `Project::scoped()` reads the current organization's projects that aren't trashed, as Laravel's soft deletes do; `Project::with_trashed()` reads them all, and `Project::only_trashed()` the trashed ones.
@@ -191,6 +191,16 @@ OrganizationServiceProvider::<User>::new().roles([Role::Owner, Role::Admin, BILL
 ```
 
 An enum of your own works too, through `From<YourRole> for Role`. A role that isn't listed is refused with `UnknownRole`, and so is a list without `Role::Owner`, when the application starts. What each role may do is under [Permissions](#permissions).
+
+**Taking a role out.** Memberships, pending invitations and custom domains keep a role's name, so move their rows to another role first, in a migration:
+
+```sql
+UPDATE memberships SET role = 'member' WHERE role = 'billing';
+UPDATE invitations SET role = 'member' WHERE role = 'billing';
+UPDATE organization_domains SET auto_join_role = 'member' WHERE auto_join_role = 'billing';
+```
+
+A membership left with it still lists its member, with a role below every listed one and no permissions, and the first such row logs a warning; `acme.update_role(&dana, Role::Member)` moves them. An invitation or a domain left with it fails with `UnknownRole` when it would make someone a member.
 
 **A role in a form.** `Role` is a form field: it takes a configured role's name, never `owner`, which only `transfer_ownership` gives, and any other value fails the field with Laravel's "The selected role is invalid.":
 
@@ -720,6 +730,8 @@ impl InvoicePolicy {
     }
 }
 ```
+
+Roles and permissions don't look at whether the organization is trashed or suspended, so its owner may still be authorized to restore it. `IdentifyOrganization` refuses both; a policy handed an organization another way, by a route binding or in a job, checks `trashed()` and `suspended()` itself.
 
 ## Events
 
