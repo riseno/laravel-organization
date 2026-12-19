@@ -153,7 +153,7 @@ impl Hooks for Project {
 }
 
 impl Project {
-    /// The project the request is for, which [`IdentifyOrganization`](crate::IdentifyOrganization)
+    /// The project the request is for, which [`IdentifyOrganization`](struct@crate::IdentifyOrganization)
     /// found from the route's `{project}` or the `X-Project` header, or that
     /// [`execute`](Self::execute) made current.
     ///

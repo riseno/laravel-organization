@@ -13,6 +13,8 @@ For 0.3.0, for `laravel-rust` 0.3.0: a database for each organization, ready for
 - `organization:migrate --parallel 4` migrates four organizations at a time, and `--seed` runs each one's seeder after its migrations.
 - `DatabasePerOrganization::new().seeder(tenant)` takes a `#[seeder]` function, which runs as the organization, in a transaction on its database, after a new organization's migrations and with `organization:migrate --seed`. `Isolation` gains `seed`, which does nothing by default.
 - Queue workers register every organization's connection when they start and again every minute, so a worker can read a job's model again from an organization it never served; a job carrying a model of an organization created in the last minute can still fail on another worker, so jobs carry keys.
+- `IdentifyOrganization::guests()`, for routes before sign-in, as the login form, SSO and metadata: it finds the organization by its domain, subdomain, path or header, not the session's, asks for no user or membership, and makes it current, on its database, as for members. No name, an unknown or a trashed organization is a `404`, and a suspended one the `403` `Suspended`.
+- `ScopeSession`, after either `IdentifyOrganization`, binds the session to the organization of the first request through it, and refuses a session bound to another with the new `403` `Error::SessionOfAnotherOrganization`, as stancl's `ScopeSessions` does, for members kept in each organization's database. The README shows their guard, a `RequestGuard` that reads the member's key from the session.
 
 ### Upgrading
 
@@ -21,6 +23,7 @@ For 0.3.0, for `laravel-rust` 0.3.0: a database for each organization, ready for
 - **Remove `row_level_security()`** from an application with `DatabasePerOrganization`: it no longer boots with both, since each organization's database holds its rows alone.
 - **`organization:migrate` finishes the others when one fails.** It stopped at the first organization that failed; now it migrates the rest, then exits non-zero naming each that failed. A deploy script that relied on it stopping there sees the same exit code, with more organizations migrated. Its lock needs nothing set up, so you may now run it on every server of a deploy; on SQLite it leaves a `.lock` file beside each organization's file, removed with it on purge.
 - **An `Isolation` of your own** that wraps `DatabasePerOrganization` delegates the new `seed` to it, or the wrapper's organizations aren't seeded.
+- **`IdentifyOrganization` is a struct with private fields**, and a constant of the same name, as `InOrganization` became in 0.2, so `IdentifyOrganization` as a value, in `route.middleware((Authenticate, IdentifyOrganization))`, works as before. Code that names it as a unit struct's pattern or literal, as `IdentifyOrganization {}`, uses the constant, `IdentifyOrganization`, instead.
 
 ## 0.2.2
 

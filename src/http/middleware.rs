@@ -40,6 +40,9 @@ pub(crate) const SESSION_KEY: &str = "organization_id";
 /// feature, Inertia pages get what names them as shared props: their `id`, `name` and `slug`, and
 /// the organization's `personal`.
 ///
+/// Routes before sign-in, as the login form, take [`IdentifyOrganization::guests()`] instead,
+/// which asks for no user.
+///
 /// # Errors
 ///
 /// [`OrganizationNotFound`](Error::OrganizationNotFound) or
@@ -49,22 +52,74 @@ pub(crate) const SESSION_KEY: &str = "organization_id";
 /// [`CannotImpersonate`](Error::CannotImpersonate) for an impersonation of another organization's,
 /// and [`Suspended`](Error::Suspended), a `403` page that says so, for a suspended organization.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct IdentifyOrganization;
+pub struct IdentifyOrganization {
+    guests: bool,
+}
+
+/// The middleware for members' routes; see [`IdentifyOrganization`](struct@IdentifyOrganization).
+// A value of the same name, so `IdentifyOrganization` alone still compiles, as when it was a unit
+// struct...
+#[allow(non_upper_case_globals)]
+pub const IdentifyOrganization: IdentifyOrganization = IdentifyOrganization { guests: false };
+
+impl IdentifyOrganization {
+    /// For routes before sign-in, such as the login form, SSO and metadata: it finds the
+    /// organization by its domain, subdomain, path or header, not the session's, and asks for no
+    /// user or membership. It makes it current, as for members, and runs the rest of the request on
+    /// its database.
+    ///
+    /// ```no_run
+    /// use laravel::routing::Router;
+    /// use laravel_organization::{Current, IdentifyOrganization, Organization};
+    ///
+    /// pub fn routes(route: &mut Router) {
+    ///     route.middleware(IdentifyOrganization::guests()).group(|route| {
+    ///         route.get("/login", login_form);
+    ///     });
+    /// }
+    ///
+    /// pub async fn login_form(Current(organization): Current<Organization>) -> String {
+    ///     format!("Sign in to {}", organization.name)
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`NoOrganizationNamed`](Error::NoOrganizationNamed), a `404`, for a request that names no
+    /// organization, [`OrganizationNotFound`](Error::OrganizationNotFound), a `404`, for a name that
+    /// matches none or a trashed one, and [`Suspended`](Error::Suspended), a `403`, for a suspended
+    /// organization.
+    #[must_use]
+    pub const fn guests() -> Self {
+        Self { guests: true }
+    }
+}
 
 impl Middleware for IdentifyOrganization {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let tenancy = tenancy().await?;
         let config = laravel::config().section::<OrganizationConfig>().clone();
-        let user = (tenancy.users.current)(&request)
-            .await?
-            .ok_or(Error::Unauthenticated)?;
+        let user = if self.guests {
+            None
+        } else {
+            let user = (tenancy.users.current)(&request)
+                .await?
+                .ok_or(Error::Unauthenticated)?;
+            crate::models::audit::remember_request(Some(user), request.ip().to_string());
+            Some(user)
+        };
 
-        crate::models::audit::remember_request(Some(user), request.ip().to_string());
         let organization = find(&request, &config, user).await?;
-        let rows = membership::rows_of(&organization, user).await?;
-        let role = membership::role_from(&organization, &organization, user, &rows)
-            .ok_or(Error::NotAMember)?;
-        crate::tenancy::impersonation::check_reach(&organization).await?;
+        let member = match user {
+            Some(user) => {
+                let rows = membership::rows_of(&organization, user).await?;
+                let role = membership::role_from(&organization, &organization, user, &rows)
+                    .ok_or(Error::NotAMember)?;
+                crate::tenancy::impersonation::check_reach(&organization).await?;
+                Some((user, rows, role))
+            }
+            None => None,
+        };
         if organization.suspended() {
             return Err(Error::Suspended {
                 organization: organization.name,
@@ -88,14 +143,15 @@ impl Middleware for IdentifyOrganization {
             None => None,
         };
 
-        let role = project
-            .as_ref()
-            .and_then(|project| membership::role_from(&organization, project, user, &rows))
-            .unwrap_or(role);
-
         current::set_organization(Some(&organization));
         current::set_project(project.as_ref());
-        current::set_role(user, role);
+        if let Some((user, rows, role)) = member {
+            let role = project
+                .as_ref()
+                .and_then(|project| membership::role_from(&organization, project, user, &rows))
+                .unwrap_or(role);
+            current::set_role(user, role);
+        }
         laravel::view::share("organization", &organization);
         laravel::view::share("project", &project);
         #[cfg(feature = "inertia")]
@@ -140,11 +196,11 @@ fn share_props(organization: &Organization, project: Option<&Project>) {
 
 /// The organization the first resolver that names one names. A route's `{organization}` is for
 /// that one alone, so any resolver, before or after, that names another is a `404`; the session
-/// only falls back.
+/// only falls back, and only for a signed-in `user`.
 async fn find(
     request: &Request,
     config: &OrganizationConfig,
-    user: i64,
+    user: Option<i64>,
 ) -> laravel::Result<Organization> {
     let route = request.route("organization");
     let mut found = None;
@@ -185,12 +241,12 @@ enum Named {
 }
 
 /// What `resolver` names for the request, if anything. A host that isn't a verified domain names
-/// nothing.
+/// nothing, and the session names nothing for a guest.
 async fn name(
     resolver: Resolver,
     request: &Request,
     config: &OrganizationConfig,
-    user: i64,
+    user: Option<i64>,
 ) -> laravel::Result<Option<Named>> {
     // Domains are kept in lower case, and a client other than a browser may not lower the host...
     let host = request.host().to_ascii_lowercase();
@@ -225,9 +281,12 @@ async fn name(
         Resolver::Header => request
             .header(config.header.as_str())
             .map(|slug| Named::Slug(slug.to_owned())),
-        Resolver::Session => from_session(request, user)
-            .await?
-            .map(|organization| Named::Organization(Box::new(organization))),
+        Resolver::Session => match user {
+            Some(user) => from_session(request, user)
+                .await?
+                .map(|organization| Named::Organization(Box::new(organization))),
+            None => None,
+        },
     };
     Ok(named)
 }
@@ -273,7 +332,8 @@ fn app_host() -> String {
 
 /// Lets through only members whose role in the current project, else the current organization,
 /// is `role` or a higher one, as [`has_role_in`](crate::HasOrganizations::has_role_in) asks, like
-/// spatie's `role:` middleware. Put it after [`IdentifyOrganization`], on a route or a group:
+/// spatie's `role:` middleware. Put it after
+/// [`IdentifyOrganization`](struct@IdentifyOrganization), on a route or a group:
 ///
 /// ```no_run
 /// use laravel::auth::Authenticate;
@@ -316,8 +376,8 @@ impl<R: Into<Role> + Clone + Send + Sync + 'static> Middleware for RequireRole<R
 
 /// Lets through only members whose role in the current project, else the current organization,
 /// has the permission, as [`has_permission_in`](crate::HasOrganizations::has_permission_in) asks,
-/// like spatie's `permission:` middleware. Put it after [`IdentifyOrganization`], on a route or a
-/// group:
+/// like spatie's `permission:` middleware. Put it after
+/// [`IdentifyOrganization`](struct@IdentifyOrganization), on a route or a group:
 ///
 /// ```no_run
 /// use laravel::auth::Authenticate;
@@ -379,6 +439,58 @@ async fn role_here(tenancy: &Tenancy, request: &Request) -> laravel::Result<(Rol
         }
     };
     Ok((role.ok_or(Error::NotAMember)?, level))
+}
+
+/// The session key that keeps the organization [`ScopeSession`] bound the session to.
+const SCOPED_TO: &str = "laravel_organization.session_organization";
+
+/// Binds the session to the current organization, and refuses a session bound to another, as
+/// stancl's `ScopeSessions` does: the first request through it binds the session. Put it after
+/// either [`IdentifyOrganization`](struct@IdentifyOrganization), on the routes of members kept in
+/// each organization's database and on the login route, so a member's session is bound before
+/// they sign in:
+///
+/// ```no_run
+/// use laravel::routing::Router;
+/// use laravel_organization::{IdentifyOrganization, ScopeSession};
+///
+/// # async fn login() {}
+/// # async fn dashboard() {}
+/// pub fn routes(route: &mut Router) {
+///     route.middleware(IdentifyOrganization::guests()).group(|route| {
+///         route.post("/login", login).middleware(ScopeSession);
+///     });
+///     route.middleware((IdentifyOrganization::guests(), ScopeSession)).group(|route| {
+///         route.get("/dashboard", dashboard);
+///     });
+/// }
+/// ```
+///
+/// A member's key names a row in one organization's database alone, so a session copied to
+/// another organization's host must not sign in as the member with that key there. Routes of
+/// central users, who switch organizations in one session, don't take it.
+///
+/// # Errors
+///
+/// [`SessionOfAnotherOrganization`](Error::SessionOfAnotherOrganization), a `403`, for a session
+/// bound to another organization, [`NoCurrentOrganization`](Error::NoCurrentOrganization) without
+/// `IdentifyOrganization` before it, and the framework's `500` on a route without a session.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScopeSession;
+
+impl Middleware for ScopeSession {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let organization = current::organization().ok_or(Error::NoCurrentOrganization)?;
+        let session = request.session()?;
+        match session.get::<i64>(SCOPED_TO) {
+            None => session.put(SCOPED_TO, organization.id),
+            Some(id) if id != organization.id => {
+                return Err(Error::SessionOfAnotherOrganization.into());
+            }
+            Some(_) => {}
+        }
+        Ok(next.run(request).await)
+    }
 }
 
 tokio::task_local! {

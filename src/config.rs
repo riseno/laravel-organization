@@ -18,7 +18,7 @@ use crate::Role;
 /// ```
 #[derive(Clone, Debug, Section)]
 pub struct OrganizationConfig {
-    /// How [`IdentifyOrganization`](crate::IdentifyOrganization) finds the current organization,
+    /// How [`IdentifyOrganization`](struct@crate::IdentifyOrganization) finds the current organization,
     /// tried in order until one names an organization: `ORGANIZATION_RESOLVERS`, as in
     /// `path,header,session`. Every resolver, in [`Resolver::ALL`]'s order, by default.
     #[env(with = resolvers, default = Resolver::ALL.to_vec())]
@@ -62,7 +62,7 @@ pub struct OrganizationConfig {
     pub roles: Vec<Role>,
 }
 
-/// One way [`IdentifyOrganization`](crate::IdentifyOrganization) finds the current organization.
+/// One way [`IdentifyOrganization`](struct@crate::IdentifyOrganization) finds the current organization.
 ///
 /// ```
 /// use laravel_organization::Resolver;

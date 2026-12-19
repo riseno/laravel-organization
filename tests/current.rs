@@ -1,14 +1,24 @@
 //! The current organization: each resolver, the order between them, the session switcher,
-//! `current()`, and what a guest or an outsider gets.
+//! `current()`, what a guest or an outsider gets, routes before sign-in, and sessions scoped to
+//! an organization.
 
 mod common;
 
-use common::{User, organization, user};
+use common::{Invoice, Note, User, organization, user};
+use futures_util::future::join_all;
+use laravel::auth::{Authenticatable, Authenticate, Authenticated, RememberToken, RequestGuard};
+use laravel::crypt::{Cipher, Encrypter};
 use laravel::event;
-use laravel::model::create;
+use laravel::hash::PasswordHash;
+use laravel::http::Request;
+use laravel::model::{create, model};
+use laravel::routing::Router;
 use laravel::testing::prelude::*;
 use laravel_organization::prelude::*;
-use laravel_organization::{OrganizationConfig, OrganizationSwitched, Resolver};
+use laravel_organization::{
+    DatabasePerOrganization, OrganizationConfig, OrganizationServiceProvider, OrganizationSwitched,
+    Resolver,
+};
 use serde_json::json;
 
 struct World {
@@ -470,4 +480,390 @@ async fn an_outsider_isnt_told_the_organizations_name(app: Application) {
         .await
         .assert_forbidden()
         .assert_dont_see("Acme");
+}
+
+/// Before sign-in, by each resolver but the session: no user, and no membership.
+#[laravel::test(app = common::create)]
+async fn a_guests_route_names_the_organization_without_a_user(app: Application) {
+    let dns = laravel_organization::dns::fake();
+    let World { acme, globex, .. } = world().await;
+    let mut domain = globex.domains().add("app.globex.com").await.unwrap();
+    dns.publish(domain.txt_record());
+    assert!(domain.verify().await.unwrap());
+
+    for (host, slug) in [("acme.example.test", "acme"), ("app.globex.com", "globex")] {
+        app.get("/welcome")
+            .header("host", host)
+            .await
+            .assert_ok()
+            .assert_json(slugs(Some(slug), None));
+    }
+    app.get("/globex/welcome")
+        .await
+        .assert_json(slugs(Some("globex"), None));
+    app.get("/welcome")
+        .header("x-organization", "acme")
+        .await
+        .assert_json(slugs(Some("acme"), None));
+
+    // Current, in views, the log context and scoped queries, as for members...
+    acme.execute(|| create!(Invoice { number: "A-1" }))
+        .await
+        .unwrap();
+    let acme_host = |path: &str| app.get(path).header("host", "acme.example.test");
+    acme_host("/welcome/current").await.assert_see("Acme");
+    acme_host("/welcome/view")
+        .await
+        .assert_see("Acme / no project");
+    acme_host("/welcome/log-context")
+        .await
+        .assert_json_path("organization_id", acme.id);
+    acme_host("/welcome/invoices")
+        .await
+        .assert_json(json!(["A-1"]));
+    assert!(Organization::current().is_none());
+}
+
+#[laravel::test(app = common::create)]
+async fn a_guests_route_refuses_what_names_no_organization(app: Application) {
+    let World {
+        mut acme,
+        mut globex,
+        ..
+    } = world().await;
+    let welcome = |host: &str| {
+        app.get("/welcome")
+            .header("host", host)
+            .header("accept", "application/json")
+    };
+
+    welcome("example.test")
+        .await
+        .assert_not_found()
+        .assert_see("This request doesn't name an organization");
+    welcome("nope.example.test")
+        .await
+        .assert_not_found()
+        .assert_see("No organization matches");
+    globex.trash().await.unwrap();
+    welcome("globex.example.test")
+        .await
+        .assert_not_found()
+        .assert_see("No organization matches");
+    acme.suspend().await.unwrap();
+    welcome("acme.example.test")
+        .await
+        .assert_forbidden()
+        .assert_see("Acme is suspended");
+}
+
+/// The session names the organization a user switched to, for members' routes alone: a guests'
+/// route needs the host, path or header to name it.
+#[laravel::test(app = common::create)]
+async fn a_guests_route_doesnt_read_the_session(app: Application) {
+    let World { taylor, globex, .. } = world().await;
+    let switched = app
+        .post(format!("/organizations/{}/switch", globex.slug))
+        .acting_as(&taylor)
+        .await;
+    switched.assert_ok();
+
+    app.get("/dashboard")
+        .with_cookies_from(&switched)
+        .acting_as(&taylor)
+        .await
+        .assert_json(slugs(Some("globex"), None));
+    app.get("/welcome")
+        .with_cookies_from(&switched)
+        .acting_as(&taylor)
+        .await
+        .assert_not_found();
+}
+
+#[cfg(feature = "inertia")]
+#[laravel::test(app = common::create)]
+async fn a_guests_inertia_page_gets_the_organization(app: Application) {
+    let World { acme, .. } = world().await;
+
+    app.get("/welcome/page")
+        .header("host", "acme.example.test")
+        .header("x-inertia", "true")
+        .await
+        .assert_inertia()
+        .equals(
+            "organization",
+            json!({ "id": acme.id, "name": "Acme", "slug": "acme", "personal": false }),
+        );
+}
+
+fn with_rls() -> Application {
+    common::configure_with(OrganizationServiceProvider::new().row_level_security()).create()
+}
+
+/// With row-level security, a guests' route runs in a transaction that sets its organization, as
+/// a members' route does.
+#[laravel::test(app = with_rls)]
+async fn a_guests_route_sets_row_level_security(app: Application) {
+    let World { acme, .. } = world().await;
+    if !common::database_url().starts_with("postgres") {
+        app.get("/welcome")
+            .header("host", "acme.example.test")
+            .await
+            .assert_ok();
+        return;
+    }
+
+    app.get("/welcome/rls")
+        .header("host", "acme.example.test")
+        .await
+        .assert_ok()
+        .assert_json(json!({ "setting": acme.id.to_string() }));
+}
+
+/// Each test app's organizations' databases have names of their own, so tests running at once
+/// on one server don't share them.
+fn isolation() -> DatabasePerOrganization {
+    let run = laravel::str::random(8).to_lowercase();
+    DatabasePerOrganization::new()
+        .migrations(common::tenant_migrations())
+        .database(move |organization| format!("organization_test_{run}_{}", organization.id))
+}
+
+fn per_organization() -> Application {
+    common::per_organization(OrganizationServiceProvider::new().isolation(isolation())).create()
+}
+
+#[laravel::test(app = per_organization)]
+async fn a_guests_route_runs_on_the_organizations_database(app: Application) {
+    let World { acme, .. } = world().await;
+    acme.execute(|| create!(Note { body: "Hello" }))
+        .await
+        .unwrap();
+
+    app.get("/welcome/notes")
+        .header("host", "acme.example.test")
+        .await
+        .assert_ok()
+        .assert_json(json!(["Hello"]));
+    app.get("/welcome/notes")
+        .header("host", "globex.example.test")
+        .await
+        .assert_json(json!([]));
+    app.get("/welcome/current")
+        .header("host", "globex.example.test")
+        .await
+        .assert_see("Globex");
+}
+
+/// The first request through `ScopeSession` binds the session to its organization, and a sign-in
+/// that regenerates the session keeps it: the session is refused at another organization, the
+/// sign-in there too, while a session of its own is bound there.
+#[laravel::test(app = common::create)]
+async fn a_scoped_session_is_its_organizations_alone(app: Application) {
+    world().await;
+    let signed_in = app
+        .post("/welcome/sign-in")
+        .header("host", "acme.example.test")
+        .await;
+    signed_in.assert_ok();
+
+    app.get("/welcome/member")
+        .header("host", "acme.example.test")
+        .with_cookies_from(&signed_in)
+        .await
+        .assert_ok()
+        .assert_json(json!({ "organization": "acme", "member_id": 1 }));
+    for request in [app.get("/welcome/member"), app.post("/welcome/sign-in")] {
+        request
+            .header("host", "globex.example.test")
+            .header("accept", "application/json")
+            .with_cookies_from(&signed_in)
+            .await
+            .assert_forbidden()
+            .assert_see("This session is for another organization. Sign in here again.");
+    }
+    let theirs = app
+        .post("/welcome/sign-in")
+        .header("host", "globex.example.test")
+        .await;
+    app.get("/welcome/member")
+        .header("host", "globex.example.test")
+        .with_cookies_from(&theirs)
+        .await
+        .assert_json(json!({ "organization": "globex", "member_id": 1 }));
+
+    // Without an organization to bind it to, it fails closed...
+    app.get("/unidentified-session")
+        .with_cookies_from(&signed_in)
+        .await
+        .assert_server_error();
+}
+
+/// Sessions in the central database are shared by the servers: a session bound to Acme on one
+/// is Acme's on the other, and refused there in Globex, for sessions signed in on both at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_session_is_its_organizations_alone_on_every_server() {
+    const SESSIONS: usize = 10;
+    // Servers share their key, which a test app makes its own of otherwise...
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let envs = [("SESSION_DRIVER", "database"), ("APP_KEY", key.as_str())];
+    let servers = common::servers_on(2, per_organization_servers, &envs).await;
+    let acme = servers
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            organization("Globex", &taylor).await;
+            organization("Acme", &taylor).await
+        })
+        .await;
+    // Session `i` is signed in to Acme or Globex on one server, and asked for on the other...
+    let ours = |i: usize| ["acme", "globex"][i % 2];
+    let server = |i: usize| &servers.apps[i / 2 % 2];
+    let other = |i: usize| &servers.apps[(i / 2 + 1) % 2];
+    let host = |slug: &str| format!("{slug}.example.test");
+
+    let signed_in = join_all((0..SESSIONS).map(|i| {
+        server(i)
+            .post("/welcome/sign-in")
+            .header("host", host(ours(i)))
+            .into_future()
+    }))
+    .await;
+    let asked = join_all(signed_in.iter().enumerate().flat_map(|(i, session)| {
+        [ours(i), ours(i + 1)].map(|slug| {
+            other(i)
+                .get("/welcome/member")
+                .header("host", host(slug))
+                .header("accept", "application/json")
+                .with_cookies_from(session)
+                .into_future()
+        })
+    }))
+    .await;
+
+    for (i, answers) in asked.chunks(2).enumerate() {
+        answers[0]
+            .assert_ok()
+            .assert_json(json!({ "organization": ours(i), "member_id": 1 }));
+        answers[1].assert_forbidden();
+    }
+    servers
+        .on(1, async || {
+            let sessions = laravel::db::table("sessions").count().await.unwrap();
+            assert!(sessions >= SESSIONS as u64, "{sessions} sessions");
+            let inside = acme
+                .execute(|| laravel::db::table("sessions").count())
+                .await;
+            assert!(inside.is_err(), "Acme's database has no sessions table");
+        })
+        .await;
+}
+
+/// A member of an organization's own database, as stancl's tenant `users`, whom the README's
+/// guard signs in.
+#[model]
+#[derive(Authenticatable)]
+pub struct Member {
+    pub id: i64,
+    pub email: String,
+    #[serde(skip)]
+    pub password: PasswordHash,
+    #[serde(skip)]
+    pub remember_token: Option<RememberToken>,
+}
+
+/// The README's guard: the member whose key the session keeps, in the organization's database.
+pub struct Members;
+
+impl RequestGuard for Members {
+    type User = Member;
+
+    async fn user(&self, request: &Request) -> laravel::Result<Option<Member>> {
+        match request.session()?.get::<i64>("member_id") {
+            Some(id) => Member::find(id).await,
+            None => Ok(None),
+        }
+    }
+}
+
+fn members_routes(route: &mut Router) {
+    route
+        .post("/members/sign-in", common::sign_in_member)
+        .middleware((IdentifyOrganization::guests(), ScopeSession));
+    route
+        .get(
+            "/members/me",
+            |Authenticated(member): Authenticated<Member>| async move { member.email },
+        )
+        .middleware((
+            IdentifyOrganization::guests(),
+            ScopeSession,
+            Authenticate::via::<Members>(),
+        ));
+}
+
+/// Each organization's database with a member, and the README's guard on its routes.
+fn with_members() -> Application {
+    common::per_organization(OrganizationServiceProvider::new().isolation(isolation()))
+        .with_routing(|routing, _| {
+            routing.web(members_routes);
+        })
+        .with_services(|app| {
+            app.instance(Members);
+        })
+        .create()
+}
+
+/// The README's members: signed in on Acme's host, the guard finds them in Acme's database, and
+/// their session is refused on Globex's, whose member has the same key.
+#[laravel::test(app = with_members)]
+async fn a_member_of_the_organizations_database_is_signed_in_there_alone(app: Application) {
+    let World { acme, globex, .. } = world().await;
+    for (organization, email) in [(&acme, "dana@acme.test"), (&globex, "sam@globex.test")] {
+        organization
+            .execute(|| async {
+                laravel::db::default_connection()?
+                    .schema()
+                    .create("members", |table| {
+                        table.id();
+                        table.string("email");
+                        table.string("password");
+                        table.string("remember_token").nullable();
+                    })
+                    .await?;
+                laravel::db::table("members")
+                    .insert(laravel::db::values! { email: email, password: "" })
+                    .await
+            })
+            .await
+            .unwrap();
+    }
+    let host = |slug: &str| format!("{slug}.example.test");
+    let signed_in = app
+        .post("/members/sign-in")
+        .header("host", host("acme"))
+        .await;
+
+    app.get("/members/me")
+        .header("host", host("acme"))
+        .with_cookies_from(&signed_in)
+        .await
+        .assert_ok()
+        .assert_see("dana@acme.test");
+    app.get("/members/me")
+        .header("host", host("globex"))
+        .header("accept", "application/json")
+        .with_cookies_from(&signed_in)
+        .await
+        .assert_forbidden()
+        .assert_dont_see("sam@globex.test");
+    app.get("/members/me")
+        .header("host", host("globex"))
+        .header("accept", "application/json")
+        .await
+        .assert_unauthorized();
+}
+
+fn per_organization_servers() -> OrganizationServiceProvider<User> {
+    OrganizationServiceProvider::new()
+        .isolation(DatabasePerOrganization::new().migrations(common::tenant_migrations()))
 }

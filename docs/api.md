@@ -131,6 +131,8 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | Item | Signature | Does |
 | --- | --- | --- |
 | `IdentifyOrganization` | middleware | Resolves the organization (and the project from `{project}` or `X-Project`), checks membership, makes them current, shares them with views and Inertia (`id`, `name`, `slug`, and the organization's `personal`). A route's `{organization}` must name the one resolved, and every resolver but the session that names one must name it too, whatever the order; a host that isn't a verified domain names nothing. An impersonation reaches only its own, and Inertia pages get it as `impersonation` (`impersonator_id`, `user_id`, `organization`) |
+| | `IdentifyOrganization::guests()` | For routes before sign-in: resolves the organization by domain, subdomain, path or header, not the session, with no user or membership, and makes it current, on its database, as for members. `NoOrganizationNamed` or `OrganizationNotFound` (`404`) for no name, an unknown or a trashed one, `Suspended` (`403`) |
+| `ScopeSession` | route middleware | After either `IdentifyOrganization`: the first request through it binds the session to the current organization, and a session bound to another is refused with `SessionOfAnotherOrganization`. For members in each organization's database, on their routes and the login route |
 | `RequireRole(role)` | route middleware | After `IdentifyOrganization`: lets through members whose role in the current project, else the organization, is `role` or higher; `MissingRole` otherwise |
 | `RequirePermission(permission)` | route middleware | After `IdentifyOrganization`: lets through members whose role in the current project, else the organization, has the permission; `MissingPermission` otherwise |
 | `Current<T>` | extractor for `Organization` and `Project` | The current one, or `NoCurrentOrganization` / `NoCurrentProject` |
@@ -252,7 +254,7 @@ plain words. What the developer can do instead, as raising a plan's limit, is in
 | `Unauthenticated` | 401 | A guest on an organization's route |
 | `NotAMember` | 403 | Not a member; it doesn't name the organization |
 | `MissingRole { role, level }`, `MissingPermission { permission, level, owner_only }` | 403 | A route behind `RequireRole` or `RequirePermission` for a member without it; the message says to ask the owner or an admin, or the owner alone for a permission no role has |
-| `Suspended { organization }` | 403 | A member's request to a suspended organization, a job of one, or accepting an invitation to one or creating a project in one |
+| `Suspended { organization }` | 403 | A member's or a guest's request to a suspended organization, a job of one, or accepting an invitation to one or creating a project in one |
 | `AlreadyAMember { organization }`, `AlreadyInvited { email, organization }` | 409 | Duplicate membership or invitation |
 | `SeatLimitReached { organization, seats }` | 403 | The plan is full |
 | `PlanLimitReached { plan, limit, allowed }` | 403 | A create past a plan's limit, such as `projects` |
@@ -269,6 +271,7 @@ plain words. What the developer can do instead, as raising a plan's limit, is in
 | `ProjectsTurnedOff` | 500 | Creating a project with `ORGANIZATION_PROJECTS=false` |
 | `NoEmail(type)` | 500 | The user type has no `email` for an email invitation |
 | `NoSession` | 500 | `switch_to` on a route without a session |
+| `SessionOfAnotherOrganization` | 403 | A route behind `ScopeSession` with a session bound to another organization, as a session cookie copied to another organization's host |
 | `InvalidSetting { key, reason }` | 500 | A setting that doesn't decode as the type asked for |
 | `CannotImpersonate { organization }` | 403 | The policy doesn't let the user impersonate the member, or an impersonation reaches another organization |
 | `InvalidSlug { slug }` | 422 | A slug, given at a create or a rename, that isn't lowercase letters, digits and dashes |

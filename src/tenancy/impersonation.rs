@@ -265,7 +265,7 @@ pub async fn leave_impersonation<U: HasOrganizations + Authenticatable>(
 /// }
 /// ```
 ///
-/// [`IdentifyOrganization`]: crate::IdentifyOrganization
+/// [`IdentifyOrganization`]: struct@crate::IdentifyOrganization
 ///
 /// # Errors
 ///

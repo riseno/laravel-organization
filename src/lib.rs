@@ -7,9 +7,9 @@
 //! through [`Organization::invite`], an [`invite_link`](Organization::invite_link), or
 //! [`add_member`](Tenant::add_member).
 //!
-//! [`IdentifyOrganization`] makes the request's organization current, from its domain, subdomain,
-//! path, header or session, and [`Organization::current`] returns it. Models marked
-//! [`#[belongs_to_organization]`](belongs_to_organization) or
+//! [`IdentifyOrganization`](struct@IdentifyOrganization) makes the request's organization
+//! current, from its domain, subdomain, path, header or session, and [`Organization::current`]
+//! returns it. Models marked [`#[belongs_to_organization]`](belongs_to_organization) or
 //! [`#[belongs_to_project]`](belongs_to_project) read the current tenant's rows through
 //! [`scoped`](BelongsToTenant::scoped), and their creates fill it in. A query that forgets the
 //! scope, such as `Invoice::all()`, fails with [`Error::UnscopedQuery`] rather than return
@@ -96,7 +96,7 @@ pub use events::{
     OwnershipTransferred, ProjectCreated, ProjectRestored, ProjectTrashed, RoleChanged,
 };
 pub use http::current::{Current, without_organization_scope};
-pub use http::middleware::{IdentifyOrganization, RequirePermission, RequireRole};
+pub use http::middleware::{IdentifyOrganization, RequirePermission, RequireRole, ScopeSession};
 pub use models::audit::Audit;
 pub use models::domains::{Dns, Domain, Domains, FakeDns, SystemDns, TxtRecord};
 pub use models::invitation::{
@@ -206,8 +206,8 @@ pub mod prelude {
         BelongsToProject, BelongsToTenant, Current, HasOrganizations, HasSettings,
         IdentifyOrganization, Impersonate, InOrganization, Invitation, Organization,
         OrganizationChannels, OrganizationPolicy, OrganizationRules, Project, ProjectPolicy,
-        ProtectFromImpersonation, RequirePermission, RequireRole, Role, Scoped, Tenant,
-        belongs_to_organization, belongs_to_project, without_organization_scope,
+        ProtectFromImpersonation, RequirePermission, RequireRole, Role, ScopeSession, Scoped,
+        Tenant, belongs_to_organization, belongs_to_project, without_organization_scope,
     };
 }
 

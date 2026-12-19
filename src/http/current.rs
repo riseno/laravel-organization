@@ -346,7 +346,7 @@ pub(crate) fn span(organization: &Organization, project: Option<&Project>) -> tr
 
 /// The current [`Organization`] or [`Project`], as a handler argument. The request fails with
 /// [`Error::NoCurrentOrganization`] or [`Error::NoCurrentProject`] when there's none, so the
-/// route needs [`IdentifyOrganization`](crate::IdentifyOrganization):
+/// route needs [`IdentifyOrganization`](struct@crate::IdentifyOrganization):
 ///
 /// ```no_run
 /// use laravel_organization::{Current, Organization};

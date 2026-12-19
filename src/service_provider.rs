@@ -194,7 +194,7 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
         self
     }
 
-    /// Runs each request behind [`IdentifyOrganization`](crate::IdentifyOrganization), each
+    /// Runs each request behind [`IdentifyOrganization`](struct@crate::IdentifyOrganization), each
     /// attempt of a job with [`InOrganization`](struct@crate::InOrganization), and the work of
     /// [`execute`](crate::Organization::execute) in a transaction that sets the organization for
     /// PostgreSQL's row-level security, which [`rls::enable`](crate::rls::enable) gives a table. A

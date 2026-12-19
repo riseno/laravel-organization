@@ -96,7 +96,7 @@ pub enum Error {
     /// No resolver found an organization's name in the request. On a route with a session, the
     /// session names the user's last, personal or first organization, so this means they
     /// belong to none. `ORGANIZATION_RESOLVERS` lists where
-    /// [`IdentifyOrganization`](crate::IdentifyOrganization) looks.
+    /// [`IdentifyOrganization`](struct@crate::IdentifyOrganization) looks.
     #[error(
         "This request doesn't name an organization: name it in the path, the subdomain or the X-Organization header."
     )]
@@ -380,6 +380,12 @@ pub enum Error {
         "`switch_to` keeps the organization in the session, which only routes in the `web` group have. API clients send the `X-Organization` header instead."
     )]
     NoSession,
+    /// A request behind [`ScopeSession`](crate::ScopeSession) whose session the first request
+    /// through it bound to another organization, as a session cookie copied to another
+    /// organization's host is.
+    #[error("This session is for another organization. Sign in here again.")]
+    #[status(403)]
+    SessionOfAnotherOrganization,
 }
 
 impl Error {
@@ -419,6 +425,7 @@ impl Error {
             Self::DomainNotVerified { domain } => format!(
                 "Publish the `txt_record()` of `organization.domains().add(\"{domain}\")`, then `verify()` it."
             ),
+            Self::SessionOfAnotherOrganization => "`ScopeSession` binds a session to the organization of the first request through it. Leave the sign-out route, which calls `session.invalidate()`, out of `ScopeSession`, so a refused visitor can end the session and sign in here.".to_owned(),
             _ => return None,
         })
     }
@@ -575,6 +582,7 @@ mod tests {
             Error::CannotJoin {
                 organization: organization(),
             },
+            Error::SessionOfAnotherOrganization,
         ];
         // A response shows these: no code in them, nor in any other a client gets...
         for refusal in refusals {

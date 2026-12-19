@@ -387,6 +387,30 @@ fn routes(route: &mut Router) {
             #[cfg(feature = "inertia")]
             route.get("/page", page);
         });
+    // Before sign-in: the organization by its host, path or header, without a user...
+    route
+        .middleware(IdentifyOrganization::guests())
+        .group(|route| {
+            route.get("/welcome", whoami);
+            route.get("/{organization}/welcome", whoami);
+            route.get("/welcome/current", current_organization);
+            route.get("/welcome/view", whoami_view);
+            route.get("/welcome/log-context", log_context);
+            route.get("/welcome/invoices", invoices);
+            route.get("/welcome/notes", notes);
+            route.get("/welcome/rls", rls_setting);
+            #[cfg(feature = "inertia")]
+            route.get("/welcome/page", page);
+            route
+                .post("/welcome/sign-in", sign_in_member)
+                .middleware(ScopeSession);
+            route
+                .get("/welcome/member", signed_in_member)
+                .middleware(ScopeSession);
+        });
+    route
+        .get("/unidentified-session", whoami)
+        .middleware(ScopeSession);
     route
         .middleware((Authenticate, ProtectFromImpersonation))
         .group(|route| {
@@ -405,6 +429,23 @@ fn routes(route: &mut Router) {
         route.get("/banner", banner);
         route.post("/impersonation/leave", leave_impersonation::<User>);
     });
+}
+
+/// Signs a member of the organization's own database in, as an application's login does: by
+/// their key in a new session.
+pub async fn sign_in_member(request: Request) -> laravel::Result<&'static str> {
+    let session = request.session()?;
+    session.regenerate()?;
+    session.put("member_id", 1);
+    Ok("signed in")
+}
+
+/// The member the session signed in, and the organization.
+pub async fn signed_in_member(request: Request) -> laravel::Result<Json<Value>> {
+    Ok(Json(json!({
+        "organization": Organization::current().map(|organization| organization.slug),
+        "member_id": request.session()?.get::<i64>("member_id"),
+    })))
 }
 
 /// Signs in as a member of the current organization.

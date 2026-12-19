@@ -370,6 +370,22 @@ impl SendInvoices {
 - `execute`'s organization is current for its work alone: `execute`s at once, as `join_all` over organizations runs them, each see their own, and so do the jobs they dispatch and their log lines. Its work returns a `laravel::Result`, as `db::transaction`'s callback does, and `organization.execute` and `project.execute` both return it.
 - A task spawned with `laravel::task::spawn` shares the request's context, so it runs in the request's organization. One spawned inside `execute` doesn't run in `execute`'s: call `execute` inside the task. `without_organization_scope` doesn't carry into spawned tasks, nor into futures running beside it.
 
+**Routes before sign-in**, as the login form, SSO and metadata, take `IdentifyOrganization::guests()`. It finds the organization by its domain, subdomain, path or header, not the session's, asks for no user or membership, and makes it current, as for members:
+
+```rust
+route.middleware(IdentifyOrganization::guests()).group(|route| {
+    route.get("/login", login_form);
+    route.get("/saml/metadata", metadata);
+});
+
+pub async fn login_form(Current(organization): Current<Organization>) -> String {
+    format!("Sign in to {}", organization.name)
+}
+```
+
+- A request that names no organization, or names one that doesn't exist or is trashed, is a `404`, and a suspended organization is the `403` `Suspended`.
+- Views, Inertia props, log lines and queries get the organization, as behind `IdentifyOrganization`: its scoped models' rows, its database with [a database for each](#a-database-for-each-organization), and its row-level security.
+
 ## Scoped models
 
 Mark a model whose rows belong to an organization with `#[belongs_to_organization]`, or to a project with `#[belongs_to_project]`, above `#[model]`. It needs a `pub organization_id: i64` (or `project_id`) column:
@@ -534,6 +550,43 @@ pub struct SendReport {
 
 - The default connection needs a URL, as `DATABASE_URL` gives it, to make the others from: the application doesn't start otherwise. A reader or writer given by URL, as `DB_WRITE_URL`, is pointed at each organization's database too.
 - Row-level security keeps organizations apart within one database, so `row_level_security()` stops an application with a database for each from starting.
+
+**Members in each organization's database**, as stancl's tenant `users`, are a model of yours that derives `Authenticatable`, and sign in with a guard of your own, since Laravel Rust has one session guard, for the central users. `ScopeSession` binds the session to the organization of the first request through it, and refuses it at another's with the `403` `SessionOfAnotherOrganization`, so a session copied to another organization's host can't sign in as the member with the same key there:
+
+```rust
+// src/http/guards.rs: the member whose key the session keeps, in the organization's database
+#[singleton]
+pub struct Members;
+
+impl RequestGuard for Members {
+    type User = Member;
+
+    async fn user(&self, request: &Request) -> laravel::Result<Option<Member>> {
+        match request.session()?.get::<i64>("member_id") {
+            Some(id) => Member::find(id).await,
+            None => Ok(None),
+        }
+    }
+}
+
+// src/routes/web.rs
+route.middleware(IdentifyOrganization::guests()).group(|route| {
+    route.get("/login", login_form);
+    route.post("/login", login).middleware(ScopeSession); // binds the session before sign-in
+});
+route
+    .middleware((IdentifyOrganization::guests(), ScopeSession, Authenticate::via::<Members>()))
+    .group(|route| { /* .. */ });
+
+// In `login`, once the member's password checks out:
+let session = request.session()?;
+session.regenerate()?; // a new id, still bound to the organization
+session.put("member_id", member.id);
+```
+
+- Put `ScopeSession` on the login route, so the session is bound before anyone signs in, and on every route of members. Keep the sign-out route, which calls `session.invalidate()`, out of it, so a session refused here can end.
+- Central users' routes don't take it, since they switch organizations in one session.
+- A session cookie that every subdomain shares, with `SESSION_DOMAIN=.example.com`, is bound to one organization too: a member signed in to Acme is refused at Globex's login until they sign out.
 
 ## Plans
 

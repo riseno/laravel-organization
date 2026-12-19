@@ -19,7 +19,7 @@
 //! let provider = laravel_organization::OrganizationServiceProvider::<User>::new().row_level_security();
 //! ```
 //!
-//! [`IdentifyOrganization`](crate::IdentifyOrganization) then runs each request in a transaction
+//! [`IdentifyOrganization`](struct@crate::IdentifyOrganization) then runs each request in a transaction
 //! whose first statement sets `laravel_organization.organization_id` with
 //! `set_config(.., true)`, which lasts until the transaction ends, as `SET LOCAL` does, so a
 //! pooled connection goes back to the pool without a tenant. Jobs with

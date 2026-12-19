@@ -15,7 +15,7 @@ use crate::{
 };
 
 impl Organization {
-    /// Suspends the organization: [`IdentifyOrganization`](crate::IdentifyOrganization) refuses
+    /// Suspends the organization: [`IdentifyOrganization`](struct@crate::IdentifyOrganization) refuses
     /// its requests with a `403` page that says so, until it's
     /// [unsuspended](Self::unsuspend). Its data stays as it is.
     ///

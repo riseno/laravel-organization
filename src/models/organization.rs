@@ -110,7 +110,7 @@ impl Hooks for Organization {
 
 impl Organization {
     /// The organization the request or job is for, which
-    /// [`IdentifyOrganization`](crate::IdentifyOrganization),
+    /// [`IdentifyOrganization`](struct@crate::IdentifyOrganization),
     /// [`switch_to`](HasOrganizations::switch_to) or [`execute`](Self::execute) made current.
     ///
     /// ```no_run
