@@ -1,14 +1,20 @@
 //! Scoped models: reads, writes and deletes touch only the current tenant's rows, no tenant
 //! fails closed, crossing tenants takes an explicit opt-out, and every other path to another
-//! organization's rows fails.
+//! organization's rows fails. With a database for each organization, their tables stay on it.
 
 mod common;
 
-use common::{Invoice, Task, User, error, organization, refused, user};
-use laravel::model::{create, update};
+use std::sync::Mutex;
+
+use common::{Employee, Invoice, Note, Task, User, error, organization, refused, user};
+use laravel::auth::{Authenticatable, RememberToken};
+use laravel::db;
+use laravel::hash::PasswordHash;
+use laravel::model::{create, model, update};
+use laravel::queue::{Queueable, job};
 use laravel::testing::prelude::*;
-use laravel_organization::Error;
 use laravel_organization::prelude::*;
+use laravel_organization::{DatabasePerOrganization, Error, OrganizationServiceProvider, central};
 
 struct World {
     taylor: User,
@@ -583,4 +589,277 @@ async fn a_model_built_by_hand_cant_write_another_organizations_row() {
     let untouched = globex.execute(|| Invoice::scoped().get()).await.unwrap();
     assert_eq!(numbers(&untouched), ["G-1"]);
     assert!(!untouched[0].paid);
+}
+
+/// Each test app's organizations' databases have names of their own, so tests running at once on
+/// one server don't share them.
+fn isolation() -> DatabasePerOrganization {
+    let run = laravel::str::random(8).to_lowercase();
+    DatabasePerOrganization::new()
+        .migrations(common::tenant_migrations())
+        .database(move |organization| format!("organization_scoping_{run}_{}", organization.id))
+}
+
+fn per_organization() -> Application {
+    common::per_organization(OrganizationServiceProvider::new().isolation(isolation())).create()
+}
+
+/// Outside any organization, as a command without `execute` runs, an organization's table on the
+/// central database fails closed, though the central database has a table of that name: here the
+/// scoped `invoices`, which the central database of these tests has too.
+#[laravel::test(app = per_organization)]
+async fn an_organizations_table_isnt_read_on_the_central_database() {
+    let acme = organization("Acme", &user("Taylor").await).await;
+    let central_row = || {
+        create!(Invoice {
+            organization_id: acme.id,
+            number: "Central"
+        })
+    };
+
+    let created = central_row().await.unwrap_err();
+    assert_eq!(error(&created), Error::NoCurrentOrganization);
+    without_organization_scope(central_row()).await.unwrap();
+
+    for read in [
+        Invoice::all().await.map(drop).unwrap_err(),
+        Employee::query().count().await.map(drop).unwrap_err(),
+        db::table("employees").count().await.map(drop).unwrap_err(),
+    ] {
+        assert_eq!(error(&read), Error::NoCurrentOrganization);
+    }
+}
+
+/// Inside an organization, its tables are on its own database alone: not on the central one,
+/// inside `central`, nor on another organization's, as a model read there writes to.
+#[laravel::test(app = per_organization)]
+async fn inside_an_organization_its_tables_are_on_its_database_alone() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+    let dana = acme
+        .execute(|| {
+            create!(Employee {
+                email: "dana@acme.test"
+            })
+        })
+        .await
+        .unwrap();
+    let not_here = Error::NotInOrganizationDatabase { table: "employees" };
+
+    let ours = acme
+        .execute(|| Employee::query().pluck(Employee::email))
+        .await
+        .unwrap();
+    assert_eq!(ours, ["dana@acme.test"]);
+    let inside_central = acme
+        .execute(|| central(|| Employee::query().count()))
+        .await
+        .unwrap_err();
+    assert_eq!(error(&inside_central), not_here);
+
+    let acmes = format!("organization_{}", acme.id);
+    let moved = globex
+        .execute(|| async {
+            let mut dana = dana.clone();
+            update!(dana {
+                email: "dana@globex.test"
+            })
+            .await
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error(&moved), not_here);
+    let read = globex
+        .execute(|| Employee::query().connection(acmes.as_str()).count())
+        .await
+        .unwrap_err();
+    assert_eq!(error(&read), not_here);
+    let theirs = globex.execute(|| Employee::query().count()).await.unwrap();
+    assert_eq!(theirs, 0);
+    let still = acme
+        .execute(|| Employee::query().pluck(Employee::email))
+        .await
+        .unwrap();
+    assert_eq!(still, ["dana@acme.test"]);
+}
+
+/// The guard leaves out what holds no organization's rows: with a shared database it isn't there,
+/// so a query reaches the database, which has no such table.
+#[laravel::test(app = common::create)]
+async fn a_shared_database_has_no_guard_of_organization_tables() {
+    let failure = Employee::query().count().await.unwrap_err();
+
+    assert!(failure.downcast_ref::<Error>().is_none(), "{failure}");
+}
+
+/// The export reads the central database's scoped tables inside `without_organization_scope`,
+/// which turns the guard off too, and the organization's from its own database; the purge drops
+/// that database.
+#[laravel::test(app = per_organization)]
+async fn the_export_and_the_purge_get_through() {
+    let acme = organization("Acme", &user("Taylor").await).await;
+    acme.execute(|| create!(Note { body: "Ours" }))
+        .await
+        .unwrap();
+
+    let export = acme.export().await.unwrap();
+    acme.clone().purge().await.unwrap();
+
+    assert_eq!(export["notes"][0]["body"], "Ours");
+    assert!(Organization::find(acme.id).await.unwrap().is_none());
+}
+
+/// A user model whose table has an organization table's name, as reqit's central and tenant
+/// `users` have.
+#[model(table = "employees")]
+#[derive(Authenticatable)]
+pub struct Staff {
+    pub id: i64,
+    pub email: String,
+    #[serde(skip)]
+    pub password: PasswordHash,
+    #[serde(skip)]
+    pub remember_token: Option<RememberToken>,
+}
+
+impl HasOrganizations for Staff {}
+
+#[tokio::test]
+async fn an_organization_table_named_as_the_users_stops_the_boot() {
+    let provider = OrganizationServiceProvider::<Staff>::new().isolation(isolation());
+
+    let error = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_providers(move |providers| {
+            providers.add(provider);
+        })
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+
+    assert!(
+        error.contains("`Employee` keeps its rows in each organization's database, in `employees`, but the central `Staff` has a table of that name too"),
+        "{error}"
+    );
+}
+
+static FAILED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Adds an employee to the organization it was dispatched in.
+#[derive(Queueable)]
+pub struct AddEmployee {
+    pub email: String,
+}
+
+#[job]
+impl AddEmployee {
+    fn middleware(&self) -> InOrganization {
+        InOrganization
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        create!(Employee { email: self.email }).await.map(drop)
+    }
+}
+
+/// Counts the employees, without `InOrganization`, so it runs in no organization.
+#[derive(Queueable)]
+pub struct CountEmployees;
+
+#[job]
+impl CountEmployees {
+    async fn handle(self) -> laravel::Result<()> {
+        Employee::query().count().await.map(drop)
+    }
+
+    async fn failed(self, error: &laravel::Error) {
+        FAILED.lock().unwrap().push(error.to_string());
+    }
+}
+
+/// Two servers dispatch jobs inside Acme and Globex at once, and both servers' workers run them
+/// at once, each on a worker that may never have served its organization: those with
+/// `InOrganization` write to its database, and those without fail on the central one with the
+/// fix. A connection made for the purpose, as a new organization's migrations run on, reads its
+/// tables from inside another organization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jobs_on_two_servers_reach_only_their_organizations_database() {
+    const EACH: usize = 5;
+    // Their organizations' databases named after the servers' own, the same on both...
+    let provider = || {
+        let isolation = DatabasePerOrganization::new().migrations(common::tenant_migrations());
+        OrganizationServiceProvider::new().isolation(isolation)
+    };
+    let servers = common::servers_on(2, provider, &[("QUEUE_CONNECTION", "database")]).await;
+    let (acme, globex) = servers
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            let acme = organization("Acme", &taylor).await;
+            (acme, organization("Globex", &taylor).await)
+        })
+        .await;
+
+    let dispatches: Vec<_> = (0..servers.apps.len())
+        .flat_map(|server| [(server, acme.clone()), (server, globex.clone())])
+        .map(|(server, organization)| {
+            let app = servers.apps[server].clone();
+            tokio::spawn(async move {
+                app.scope(async || {
+                    organization
+                        .execute(|| async {
+                            for i in 0..EACH {
+                                let email = format!("{i}@{server}.{}.test", organization.slug);
+                                AddEmployee { email }.dispatch().await?;
+                            }
+                            CountEmployees.dispatch().await
+                        })
+                        .await
+                        .unwrap();
+                })
+                .await;
+            })
+        })
+        .collect();
+    for dispatch in dispatches {
+        dispatch.await.unwrap();
+    }
+    let (first, second) = tokio::join!(
+        servers.apps[0].command("queue:work --stop-when-empty"),
+        servers.apps[1].command("queue:work --stop-when-empty"),
+    );
+    first.assert_successful();
+    second.assert_successful();
+
+    let failed = FAILED.lock().unwrap().clone();
+    assert!(
+        failed.len() == 4
+            && failed
+                .iter()
+                .all(|error| error.contains("return `laravel_organization::InOrganization`")),
+        "{failed:?}"
+    );
+    servers
+        .on(1, async || {
+            for organization in [&acme, &globex] {
+                let employees = organization.execute(|| Employee::query().count()).await;
+                assert_eq!(employees.unwrap(), 2 * EACH as u64, "{}", organization.name);
+            }
+            assert_eq!(db::table("failed_jobs").count().await.unwrap(), 4);
+            // As a new organization's migrations run, from another organization's request too...
+            let acmes = db::manager().configuration(&format!("organization_{}", acme.id));
+            let employees = globex
+                .execute(|| async {
+                    let migrations = db::manager().connect(acmes?)?;
+                    let employees = migrations.table("employees").count().await;
+                    migrations.close().await;
+                    employees
+                })
+                .await;
+            assert_eq!(employees.unwrap(), 2 * EACH as u64);
+        })
+        .await;
 }

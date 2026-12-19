@@ -1,6 +1,6 @@
 //! The attributes of [laravel-organization](https://github.com/riseno/laravel-organization) that
-//! scope a model to the current organization or project. The `laravel_organization` crate
-//! re-exports and documents them.
+//! scope a model to the current organization or project, or keep its table to each organization's
+//! database. The `laravel_organization` crate re-exports and documents them.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
@@ -43,6 +43,46 @@ pub fn belongs_to_organization(args: TokenStream, item: TokenStream) -> TokenStr
 #[proc_macro_attribute]
 pub fn belongs_to_project(args: TokenStream, item: TokenStream) -> TokenStream {
     expand(args, parse_macro_input!(item as ItemStruct), Level::Project)
+}
+
+/// Keeps a model's table to each organization's database. See
+/// `laravel_organization::in_organization_database`.
+#[proc_macro_attribute]
+pub fn in_organization_database(args: TokenStream, item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as ItemStruct);
+    let args = TokenStream2::from(args);
+    let name = &item.ident;
+    let result = if !args.is_empty() {
+        Err(syn::Error::new_spanned(
+            args,
+            "`#[in_organization_database]` takes no arguments",
+        ))
+    } else if !item.attrs.iter().any(is_model) {
+        Err(syn::Error::new(
+            Span::call_site(),
+            format!(
+                "put `#[in_organization_database]` above `#[model]`, so it can register `{name}`'s table"
+            ),
+        ))
+    } else {
+        let table = organization_table(name);
+        Ok(quote!(#item #table))
+    };
+    result.unwrap_or_else(syn::Error::into_compile_error).into()
+}
+
+/// Registers the model's table as one in each organization's database, for the guard of
+/// `DatabasePerOrganization`.
+fn organization_table(name: &syn::Ident) -> TokenStream2 {
+    let model_name = name.to_string();
+    quote! {
+        ::laravel_organization::__private::inventory::submit! {
+            ::laravel_organization::__private::OrganizationTable {
+                model: #model_name,
+                table: <#name as ::laravel::model::Model>::META.table,
+            }
+        }
+    }
 }
 
 fn expand(args: TokenStream, item: ItemStruct, level: Level) -> TokenStream {
@@ -142,6 +182,8 @@ fn scope(mut item: ItemStruct, level: Level, central: bool) -> syn::Result<Token
             }
         }
     });
+    // A scoped model's rows are in each organization's database when it has one...
+    let organization_table = (!central).then(|| organization_table(&name));
 
     Ok(quote! {
         #item
@@ -163,6 +205,8 @@ fn scope(mut item: ItemStruct, level: Level, central: bool) -> syn::Result<Token
         #project
 
         #hooks
+
+        #organization_table
 
         ::laravel_organization::__private::inventory::submit! {
             ::laravel_organization::__private::ScopedTable {

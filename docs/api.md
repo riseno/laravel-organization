@@ -147,6 +147,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | --- | --- | --- |
 | `#[belongs_to_organization]` | attribute above `#[model]`, needs `organization_id: i64` | Implements `BelongsToTenant`, adds the hooks, registers the table with the guard |
 | `#[belongs_to_project]` | attribute above `#[model]`, needs `project_id: i64` | The same for the current project, plus `BelongsToProject` |
+| `#[in_organization_database]` | attribute above `#[model]` | With `DatabasePerOrganization`, keeps the model's table to each organization's database: a query of it on the central database, or on another organization's, fails; scoped models' tables count too. Nothing with `SharedDatabase` |
 | `BelongsToTenant` | `M::scoped() -> Builder<M>` | The current tenant's rows; `Project`'s leave the trashed out |
 | | `M::tenant_scope() -> Condition` | The condition, for relations and eager loads |
 | | `M::without_organization_scope() -> Builder<M>` | Every tenant's rows |
@@ -159,7 +160,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `Isolation` | `connection(&Organization) -> Option<String>`, `scopes_rows() -> bool`, `check()` | How tenants are kept apart |
 | | `async create_database(&Organization)`, `async migrate(&Organization) -> usize`, `async seed(&Organization)`, `async drop_database(&Organization)` | An organization's own database, if it has one; nothing by default |
 | `SharedDatabase` | `Isolation` | One database, rows scoped by their tenant column; the default |
-| `DatabasePerOrganization` | `Isolation`: `::new()`, `.migrations(Migrations)`, `.database(\|organization\| name)` | A database for each organization, `{database}_{id}`, on the default connection's server; the framework's database stores that name no connection are pointed at the central one; queue workers register every organization's connection when they start and every minute, the `laravel-organization:connections` tick |
+| `DatabasePerOrganization` | `Isolation`: `::new()`, `.migrations(Migrations)`, `.database(\|organization\| name)` | A database for each organization, `{database}_{id}`, on the default connection's server; the framework's database stores that name no connection are pointed at the central one; queue workers register every organization's connection when they start and every minute, the `laravel-organization:connections` tick; an organization's table named as the user model's or one of the package's stops the boot |
 | | `.pool(\|pool\| pool.max_connections(n))` | Each organization's pool, from 3 connections closed after 60 seconds unused |
 | | `.seeder(tenant)` | A `#[seeder]` fn, run as the organization in a transaction on its database: after a new organization's migrations, and with `organization:migrate --seed` |
 | `central(\|\| work)` | `async fn -> output` | Run `work` on the central database, from inside an organization with its own |
@@ -243,12 +244,13 @@ plain words. What the developer can do instead, as raising a plan's limit, is in
 
 | Variant | Status | When |
 | --- | --- | --- |
-| `NoCurrentOrganization`, `NoCurrentProject` | 500 | Scoped code ran with no tenant current |
+| `NoCurrentOrganization`, `NoCurrentProject` | 500 | Scoped code ran with no tenant current, or, with `DatabasePerOrganization`, a query of an organization's table on the central database outside any organization |
 | `JobNotInOrganization` | 500 | A job dispatched inside an organization ran scoped code without `InOrganization` |
 | `TenantGone { level, id }` | 500 | A job's organization or project was trashed or deleted after it was dispatched |
 | `UnscopedQuery { model, table, column, level }` | 500 | A query of a scoped table without its tenant column, or an upsert, `insert_or_ignore` or `REPLACE` of one |
 | `UnscopedInsert { model, table, column, level }` | 500 | An insert of a scoped table that ran no hooks, such as `Invoice::insert`, inside a tenant |
 | `CrossTenantWrite { model, level }` | 403 | A write to another tenant's row, or moving a row |
+| `NotInOrganizationDatabase { table }` | 500 | With `DatabasePerOrganization`, a query of an organization's table inside an organization on another database: the central one, inside `central`, or another organization's |
 | `OrganizationNotFound(name)`, `ProjectNotFound(name)` | 404 | The request names nothing that exists, or its route names another organization than its domain, subdomain or header; or a project's create in a trashed organization |
 | `NoOrganizationNamed` | 404 | No resolver found a name; with a session, the user belongs to no organization |
 | `Unauthenticated` | 401 | A guest on an organization's route |

@@ -196,6 +196,55 @@ pub use laravel_organization_macros::belongs_to_organization;
 /// ```
 pub use laravel_organization_macros::belongs_to_project;
 
+/// Keeps a model's table to each organization's database, with [`DatabasePerOrganization`]: a
+/// query of it on the central database, or on another organization's, fails rather than read a
+/// table of the same name there. Put it above `#[model]`; the model needs no `organization_id`,
+/// as each database holds one organization's rows.
+///
+/// ```no_run
+/// use laravel::model::model;
+/// use laravel_organization::{Organization, central, in_organization_database};
+///
+/// #[in_organization_database]
+/// #[model]
+/// pub struct Member {
+///     pub id: i64,
+///     pub email: String,
+/// }
+///
+/// # async fn example(acme: Organization) -> laravel::Result<()> {
+/// let members = acme.execute(|| Member::query().get()).await?; // Acme's database
+/// let refused = acme.execute(|| central(|| Member::query().get())).await;
+/// assert!(refused.is_err()); // NotInOrganizationDatabase { table: "members" }
+/// # Ok(()) }
+/// ```
+///
+/// Outside any organization, as in a job without [`InOrganization`](struct@InOrganization) or a
+/// command without [`execute`](Organization::execute), a query of it on the central database
+/// fails with [`Error::NoCurrentOrganization`]; inside one, on any database but the
+/// organization's own, with [`Error::NotInOrganizationDatabase`]. A connection made with
+/// `db::manager().connect(..)`, as organizations' migrations run on, and
+/// [`without_organization_scope`] let it through. The tables of scoped models,
+/// [`#[belongs_to_organization]`](belongs_to_organization) and
+/// [`#[belongs_to_project]`](belongs_to_project), count too. With [`SharedDatabase`] it does
+/// nothing.
+///
+/// The guard knows a query's table, not its model, so the application doesn't boot with an
+/// organization table named as the user model's or one of the package's: rename one of the two.
+///
+/// It goes above `#[model]`:
+///
+/// ```compile_fail
+/// use laravel::model::model;
+///
+/// #[model]
+/// #[laravel_organization::in_organization_database] // put it above `#[model]`
+/// pub struct Member {
+///     pub id: i64,
+/// }
+/// ```
+pub use laravel_organization_macros::in_organization_database;
+
 /// The traits and types most code uses, so their methods are in scope:
 ///
 /// ```
@@ -216,5 +265,6 @@ pub mod __private {
     pub use inventory;
 
     pub use crate::scoping::isolation::central_name;
+    pub use crate::scoping::organization_tables::OrganizationTable;
     pub use crate::scoping::scope::{Level, ScopedTable, TenantColumn, export, purge};
 }

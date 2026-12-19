@@ -41,6 +41,34 @@ The provider registers a `before_executing` callback on every connection, and
   spacing. On MySQL, which has no `returning`, `create!` reads the new row back by its key, which
   the guard allows only as the statement right after the insert succeeded, from the same call.
 
+## Each organization's tables
+
+With `DatabasePerOrganization` each organization's database holds its rows alone, so the guard
+above is off, and another `before_executing` callback takes its place: it fails a statement of an
+organization table that runs off the current organization's database.
+
+- **Which tables**: those of models with `#[in_organization_database]` above `#[model]`, and the
+  scoped models', `#[belongs_to_organization]` and `#[belongs_to_project]`. `Project`'s, which is
+  central, isn't one.
+- **Where**: outside any organization, a statement of one on the central connection fails with
+  `NoCurrentOrganization`, or `JobNotInOrganization` in a job dispatched inside one, where the
+  central database's table of the same name would answer. Inside an organization, one on any
+  connection but its own fails with `NotInOrganizationDatabase { table }`: the central one, inside
+  `central`, or another organization's, which a model read there writes to.
+- **What gets through**: a connection made with `db::manager().connect(..)`, which the framework
+  names `on-demand`, as a new organization's migrations run on, from another organization's
+  request too; another connection outside any organization, as
+  `using_connection("organization_7", ..)`, which names its database; `without_organization_scope`,
+  as the export's read of the central database's scoped tables; and statements other than reads
+  and writes, such as `create table`.
+- **How it reads a statement**: as the scope's guard does, ignoring case, quoting and spacing. A
+  name is the table's after `from`, `join`, `into`, `update` or `using`, with its schema or not,
+  and where it qualifies a column, as `members.id`, but not as another table's column, as
+  `teams.members` or `set members = ?` are.
+- **Its cost**: nothing with `SharedDatabase`, where it isn't registered. With a database for each
+  organization, a scan of each statement for the organization tables' names, and the current
+  organization's connection for the statements that name one.
+
 ## Limits
 
 `tests/scoping.rs` and `tests/limits.rs` pin these down:
@@ -75,6 +103,13 @@ The provider registers a `before_executing` callback on every connection, and
 - The `unique` and `exists` validation rules need the tenant scope as their filter, or
   `Rule::unique_in_organization`. A `unique` rule's `ignore = route(..)` binds the row unscoped
   and fails: ignore the row by its key instead.
+- With a database for each organization, the guard knows a statement's table, not the model that
+  built it, so an organization's table can't share its name with a central table the application
+  still queries, as reqit's tenant and central `users` would: with the user model's or one of the
+  package's, the application doesn't start, and with another, the central model's queries fail
+  too. Rename one of the two.
+- A table in a list after a comma, as `from users, members`, counts only where it qualifies a
+  column, as `members.id`.
 
 ## Row-level security
 
@@ -124,6 +159,11 @@ let it:
   organization's request reaches the central tables with `central(|| ..)`. A connection resolver
   that `__query` consults, `db::manager().route(|model: &ModelMeta| Option<String>)`, would keep
   them there.
+- **Telling a model's statements from its table's.** `QueryInfo` names the connection and the
+  SQL, not the model. A `model: Option<&'static str>` on it, from the builder of a model's query,
+  which `__query::<M>()` starts with `M::META.name` at hand, would let the organization tables'
+  guard check by model, so an organization's `Member` and the central `User` could both keep
+  `users`.
 - **A custom storage disk.** The framework has no custom-disk hook, so `storage()` prefixes paths
   on the existing disks.
 - **Acting when a job starts.** A `queue::before(|job| ..)` hook, as Laravel's `Queue::before`,

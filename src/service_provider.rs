@@ -402,6 +402,13 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
         if self.isolation.scopes_rows() {
             db::manager().before_executing(scope::guard);
             db::manager().listen(scope::inserted);
+        } else {
+            use crate::scoping::organization_tables;
+            organization_tables::check(U::META.name, U::META.table)
+                .map_err(|message| laravel::abort_with(500, message))?;
+            let isolation = Arc::clone(&self.isolation);
+            db::manager()
+                .before_executing(move |query| organization_tables::guard(query, &*isolation));
         }
         Ok(())
     }

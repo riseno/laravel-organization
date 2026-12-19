@@ -527,7 +527,23 @@ pub async fn show(Current(organization): Current<Organization>) -> laravel::Resu
 }
 ```
 
-- The guard is off, since each database has one organization's rows; scoped models still fill in and check their tenant column.
+- The scope's guard is off, since each database has one organization's rows; scoped models still fill in and check their tenant column.
+- Each organization's tables stay on its database: a query of one on another database fails, rather than read a central table of the same name. A plain model there, with no `organization_id`, takes `#[in_organization_database]` above `#[model]`; scoped models' tables count already:
+
+```rust
+#[in_organization_database]
+#[model]
+pub struct Member {              // a plain model, in each organization's database
+    pub id: i64,
+    pub email: String,
+}
+
+Member::query().get().await?;                // in a request or `execute`: the organization's members
+central(|| Member::query().get()).await?;    // Err(NotInOrganizationDatabase { table: "members" })
+```
+
+- Outside any organization, as in a command without `execute`, a query of one on the central database fails with `NoCurrentOrganization`, or `JobNotInOrganization` in a job dispatched inside one without `InOrganization`. Inside an organization, a query of one on any database but its own fails with `NotInOrganizationDatabase`: the central one, inside `central`, or another organization's, through a model read there. A connection made with `db::manager().connect(..)`, as a new organization's migrations run on, and `without_organization_scope` get through.
+- The guard knows a query's table, not its model, so an organization's table can't have the name of a central table that the application still queries: the user model's or one of the package's stops the application from starting, and any other's central queries would fail. Rename one of the two, the organization's with a migration that `organization:migrate` runs.
 - The tables in `database/tenant` can't have foreign keys to central tables, such as `organizations`, since they're in another database.
 - The framework's database stores stay central: the provider points each one that names no connection at the central connection, so the cache and its locks, the queue, failed jobs, batches, feature flags, workflows and database sessions are shared by every organization and server. A connection you name, in the environment as `DB_CACHE_CONNECTION` or in `with_config`, stays. A config section you build yourself, as `#[config::section] fn cache(..)`, replaces the provider's, so name its stores' connection there. On MySQL, keep the cache on Redis when many servers take one lock at once, as joins to one organization do: the framework's database lock can deadlock there.
 - Each organization's connection pool has 3 connections, closed after a minute unused, on every server, whatever the central pool's size. `.pool(..)` sizes them, starting from that, with the framework's connection builder:
@@ -938,7 +954,7 @@ What a package can't do on Laravel Rust 0.3.0, in short. Each one, the tests tha
 - **Hook-less inserts are refused** inside a tenant: use `create!([..])`, or `without_organization_scope`.
 - **Raw SQL** must compare the tenant column, unqualified or qualified with the table's name; an alias, as `i.organization_id`, isn't recognized, and the query fails closed.
 - **Row-level security** is set per request, job and `execute`, in a transaction, not per query.
-- **With a database for each organization**, code in an organization's request reaches the central tables with `central(|| ..)`.
+- **With a database for each organization**, code in an organization's request reaches the central tables with `central(|| ..)`, and an organization's table can't share its name with a central table the application queries, since the guard knows a query's table, not its model.
 - **Files** are prefixed paths on the existing disks, not a custom disk.
 
 ## License

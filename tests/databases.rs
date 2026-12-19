@@ -400,7 +400,7 @@ async fn servers_migrating_at_once_take_turns_for_each_organization() {
             .iter()
             .map(|migrated| {
                 migrated.assert_successful();
-                migrated.error_output().contains(": 1 migrations")
+                !migrated.error_output().contains(": 0 migrations")
             })
             .collect();
         ran.sort_unstable();
@@ -473,7 +473,10 @@ async fn organization_migrate_goes_on_past_a_failing_organization() {
                         if name != "Globex" {
                             db::query!("drop table notes").statement().await?;
                         }
-                        db::table("migrations").delete().await
+                        db::table("migrations")
+                            .filter(db::col("migration").eq("2026_12_12_000000_create_notes_table"))
+                            .delete()
+                            .await
                     })
                     .await
                     .unwrap();

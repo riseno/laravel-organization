@@ -89,6 +89,17 @@ pub enum Error {
         /// `organization` or `project`.
         level: &'static str,
     },
+    /// With [`DatabasePerOrganization`](crate::DatabasePerOrganization), a query of a table in
+    /// each organization's database ran inside an organization on another database: the central
+    /// one, inside [`central`](crate::central), or another organization's, through a model read
+    /// there.
+    #[error(
+        "`{table}` is in each organization's own database, but this query runs on another one: the central database, inside `central(..)`, or another organization's, through a model read there. Query `{table}` outside `central(..)`, and read the model again in the organization the code runs in."
+    )]
+    NotInOrganizationDatabase {
+        /// The table, such as `members`.
+        table: &'static str,
+    },
     /// The request names an organization that isn't there, or doesn't name one at all.
     #[error("No organization matches \"{0}\".")]
     #[status(404)]
@@ -584,6 +595,20 @@ mod tests {
             },
             Error::SessionOfAnotherOrganization,
         ];
+        // A code's mistake, which no member can fix, is a server error that tells the developer...
+        let elsewhere = Error::NotInOrganizationDatabase { table: "members" };
+        assert!(
+            laravel::Error::from(elsewhere.clone())
+                .status()
+                .is_server_error()
+        );
+        assert!(
+            elsewhere
+                .to_string()
+                .contains("Query `members` outside `central(..)`"),
+            "{elsewhere}"
+        );
+
         // A response shows these: no code in them, nor in any other a client gets...
         for refusal in refusals {
             let message = refusal.to_string();

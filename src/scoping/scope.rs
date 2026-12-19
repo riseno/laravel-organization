@@ -260,12 +260,7 @@ fn check<'a>(
     tables: impl Iterator<Item = &'a ScopedTable> + Clone,
 ) -> Result<(), Error> {
     let sql = normalize(sql);
-    // A union's queries are in parentheses, on every database but SQLite...
-    let statement = sql
-        .trim_start_matches('(')
-        .split(' ')
-        .next()
-        .unwrap_or_default();
+    let statement = statement(&sql);
     match statement {
         "insert" | "replace" => check_insert(&sql, grant, returning, tables),
         "update" | "delete" => {
@@ -320,12 +315,21 @@ fn check_tables<'a>(
 
 /// The SQL in lower case, without quotes around names and with single spaces, so the SQL that
 /// each driver gets and SQL written by hand read the same.
-fn normalize(sql: &str) -> String {
+pub(super) fn normalize(sql: &str) -> String {
     sql.replace(['"', '`'], "")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase()
+}
+
+/// What a statement, normalized, does: its first word, as `select` or `update`.
+pub(super) fn statement(sql: &str) -> &str {
+    // A union's queries are in parentheses, on every database but SQLite...
+    sql.trim_start_matches('(')
+        .split(' ')
+        .next()
+        .unwrap_or_default()
 }
 
 /// Whether `grant` lets `statement`, by key alone, through for `table`, from `at`.
@@ -420,7 +424,10 @@ fn is_name(character: char) -> bool {
 }
 
 /// Where `name` appears in `sql` as a whole name, as `(before, after)`.
-fn occurrences<'a>(sql: &'a str, name: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+pub(super) fn occurrences<'a>(
+    sql: &'a str,
+    name: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
     sql.match_indices(name).filter_map(move |(at, _)| {
         let (before, after) = (&sql[..at], &sql[at + name.len()..]);
         let whole = !before.ends_with(is_name) && !after.starts_with(is_name);

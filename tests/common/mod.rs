@@ -77,6 +77,17 @@ pub struct Note {
     pub updated_at: Timestamp,
 }
 
+/// An organization's employee, as reqit's members: a plain model whose table is in each
+/// organization's own database alone, with `DatabasePerOrganization`.
+#[laravel_organization::in_organization_database]
+#[model]
+pub struct Employee {
+    pub id: i64,
+    pub email: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
 #[belongs_to_project]
 #[model]
 pub struct Task {
