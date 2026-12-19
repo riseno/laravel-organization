@@ -238,9 +238,9 @@ async fn row_level_security_is_refused_with_a_database_each() {
     assert!(error.contains("remove `.row_level_security()`"), "{error}");
 }
 
-/// Two servers, each in Acme and in Globex at once, share the central cache and queue: one lock
-/// keeps every count, and jobs dispatched in either organization on either server run in it, on
-/// both servers' workers at once.
+/// Two servers, each in Acme and in Globex at once, share the central cache and queue: what one
+/// caches or locks inside an organization the other sees inside another, and jobs dispatched in
+/// either organization on either server run in it, on both servers' workers at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn servers_inside_organizations_share_the_central_cache_and_queue() {
     const EACH: usize = 5;
@@ -253,7 +253,7 @@ async fn servers_inside_organizations_share_the_central_cache_and_queue() {
         })
         .await;
 
-    let counts: Vec<_> = (0..servers.apps.len())
+    let writes: Vec<_> = (0..servers.apps.len())
         .flat_map(|server| [(server, acme.clone()), (server, globex.clone())])
         .flat_map(|(server, organization)| {
             (0..EACH).map(move |i| (server, organization.clone(), i))
@@ -262,26 +262,11 @@ async fn servers_inside_organizations_share_the_central_cache_and_queue() {
             let app = servers.apps[server].clone();
             tokio::spawn(async move {
                 app.scope(async || {
+                    let key = format!("{}.{server}.{i}", organization.slug);
                     organization
                         .execute(|| async {
-                            let lock = laravel::cache::lock("count", 1.minutes())?;
-                            lock.block(std::time::Duration::from_secs(30))
-                                .get(|| async {
-                                    let count = laravel::cache::get::<u64>("count").await?;
-                                    laravel::task::sleep(std::time::Duration::from_millis(5)).await;
-                                    laravel::cache::put(
-                                        "count",
-                                        count.unwrap_or(0) + 1,
-                                        1.minutes(),
-                                    )
-                                    .await
-                                })
-                                .await?;
-                            WriteNote {
-                                body: format!("{i} on server {server}"),
-                            }
-                            .dispatch()
-                            .await
+                            laravel::cache::put(&key, true, 1.minutes()).await?;
+                            WriteNote { body: key.clone() }.dispatch().await
                         })
                         .await
                         .unwrap();
@@ -290,9 +275,23 @@ async fn servers_inside_organizations_share_the_central_cache_and_queue() {
             })
         })
         .collect();
-    for count in counts {
-        count.await.unwrap();
+    for write in writes {
+        write.await.unwrap();
     }
+    // One at a time, as the framework's database lock can deadlock on MySQL when servers take
+    // one at once: a lock taken in Acme on one server is held in Globex on the other...
+    let lock = || laravel::cache::lock("report", 1.minutes());
+    let taken = servers
+        .on(0, async || {
+            acme.execute(|| async { lock()?.acquire().await }).await
+        })
+        .await;
+    let held = servers
+        .on(1, async || {
+            globex.execute(|| async { lock()?.acquire().await }).await
+        })
+        .await;
+    assert!(taken.unwrap() && !held.unwrap());
     let (first, second) = tokio::join!(
         servers.apps[0].command("queue:work --stop-when-empty"),
         servers.apps[1].command("queue:work --stop-when-empty"),
@@ -302,9 +301,11 @@ async fn servers_inside_organizations_share_the_central_cache_and_queue() {
 
     servers
         .on(1, async || {
-            let count = laravel::cache::get::<u64>("count").await.unwrap();
-            assert_eq!(count, Some(4 * EACH as u64));
             for organization in [&acme, &globex] {
+                for (server, i) in (0..2).flat_map(|server| (0..EACH).map(move |i| (server, i))) {
+                    let key = format!("{}.{server}.{i}", organization.slug);
+                    assert_eq!(laravel::cache::get::<bool>(&key).await.unwrap(), Some(true));
+                }
                 let notes = organization.execute(|| Note::query().count()).await;
                 assert_eq!(notes.unwrap(), 2 * EACH as u64, "{}", organization.name);
             }

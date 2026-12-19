@@ -491,7 +491,7 @@ pub async fn show(Current(organization): Current<Organization>) -> laravel::Resu
 
 - The guard is off, since each database has one organization's rows; scoped models still fill in and check their tenant column.
 - The tables in `database/tenant` can't have foreign keys to central tables, such as `organizations`, since they're in another database.
-- The framework's database stores stay central: the provider points each one that names no connection at the central connection, so the cache and its locks, the queue, failed jobs, batches, feature flags, workflows and database sessions are shared by every organization and server. A connection you name, in the environment as `DB_CACHE_CONNECTION` or in `with_config`, stays. A config section you build yourself, as `#[config::section] fn cache(..)`, replaces the provider's, so name its stores' connection there.
+- The framework's database stores stay central: the provider points each one that names no connection at the central connection, so the cache and its locks, the queue, failed jobs, batches, feature flags, workflows and database sessions are shared by every organization and server. A connection you name, in the environment as `DB_CACHE_CONNECTION` or in `with_config`, stays. A config section you build yourself, as `#[config::section] fn cache(..)`, replaces the provider's, so name its stores' connection there. On MySQL, keep the cache on Redis when many servers take one lock at once, as joins to one organization do: the framework's database lock can deadlock there.
 - Each organization's connection pool has 3 connections, closed after a minute unused, on every server, whatever the central pool's size. `.pool(..)` sizes them, starting from that, with the framework's connection builder:
 
 ```rust
