@@ -1,13 +1,17 @@
 //! A database for each organization: made and migrated with the organization, its requests and
-//! `execute` on it, the package's own tables still central, `organization:migrate`, and dropped
-//! with the purge.
+//! `execute` on it, the package's own tables and the framework's stores still central, its pool,
+//! `organization:migrate`, and dropped with the purge.
 
 mod common;
 
 use common::{Note, User, organization, user};
+use laravel::config::{cache, queue};
 use laravel::db;
+use laravel::feature::{HasFeatures, flag};
 use laravel::model::create;
+use laravel::queue::{Queueable, job};
 use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
 use laravel_organization::prelude::*;
 use laravel_organization::{DatabasePerOrganization, OrganizationServiceProvider, Plan, central};
 
@@ -22,6 +26,42 @@ fn isolation() -> DatabasePerOrganization {
 
 fn per_organization() -> Application {
     common::per_organization(OrganizationServiceProvider::new().isolation(isolation())).create()
+}
+
+/// The framework's database stores, which name no connection, so the provider points them at the
+/// central one.
+fn with_database_stores() -> Application {
+    common::per_organization(OrganizationServiceProvider::new().isolation(isolation()))
+        .with_envs(DATABASE_STORES.iter().copied())
+        .create()
+}
+
+const DATABASE_STORES: &[(&str, &str)] = &[
+    ("CACHE_STORE", "database"),
+    ("QUEUE_CONNECTION", "database"),
+    ("FEATURE_STORE", "database"),
+];
+
+/// Writes a note in whatever organization is current when it runs.
+#[derive(Queueable)]
+pub struct WriteNote {
+    pub body: String,
+}
+
+#[job]
+impl WriteNote {
+    fn middleware(&self) -> InOrganization {
+        InOrganization
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        create!(Note { body: self.body }).await.map(drop)
+    }
+}
+
+#[flag]
+pub fn exports(_organization: &Organization) -> bool {
+    false
 }
 
 /// With a plan, whose limits count the central tables from inside an organization.
@@ -88,6 +128,197 @@ async fn a_request_runs_on_its_organizations_database(app: Application) {
         .await
         .assert_ok()
         .assert_json_path("project", "website");
+}
+
+#[laravel::test(app = with_database_stores)]
+async fn the_frameworks_stores_stay_central_inside_an_organization(app: Application) {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+
+    // Acme's database has none of their tables, so each of these fails unless it's central...
+    acme.execute(|| async {
+        laravel::cache::put("greeting", "hello", 1.minutes()).await?;
+        assert!(
+            laravel::cache::lock("report", 1.minutes())?
+                .acquire()
+                .await?
+        );
+        acme.features().activate(exports).await?;
+        WriteNote {
+            body: "Later".into(),
+        }
+        .dispatch()
+        .await
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        laravel::cache::get::<String>("greeting").await.unwrap(),
+        Some("hello".into())
+    );
+    assert!(
+        laravel::cache::lock("report", 1.minutes())
+            .unwrap()
+            .is_locked()
+            .await
+            .unwrap()
+    );
+    assert_eq!(db::table("features").count().await.unwrap(), 1);
+    assert_eq!(db::table("jobs").count().await.unwrap(), 1);
+    app.command("queue:work --stop-when-empty")
+        .await
+        .assert_successful();
+    let notes = acme.execute(|| Note::query().pluck(Note::body)).await;
+    assert_eq!(notes.unwrap(), ["Later"]);
+}
+
+/// A connection the environment or the app's own configuration names for a store stays; the
+/// rest are pinned.
+#[laravel::test(app = with_stores_named)]
+async fn a_stores_connection_the_app_names_stays() {
+    let config = laravel::config();
+    let central = Some(config.database.default.as_str());
+    let queue::ConnectionConfig::Database(jobs) = &config.queue.connections["database"] else {
+        unreachable!()
+    };
+    assert_eq!(jobs.connection.as_deref(), Some("jobs"));
+    let queue::FailedJobs::Database(failed) = &config.queue.failed else {
+        unreachable!()
+    };
+    assert_eq!(failed.connection.as_deref(), Some("audit"));
+    let cache::StoreConfig::Database(cache) = &config.cache.stores["database"] else {
+        unreachable!()
+    };
+    assert_eq!(cache.connection.as_deref(), central);
+    assert_eq!(config.features.connection.as_deref(), central);
+}
+
+fn with_stores_named() -> Application {
+    common::per_organization(OrganizationServiceProvider::new().isolation(isolation()))
+        .with_env("DB_QUEUE_CONNECTION", "jobs")
+        .with_config(|config, _| {
+            config.queue.failed = queue::DatabaseFailedJobs::new().connection("audit").into();
+        })
+        .create()
+}
+
+#[laravel::test(app = with_a_pool)]
+async fn an_organizations_pool_is_its_own() {
+    let acme = organization("Acme", &user("Taylor").await).await;
+
+    let pool = db::manager()
+        .configuration(&format!("organization_{}", acme.id))
+        .unwrap();
+    // The pool's own size, from the small default's 60-second idle timeout, not the central's...
+    assert_eq!(pool.max_connections, 5);
+    assert_eq!(pool.idle_timeout, Some(60.seconds().into()));
+}
+
+fn with_a_pool() -> Application {
+    let isolation = isolation().pool(|pool| pool.max_connections(5));
+    common::per_organization(OrganizationServiceProvider::new().isolation(isolation))
+        .with_env("DB_MAX_CONNECTIONS", "20")
+        .create()
+}
+
+#[tokio::test]
+async fn row_level_security_is_refused_with_a_database_each() {
+    let provider = OrganizationServiceProvider::new()
+        .isolation(isolation())
+        .row_level_security();
+
+    let error = common::per_organization(provider)
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+
+    assert!(error.contains("remove `.row_level_security()`"), "{error}");
+}
+
+/// Two servers, each in Acme and in Globex at once, share the central cache and queue: one lock
+/// keeps every count, and jobs dispatched in either organization on either server run in it, on
+/// both servers' workers at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_inside_organizations_share_the_central_cache_and_queue() {
+    const EACH: usize = 5;
+    let servers = common::servers_on(2, per_organization_servers, DATABASE_STORES).await;
+    let (acme, globex) = servers
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            let acme = organization("Acme", &taylor).await;
+            (acme, organization("Globex", &taylor).await)
+        })
+        .await;
+
+    let counts: Vec<_> = (0..servers.apps.len())
+        .flat_map(|server| [(server, acme.clone()), (server, globex.clone())])
+        .flat_map(|(server, organization)| {
+            (0..EACH).map(move |i| (server, organization.clone(), i))
+        })
+        .map(|(server, organization, i)| {
+            let app = servers.apps[server].clone();
+            tokio::spawn(async move {
+                app.scope(async || {
+                    organization
+                        .execute(|| async {
+                            let lock = laravel::cache::lock("count", 1.minutes())?;
+                            lock.block(std::time::Duration::from_secs(30))
+                                .get(|| async {
+                                    let count = laravel::cache::get::<u64>("count").await?;
+                                    laravel::task::sleep(std::time::Duration::from_millis(5)).await;
+                                    laravel::cache::put(
+                                        "count",
+                                        count.unwrap_or(0) + 1,
+                                        1.minutes(),
+                                    )
+                                    .await
+                                })
+                                .await?;
+                            WriteNote {
+                                body: format!("{i} on server {server}"),
+                            }
+                            .dispatch()
+                            .await
+                        })
+                        .await
+                        .unwrap();
+                })
+                .await;
+            })
+        })
+        .collect();
+    for count in counts {
+        count.await.unwrap();
+    }
+    let (first, second) = tokio::join!(
+        servers.apps[0].command("queue:work --stop-when-empty"),
+        servers.apps[1].command("queue:work --stop-when-empty"),
+    );
+    first.assert_successful();
+    second.assert_successful();
+
+    servers
+        .on(1, async || {
+            let count = laravel::cache::get::<u64>("count").await.unwrap();
+            assert_eq!(count, Some(4 * EACH as u64));
+            for organization in [&acme, &globex] {
+                let notes = organization.execute(|| Note::query().count()).await;
+                assert_eq!(notes.unwrap(), 2 * EACH as u64, "{}", organization.name);
+            }
+            assert_eq!(db::table("jobs").count().await.unwrap(), 0);
+            assert_eq!(db::table("failed_jobs").count().await.unwrap(), 0);
+        })
+        .await;
+}
+
+/// Each server's provider, with organizations' databases named after the servers' own, so they
+/// are dropped with it.
+fn per_organization_servers() -> OrganizationServiceProvider<User> {
+    OrganizationServiceProvider::new()
+        .isolation(DatabasePerOrganization::new().migrations(common::tenant_migrations()))
 }
 
 #[laravel::test(app = per_organization)]

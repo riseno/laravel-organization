@@ -207,7 +207,9 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
     ///
     /// The request holds its connection until it's done, and a task it spawns with
     /// `laravel::task::spawn` can't query, as in any transaction; a statement that fails on
-    /// PostgreSQL ends the transaction for the rest of the request.
+    /// PostgreSQL ends the transaction for the rest of the request. With
+    /// [`DatabasePerOrganization`](crate::DatabasePerOrganization), whose databases each hold one
+    /// organization's rows, the application doesn't boot with it.
     #[must_use]
     pub fn row_level_security(mut self) -> Self {
         self.rls = true;
@@ -225,6 +227,9 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
     fn config(&self, config: &mut Config, env: &Env) {
         config.discover(env!("CARGO_CRATE_NAME"), env);
         config.section_mut::<OrganizationConfig>().own_databases = !self.isolation.scopes_rows();
+        if !self.isolation.scopes_rows() {
+            crate::scoping::isolation::pin_stores(config);
+        }
         if let Some(roles) = &self.roles {
             config
                 .section_mut::<OrganizationConfig>()
@@ -380,6 +385,9 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
         self.isolation
             .check()
             .map_err(|message| laravel::abort_with(500, message))?;
+        if self.rls && !self.isolation.scopes_rows() {
+            return Err(laravel::abort_with(500, RLS_WITH_OWN_DATABASES));
+        }
         if self.isolation.scopes_rows() {
             db::manager().before_executing(scope::guard);
             db::manager().listen(scope::inserted);
@@ -387,6 +395,8 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
         Ok(())
     }
 }
+
+const RLS_WITH_OWN_DATABASES: &str = "`row_level_security()` keeps organizations apart within one database, but with `DatabasePerOrganization` each has its own, and it would only open a transaction for every request: remove `.row_level_security()`.";
 
 /// What a deleted user leaves: the organizations they own are trashed, as Jetstream's
 /// `DeleteUser` deletes their teams, so they can still be restored until the purge, and their

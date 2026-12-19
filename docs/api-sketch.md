@@ -463,3 +463,145 @@ role `.roles` doesn't have, for `Role::Owner`, or with an empty part stops the a
 booting, as a role list without the owner does. The package's own `OrganizationPolicy` and
 `ProjectPolicy` keep checking roles. `RequireRole` asks for a role or a higher one, as
 `has_role_in` does.
+
+# 0.3: a database for each organization, ready for production
+
+Drafted before the code, for reqit's port from stancl/tenancy's multi-database mode. Each part
+grows the existing `DatabasePerOrganization` mode; `SharedDatabase` apps see no change.
+
+## Setup, pools and stores
+
+```rust
+// src/app.rs
+laravel::db::migrations!(fn tenant_migrations = "database/tenant");
+
+providers.add(OrganizationServiceProvider::<User>::new().isolation(
+    DatabasePerOrganization::new()
+        .migrations(tenant_migrations())
+        .seeder(tenant)                                            // a #[seeder] fn: each new organization's database
+        .database(|organization| format!("tenant_{}", organization.id))
+        .pool(|pool| pool.max_connections(5)),                     // each starts at 3 connections, closed after 60 s unused
+));
+```
+
+- **Each organization's pool is small:** 3 connections, closed after 60 seconds unused, on every
+  server, whatever the central pool's size. `.pool(|pool| ..)` starts from that and takes the
+  framework's `ConnectionConfig` builder. So a server holds about 3 for each organization it served
+  in the last minute, beside the central pool; with many organizations active at once, put
+  PgBouncer in transaction mode in front of PostgreSQL. A reader or writer of the central
+  connection given by URL (`DB_WRITE_URL`, a URL in `DB_READ_HOSTS`) names the organization's
+  database too; before, it named the central one.
+- **The framework's database stores stay central:** the provider points every database store
+  that names no connection at the central one: the cache and its locks, the queue, failed jobs,
+  batches, feature flags, workflows and database sessions. A connection the environment
+  (`DB_CACHE_CONNECTION` and the rest) or the app's `with_config` names stays. A section the app
+  builds itself (`#[config::section] fn cache(..)`) replaces the provider's, so its stores name
+  their own connection. So seats, `on_one_runner`, jobs and flags work across servers and
+  organizations with nothing to set.
+- **`row_level_security()` with `DatabasePerOrganization` stops the app from booting:** each
+  organization's database holds its rows alone, and the policy would only cost a transaction per
+  request.
+
+## Migrations and seeding
+
+```shell
+laravel organization:migrate [--organization acme] [--seed] [--parallel 4]
+```
+
+- Creates each missing database, runs its pending migrations, and with `--seed` its seeder; four
+  organizations at a time with `--parallel 4`.
+- **One server at a time per organization:** each organization's create, migrate and seed run under
+  a lock on the central database, so deploy hooks on every pod, or a cron during a deploy, can run
+  it at once. PostgreSQL takes `pg_advisory_lock`, MySQL `GET_LOCK`, each on a connection of its
+  own that ends with the lock; SQLite, one process, a lock in the process. Not the database cache's
+  lock, which deadlocks on MySQL when servers replace an expired row at once. The listener that
+  creates a new organization's database takes the same lock.
+- **It goes on past a failure:** the rest are migrated, then it exits non-zero, naming each
+  organization that failed and why.
+- **`.seeder(tenant)`** takes a `#[seeder]` function, which runs in a transaction on a new
+  organization's database after its migrations, and on every organization's with `--seed`, so it
+  must be safe to run again (`first_or_create`).
+
+## Queued jobs on several workers
+
+```rust
+#[derive(Queueable)]
+pub struct SendReport {
+    pub report_id: i64,          // a key, read in `handle` once `InOrganization` switched the database
+}
+```
+
+- `queue:work` registers every organization's connection when it starts, and again every minute
+  (a tick on workers), and the process that creates an organization registers its own.
+  Registering opens nothing.
+- A job that carries a model stores the connection it was read from, `organization_{id}`, and the
+  worker reads the model again from it before the job's middleware runs. So a job carrying a model
+  of an organization created in the last minute can still fail on another worker, which hasn't
+  registered it yet: jobs carry keys, as they already must in the shared mode. (A framework hook
+  that resolves unknown connection names would end this; it's in the framework list, not filed.)
+
+## Routes before sign-in, and members in each organization's database
+
+```rust
+// Login, SSO and metadata: the organization from the host, header or path, without a user
+route.middleware(IdentifyOrganization::guests()).group(|route| {
+    route.get("/login", login_form);
+    route.post("/login", login).middleware(ScopeSession);
+    route.get("/saml/metadata", metadata);
+});
+
+// The app's members, in each organization's database, behind a guard of the app's own
+route
+    .middleware((IdentifyOrganization::guests(), ScopeSession, AuthenticateMember))
+    .group(|route| { /* .. */ });
+
+pub async fn login_form(Current(organization): Current<Organization>) { /* .. */ }
+```
+
+- **`IdentifyOrganization::guests()`** finds the organization as `IdentifyOrganization` does, by
+  domain, subdomain, path or header, but not the session's, and asks for no user or membership.
+  It makes it current, so `Current<Organization>`, views, Inertia props and log lines get it, and
+  runs the rest of the request on its database. A name that matches no organization, or a trashed
+  one, is a `404` (`OrganizationNotFound`), and so is no name at all (`NoOrganizationNamed`); a suspended
+  organization is the `403` `Suspended`. `IdentifyOrganization` alone keeps working as it does,
+  as `InOrganization` did when it gained options.
+- **`ScopeSession`**, after either `IdentifyOrganization`, as stancl's `ScopeSessions`: the first
+  request through it binds the session to the current organization (the login route, so a signed-in
+  member's session is bound), and a session bound to another organization is refused with the new
+  `403` `Error::SessionOfAnotherOrganization` ("This session is for another organization. Sign in
+  here again."). A member's id names a row in one organization's database alone, so a session
+  copied to another subdomain can't sign in as the member with that id there. Routes of central
+  users, who switch organizations in one session, don't use it.
+
+## Tables only in each organization's database
+
+```rust
+#[in_organization_database]
+#[model]
+pub struct Member {              // reqit's tenant users: a plain model, no organization_id
+    pub id: i64,
+    pub email: String,
+}
+
+Member::query().get().await?;                // in a request or execute: the organization's members
+central(|| Member::query().get()).await?;    // Err(NotInOrganizationDatabase { table: "members" })
+```
+
+- A query of an organization's table on the central connection fails rather than read the central
+  table of the same name, which `users` would be: `NoCurrentOrganization` outside any organization
+  (a job without `InOrganization`, a command without `execute`), and the new
+  `NotInOrganizationDatabase { table }` inside `central` or on another organization's connection.
+- Organization tables are those of models with `#[in_organization_database]` above `#[model]`,
+  and in this mode the scoped models', `#[belongs_to_organization]` and `#[belongs_to_project]`.
+  The guard reads each statement's tables and connection in `before_executing`, as the shared
+  mode's does.
+
+## Upgrading to 0.3
+
+- Organizations' pools are 3 connections, not the central pool's size: size them with `.pool(..)`.
+- The database stores name the central connection: an app that wants one in each organization's
+  database sets its connection back to `None` in `with_config`.
+- Remove `.row_level_security()` from an app with `DatabasePerOrganization`.
+- `organization:migrate` goes on past a failing organization and exits non-zero at the end.
+- A query of an organization's table on the central connection fails where it read the central
+  table.

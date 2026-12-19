@@ -14,7 +14,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.plans(impl PlanProvider)` | Seats and limits: a list, `[Plan, ..]`, or a provider of your own; `Unlimited` by default |
 | | `.isolation(impl Isolation)` | How tenants are kept apart: `SharedDatabase` by default, or `DatabasePerOrganization` |
 | | `.dns(impl Dns)` | Where custom domains' TXT records are looked up; `SystemDns` by default |
-| | `.row_level_security()` | Run requests, jobs with `InOrganization` and `execute` in a transaction that sets the organization for PostgreSQL's row-level security |
+| | `.row_level_security()` | Run requests, jobs with `InOrganization` and `execute` in a transaction that sets the organization for PostgreSQL's row-level security; refused at boot with `DatabasePerOrganization` |
 | `HasOrganizations` | `impl HasOrganizations for User {}` | The user as a member; its key is a `UserKey`: the `u64` that `laravel new` generates, or an `i64` |
 | `UserKey` | `u64`, `i64`; `.to_i64()`, `from_i64(key)` | A user model's key, which the package keeps as an `i64` |
 | `OrganizationConfig` | section | `resolvers`, `header`, `project_header`, `domain`, `projects`, `personal`, `invitation_lifetime`, `invitation_url`, `purge_after_days`, `roles` |
@@ -157,7 +157,8 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `Isolation` | `connection(&Organization) -> Option<String>`, `scopes_rows() -> bool`, `check()` | How tenants are kept apart |
 | | `async create_database(&Organization)`, `async migrate(&Organization) -> usize`, `async drop_database(&Organization)` | An organization's own database, if it has one; nothing by default |
 | `SharedDatabase` | `Isolation` | One database, rows scoped by their tenant column; the default |
-| `DatabasePerOrganization` | `Isolation`: `::new()`, `.migrations(Migrations)`, `.database(\|organization\| name)` | A database for each organization, `{database}_{id}`, on the default connection's server |
+| `DatabasePerOrganization` | `Isolation`: `::new()`, `.migrations(Migrations)`, `.database(\|organization\| name)` | A database for each organization, `{database}_{id}`, on the default connection's server; the framework's database stores that name no connection are pointed at the central one |
+| | `.pool(\|pool\| pool.max_connections(n))` | Each organization's pool, from 3 connections closed after 60 seconds unused |
 | `central(\|\| work)` | `async fn -> output` | Run `work` on the central database, from inside an organization with its own |
 | `rls::enable(tx, table)`, `rls::disable(tx, table)` | migration helpers | Row-level security on a scoped model's table, by `laravel_organization.organization_id`; nothing on MySQL and SQLite |
 

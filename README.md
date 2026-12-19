@@ -491,8 +491,18 @@ pub async fn show(Current(organization): Current<Organization>) -> laravel::Resu
 
 - The guard is off, since each database has one organization's rows; scoped models still fill in and check their tenant column.
 - The tables in `database/tenant` can't have foreign keys to central tables, such as `organizations`, since they're in another database.
-- Point the database cache, queue and session stores at the central connection by name, as `DatabaseStore::new().connection("postgres")`, or an organization's request uses its database for them.
-- The default connection needs a URL, as `DATABASE_URL` gives it, to make the others from: the application doesn't start otherwise.
+- The framework's database stores stay central: the provider points each one that names no connection at the central connection, so the cache and its locks, the queue, failed jobs, batches, feature flags, workflows and database sessions are shared by every organization and server. A connection you name, in the environment as `DB_CACHE_CONNECTION` or in `with_config`, stays. A config section you build yourself, as `#[config::section] fn cache(..)`, replaces the provider's, so name its stores' connection there.
+- Each organization's connection pool has 3 connections, closed after a minute unused, on every server, whatever the central pool's size. `.pool(..)` sizes them, starting from that, with the framework's connection builder:
+
+```rust
+DatabasePerOrganization::new()
+    .migrations(tenant_migrations())
+    .pool(|pool| pool.max_connections(5).idle_timeout(5.minutes()))
+```
+
+- A server holds about 3 connections for each organization it served in the last minute, beside the central pool. With many organizations active at once, put PgBouncer in transaction mode in front of PostgreSQL.
+- The default connection needs a URL, as `DATABASE_URL` gives it, to make the others from: the application doesn't start otherwise. A reader or writer given by URL, as `DB_WRITE_URL`, is pointed at each organization's database too.
+- Row-level security keeps organizations apart within one database, so `row_level_security()` stops an application with a database for each from starting.
 
 ## Plans
 

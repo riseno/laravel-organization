@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+For 0.3.0, for `laravel-rust` 0.3.0: a database for each organization, ready for production. Some behavior changed for applications with `DatabasePerOrganization`: read Upgrading, below, before you update. One with the default shared database sees no change.
+
+- `DatabasePerOrganization::new().pool(|pool| ..)` sizes each organization's connection pool, which starts at 3 connections closed after 60 seconds unused.
+- The framework's database stores that name no connection, the cache and its locks, the queue, failed jobs, batches, feature flags, workflows and database sessions, use the central connection inside an organization's request too, so locks, seats, `on_one_runner`, jobs and flags are shared across organizations and servers.
+- A reader or writer of the central connection given by URL, as `DB_WRITE_URL` or a URL in `DB_READ_HOSTS`, is pointed at each organization's database too, where an organization's writes or reads through it went to the central database.
+- `row_level_security()` with `DatabasePerOrganization` stops the application from booting, with a message that says to remove it.
+
+### Upgrading
+
+- **Organizations' pools are small.** Each organization's pool has 3 connections, closed after 60 seconds unused, where it copied the central pool's size, 10 or `DB_MAX_CONNECTIONS`. Give busy organizations more with `.pool(|pool| pool.max_connections(10))`.
+- **The database stores are central.** Inside an organization's request, `execute` or job, a store that names no connection now uses the central database, where it used the organization's. A store whose connection you named keeps it. To keep one in each organization's database, set its connection back to `None` in `with_config`.
+- **Remove `row_level_security()`** from an application with `DatabasePerOrganization`: it no longer boots with both, since each organization's database holds its rows alone.
+
 ## 0.2.2
 
 Released on 2026-12-12, for `laravel-rust` 0.3.0. Fixes only, with the same API.

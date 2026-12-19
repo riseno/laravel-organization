@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use laravel::config::database::Source;
+use laravel::config::database::{ConnectionConfig, Host, Source};
+use laravel::config::{Config, cache, queue, session, workflow};
 use laravel::db::{AssertSqlSafe, Driver, Migrations};
+use laravel::time::ToSpan;
 use laravel_database::db::migrations::Migrator;
 
 use crate::{Organization, service_provider};
@@ -134,11 +136,14 @@ impl Isolation for SharedDatabase {
 /// scoped models. The central database keeps the rest: users, the package's tables (projects,
 /// memberships, invitations, domains, the audit log) and the framework's. The package's own
 /// queries go there; your code reaches it from an organization's with
-/// [`central`](crate::central).
+/// [`central`](crate::central). So do the framework's database stores that name no connection:
+/// the cache and its locks, the queue, failed jobs, batches, feature flags, workflows and database
+/// sessions, which the provider points at the central connection.
 #[derive(Clone)]
 pub struct DatabasePerOrganization {
     migrations: Migrations,
     name: Arc<dyn Fn(&Organization) -> String + Send + Sync>,
+    pool: Arc<dyn Fn(ConnectionConfig) -> ConnectionConfig + Send + Sync>,
 }
 
 impl Default for DatabasePerOrganization {
@@ -172,6 +177,7 @@ impl DatabasePerOrganization {
                     organization.id
                 )
             }),
+            pool: Arc::new(|pool| pool),
         }
     }
 
@@ -204,18 +210,40 @@ impl DatabasePerOrganization {
         self
     }
 
+    /// Sizes each organization's connection pool, on every server. Each starts with 3
+    /// connections, closed after 60 seconds unused, whatever the central pool's size, so a server
+    /// holds about 3 for each organization it served in the last minute, beside the central pool.
+    ///
+    /// ```
+    /// use laravel::time::ToSpan;
+    ///
+    /// let isolation = laravel_organization::DatabasePerOrganization::new()
+    ///     .pool(|pool| pool.max_connections(5).idle_timeout(5.minutes()));
+    /// ```
+    ///
+    /// Once many organizations are active at once, put PgBouncer in transaction mode between the
+    /// servers and PostgreSQL, or use a server with `max_connections` to match.
+    #[must_use]
+    pub fn pool(
+        mut self,
+        pool: impl Fn(ConnectionConfig) -> ConnectionConfig + Send + Sync + 'static,
+    ) -> Self {
+        self.pool = Arc::new(pool);
+        self
+    }
+
     fn connection_name(organization: &Organization) -> String {
         format!("organization_{}", organization.id)
     }
 
-    /// The default connection's configuration, with the organization's database in its URL.
-    fn config(&self, organization: &Organization) -> laravel::Result<(Driver, Source)> {
+    /// The organization's connection: the default connection's, on the organization's database,
+    /// with a pool of its own.
+    fn config(&self, organization: &Organization) -> laravel::Result<(Driver, ConnectionConfig)> {
         let central = laravel::db::manager().configuration(&central_name())?;
-        let Source::Url(url) = &central.source else {
-            return Err(laravel::Error::msg(UNSUPPORTED));
-        };
         let name = (self.name)(organization);
-        tenant_url(url, &name).ok_or_else(|| laravel::Error::msg(UNSUPPORTED))
+        let (driver, config) =
+            tenant_config(central, &name).ok_or_else(|| laravel::Error::msg(UNSUPPORTED))?;
+        Ok((driver, (self.pool)(config)))
     }
 
     /// A connection to the central database, outside any test or request transaction, for
@@ -236,13 +264,9 @@ impl Isolation for DatabasePerOrganization {
         let name = Self::connection_name(organization);
         let manager = laravel::db::manager();
         if manager.configuration(&name).is_err() {
-            let (_, source) = self
+            let (_, config) = self
                 .config(organization)
                 .expect("`check` made sure the default connection has a URL");
-            let mut config = manager
-                .configuration(&central_name())
-                .expect("`check` made sure the default connection is defined");
-            config.source = source;
             manager.add_connection(name.clone(), config);
         }
         Some(name)
@@ -263,7 +287,7 @@ impl Isolation for DatabasePerOrganization {
     }
 
     async fn create_database(&self, organization: &Organization) -> laravel::Result<()> {
-        let (driver, source) = self.config(organization)?;
+        let (driver, ConnectionConfig { source, .. }) = self.config(organization)?;
         let name = (self.name)(organization);
         match driver {
             Driver::Postgres => {
@@ -326,7 +350,7 @@ impl Isolation for DatabasePerOrganization {
     }
 
     async fn drop_database(&self, organization: &Organization) -> laravel::Result<()> {
-        let (driver, source) = self.config(organization)?;
+        let (driver, ConnectionConfig { source, .. }) = self.config(organization)?;
         let name = (self.name)(organization);
         laravel::db::manager().remove_connection(&Self::connection_name(organization));
         match driver {
@@ -369,6 +393,42 @@ pub fn central_name() -> String {
     laravel::config().database.default.clone()
 }
 
+/// Points the framework's database stores that name no connection at the central one, the
+/// default connection's, since an organization's request makes its own database the default:
+/// the cache's (its locks follow it), the queue's, failed jobs', batches', feature flags',
+/// workflows' and database sessions'. A connection the environment names stays, and the
+/// application's own configuration, which comes after, has the last word.
+pub(crate) fn pin_stores(config: &mut Config) {
+    let central = config.database.default.clone();
+    let pin = |connection: &mut Option<String>| {
+        connection.get_or_insert_with(|| central.clone());
+    };
+    for store in config.cache.stores.values_mut() {
+        if let cache::StoreConfig::Database(store) = store {
+            pin(&mut store.connection);
+        }
+    }
+    for connection in config.queue.connections.values_mut() {
+        if let queue::ConnectionConfig::Database(queue) = connection {
+            pin(&mut queue.connection);
+        }
+    }
+    if let queue::FailedJobs::Database(failed) = &mut config.queue.failed {
+        pin(&mut failed.connection);
+    }
+    pin(&mut config.queue.batches.connection);
+    pin(&mut config.features.connection);
+    for store in config.workflow.stores.values_mut() {
+        if let workflow::StoreConfig::Database(store) = store {
+            pin(&mut store.connection);
+        }
+    }
+    // A Redis session's connection is a Redis connection's name...
+    if config.session.driver == session::Driver::Database {
+        pin(&mut config.session.connection);
+    }
+}
+
 /// The central database's name, from the default connection's URL.
 fn central_database() -> Option<String> {
     let central = laravel::db::manager().configuration(&central_name()).ok()?;
@@ -385,19 +445,40 @@ fn central_database() -> Option<String> {
     Some(url.path().trim_start_matches('/').to_owned()).filter(|name| !name.is_empty())
 }
 
-/// The driver and source of the database `name` on the server of `url`: another database for
+/// The connection to the database `name` beside the central one: its URL's, its readers' and
+/// writer's, with a pool of 3 connections closed after a minute unused. A reader or writer given
+/// by host keeps the URL's database already; one given by URL names the central database, so it's
+/// swapped too, else the organization's reads or writes would go there.
+fn tenant_config(central: ConnectionConfig, name: &str) -> Option<(Driver, ConnectionConfig)> {
+    let Source::Url(url) = &central.source else {
+        return None;
+    };
+    let (driver, url) = tenant_url(url, name)?;
+    let mut config = central.max_connections(3).idle_timeout(60.seconds());
+    config.source = Source::Url(url);
+    for endpoint in config.read.iter_mut().chain(config.write.iter_mut()) {
+        for host in &mut endpoint.hosts {
+            if let Host::Url(url) = host {
+                *url = tenant_url(url, name)?.1;
+            }
+        }
+    }
+    Some((driver, config))
+}
+
+/// The driver and URL of the database `name` on the server of `url`: another database for
 /// PostgreSQL and MySQL, another file beside SQLite's, and another in-memory database for one in
 /// memory.
-fn tenant_url(url: &str, name: &str) -> Option<(Driver, Source)> {
+fn tenant_url(url: &str, name: &str) -> Option<(Driver, String)> {
     if url.starts_with("sqlite:") {
         let Some(file) = sqlite_path(url) else {
-            return Some((Driver::Sqlite, Source::Url(url.to_owned())));
+            return Some((Driver::Sqlite, url.to_owned()));
         };
         let query = url.split_once('?').map(|(_, query)| query);
         let file = Path::new(file).with_file_name(format!("{name}.sqlite"));
         let mut tenant = format!("sqlite://{}", file.display());
         tenant.push_str(&format!("?{}", query.unwrap_or("mode=rwc")));
-        return Some((Driver::Sqlite, Source::Url(tenant)));
+        return Some((Driver::Sqlite, tenant));
     }
     let mut parsed = url::Url::parse(url).ok()?;
     let driver = match parsed.scheme() {
@@ -407,7 +488,7 @@ fn tenant_url(url: &str, name: &str) -> Option<(Driver, Source)> {
         _ => return None,
     };
     parsed.set_path(&format!("/{name}"));
-    Some((driver, Source::Url(parsed.into())))
+    Some((driver, parsed.into()))
 }
 
 /// The file a SQLite URL names, or `None` for one in memory.
@@ -468,13 +549,14 @@ pub(crate) async fn within<F: Future>(organization: &Organization, future: F) ->
 
 #[cfg(test)]
 mod tests {
+    use laravel::config::Env;
+    use laravel::config::database::Endpoint;
+    use laravel::config::queue::DatabaseQueue;
+
     use super::*;
 
-    fn url((_, source): (Driver, Source)) -> String {
-        match source {
-            Source::Url(url) => url,
-            _ => unreachable!(),
-        }
+    fn url(tenant: Option<(Driver, String)>) -> String {
+        tenant.unwrap().1
     }
 
     #[test]
@@ -484,18 +566,98 @@ mod tests {
             "acme_7",
         );
         assert_eq!(
-            url(postgres.unwrap()),
+            url(postgres),
             "postgres://app:secret@db:5432/acme_7?sslmode=require"
         );
         let mysql = tenant_url("mysql://root@127.0.0.1/organization", "organization_7");
-        assert_eq!(url(mysql.unwrap()), "mysql://root@127.0.0.1/organization_7");
+        assert_eq!(url(mysql), "mysql://root@127.0.0.1/organization_7");
         let sqlite = tenant_url("sqlite://storage/app.sqlite?mode=rwc", "app_7");
-        assert_eq!(
-            url(sqlite.unwrap()),
-            "sqlite://storage/app_7.sqlite?mode=rwc"
-        );
+        assert_eq!(url(sqlite), "sqlite://storage/app_7.sqlite?mode=rwc");
         let memory = tenant_url("sqlite::memory:", "x");
-        assert_eq!(url(memory.unwrap()), "sqlite::memory:");
+        assert_eq!(url(memory), "sqlite::memory:");
         assert!(tenant_url("redis://localhost", "x").is_none());
+    }
+
+    #[test]
+    fn an_organizations_pool_is_small_and_its_readers_and_writer_are_its_own() {
+        let mut central = ConnectionConfig::new("postgres://app@db/acme").max_connections(20);
+        central.read = Some(
+            "replica-1,postgres://reader@replica-2/acme"
+                .parse()
+                .unwrap(),
+        );
+        central.write = Some(Endpoint::new("postgres://writer@primary/acme"));
+
+        let (driver, tenant) = tenant_config(central, "acme_7").unwrap();
+
+        assert_eq!(driver, Driver::Postgres);
+        assert!(matches!(&tenant.source, Source::Url(url) if url == "postgres://app@db/acme_7"));
+        assert_eq!(tenant.max_connections, 3);
+        assert_eq!(tenant.idle_timeout, Some(60.seconds().into()));
+        let hosts = |endpoint: Option<Endpoint>| -> Vec<String> {
+            endpoint
+                .unwrap()
+                .hosts
+                .into_iter()
+                .map(|host| match host {
+                    Host::Address(address) => address,
+                    Host::Url(url) => url,
+                })
+                .collect()
+        };
+        // A host keeps the URL's database, the organization's; a URL named the central one...
+        assert_eq!(
+            hosts(tenant.read),
+            ["replica-1", "postgres://reader@replica-2/acme_7"]
+        );
+        assert_eq!(hosts(tenant.write), ["postgres://writer@primary/acme_7"]);
+    }
+
+    #[test]
+    fn stores_that_name_no_connection_are_pinned_to_the_central_one() {
+        let mut config = Config::from_env(&Env::from_iter([
+            ("DB_CONNECTION", "central"),
+            ("DATABASE_URL", "postgres://app@db/app"),
+            ("DB_QUEUE_FAILED_CONNECTION", "audit"),
+            ("SESSION_DRIVER", "database"),
+        ]));
+        config
+            .queue
+            .connections
+            .insert("reports".to_owned(), DatabaseQueue::new().into());
+
+        pin_stores(&mut config);
+
+        let cache::StoreConfig::Database(cache) = &config.cache.stores["database"] else {
+            unreachable!()
+        };
+        assert_eq!(cache.connection.as_deref(), Some("central"));
+        assert_eq!(cache.lock_connection, None, "locks follow the store");
+        for name in ["database", "reports"] {
+            let queue::ConnectionConfig::Database(queue) = &config.queue.connections[name] else {
+                unreachable!()
+            };
+            assert_eq!(queue.connection.as_deref(), Some("central"), "{name}");
+        }
+        let queue::FailedJobs::Database(failed) = &config.queue.failed else {
+            unreachable!()
+        };
+        assert_eq!(failed.connection.as_deref(), Some("audit"), "set, so kept");
+        assert_eq!(config.queue.batches.connection.as_deref(), Some("central"));
+        assert_eq!(config.features.connection.as_deref(), Some("central"));
+        let workflow::StoreConfig::Database(workflow) = &config.workflow.stores["database"] else {
+            unreachable!()
+        };
+        assert_eq!(workflow.connection.as_deref(), Some("central"));
+        assert_eq!(config.session.connection.as_deref(), Some("central"));
+    }
+
+    #[test]
+    fn a_redis_sessions_connection_is_left_alone() {
+        let mut config = Config::from_env(&Env::from_iter([("SESSION_DRIVER", "redis")]));
+
+        pin_stores(&mut config);
+
+        assert_eq!(config.session.connection, None);
     }
 }

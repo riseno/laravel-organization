@@ -207,6 +207,17 @@ pub async fn servers_with(
     n: usize,
     provider: fn() -> OrganizationServiceProvider<User>,
 ) -> Servers {
+    servers_on(n, provider, &[]).await
+}
+
+/// `n` servers, each with the provider `provider` makes and the environment `envs`, on a new,
+/// migrated database. Its organizations' own databases, `{database}_{id}` by default, are
+/// dropped with it.
+pub async fn servers_on(
+    n: usize,
+    provider: fn() -> OrganizationServiceProvider<User>,
+    envs: &[(&str, &str)],
+) -> Servers {
     static DATABASES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let name = format!(
         "organization_servers_{}_{}",
@@ -233,6 +244,7 @@ pub async fn servers_with(
     let apps: Vec<Application> = (0..n)
         .map(|_| {
             on_database(provider().dns(FakeDns::default()), &url)
+                .with_envs(envs.iter().copied())
                 .with_migrations(project_migrations())
                 .create()
         })
@@ -255,37 +267,63 @@ impl Drop for Servers {
     fn drop(&mut self) {
         let (server, name) = match &self.database {
             Database::File(file) => {
-                for suffix in ["", "-wal", "-shm"] {
-                    let _ = std::fs::remove_file(format!("{file}{suffix}"));
+                // Its file, with its `-wal` and `-shm`, and its organizations', `{stem}_{id}.sqlite`...
+                let path = std::path::Path::new(file);
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                let entries = std::fs::read_dir(path.parent().expect("a directory"));
+                for entry in entries.into_iter().flatten().flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with(&format!("{stem}."))
+                        || name.starts_with(&format!("{stem}_"))
+                    {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
                 }
                 return;
             }
             Database::Server(server, name) => (server.clone(), name.clone()),
         };
         // On a runtime of its own, as `drop` can't await, and from the server's own database, as
-        // a database can't be dropped from inside it...
+        // a database can't be dropped from inside it, with its organizations' beside it...
         let dropped = std::thread::spawn(move || {
-            let (own, sql) = if server.starts_with("postgres") {
-                (
-                    "postgres",
-                    format!("drop database if exists \"{name}\" with (force)"),
-                )
-            } else {
-                ("mysql", format!("drop database if exists `{name}`"))
-            };
+            let postgres = server.starts_with("postgres");
             let app = Application::configure()
                 .for_testing(env!("CARGO_MANIFEST_DIR"))
-                .with_env("DATABASE_URL", format!("{server}/{own}"))
+                .with_env(
+                    "DATABASE_URL",
+                    format!("{server}/{}", if postgres { "postgres" } else { "mysql" }),
+                )
                 .create();
+            let list = if postgres {
+                "select datname::text as name from pg_database where datname = $1 or datname like $2"
+            } else {
+                "select schema_name as name from information_schema.schemata where schema_name = ? or schema_name like ?"
+            };
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("a runtime to drop the database")
                 .block_on(app.scope(async || {
-                    laravel::db::default_connection()?
-                        .query(laravel::db::AssertSqlSafe(sql))
-                        .statement()
-                        .await
+                    let connection = laravel::db::default_connection()?;
+                    let rows = connection
+                        .query(list)
+                        .bind(name.as_str())
+                        .bind(format!("{name}\\_%"))
+                        .select()
+                        .await?;
+                    for row in rows.iter() {
+                        let database: String = row.try_get("name")?;
+                        let sql = if postgres {
+                            format!("drop database if exists \"{database}\" with (force)")
+                        } else {
+                            format!("drop database if exists `{database}`")
+                        };
+                        connection
+                            .query(laravel::db::AssertSqlSafe(sql))
+                            .statement()
+                            .await?;
+                    }
+                    Ok::<_, laravel::Error>(())
                 }))
         });
         if let Ok(Err(error)) = dropped.join() {
