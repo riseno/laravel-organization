@@ -3,6 +3,7 @@
 
 pub mod hooks;
 pub(crate) mod isolation;
+mod lock;
 pub mod rls;
 pub(crate) mod scope;
 pub(crate) mod validation;

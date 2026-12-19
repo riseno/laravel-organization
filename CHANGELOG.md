@@ -8,12 +8,19 @@ For 0.3.0, for `laravel-rust` 0.3.0: a database for each organization, ready for
 - The framework's database stores that name no connection, the cache and its locks, the queue, failed jobs, batches, feature flags, workflows and database sessions, use the central connection inside an organization's request too, so locks, seats, `on_one_runner`, jobs and flags are shared across organizations and servers.
 - A reader or writer of the central connection given by URL, as `DB_WRITE_URL` or a URL in `DB_READ_HOSTS`, is pointed at each organization's database too, where an organization's writes or reads through it went to the central database.
 - `row_level_security()` with `DatabasePerOrganization` stops the application from booting, with a message that says to remove it.
+- `organization:migrate` on several servers at once, as every pod of a deploy runs it, takes turns for each organization's database, where two runs at once failed about half the time on `create database` or on a table the other made. The lock is on the central database, PostgreSQL's advisory lock or MySQL's `GET_LOCK`, named after the organization's database, or on SQLite a `.lock` file beside the organization's file, and the listener that makes a new organization's database takes it too.
+- `organization:migrate` goes on past an organization that fails, then names each one that failed and why, and exits non-zero.
+- `organization:migrate --parallel 4` migrates four organizations at a time, and `--seed` runs each one's seeder after its migrations.
+- `DatabasePerOrganization::new().seeder(tenant)` takes a `#[seeder]` function, which runs as the organization, in a transaction on its database, after a new organization's migrations and with `organization:migrate --seed`. `Isolation` gains `seed`, which does nothing by default.
+- Queue workers register every organization's connection when they start and again every minute, so a worker can read a job's model again from an organization it never served; a job carrying a model of an organization created in the last minute can still fail on another worker, so jobs carry keys.
 
 ### Upgrading
 
 - **Organizations' pools are small.** Each organization's pool has 3 connections, closed after 60 seconds unused, where it copied the central pool's size, 10 or `DB_MAX_CONNECTIONS`. Give busy organizations more with `.pool(|pool| pool.max_connections(10))`.
 - **The database stores are central.** Inside an organization's request, `execute` or job, a store that names no connection now uses the central database, where it used the organization's. A store whose connection you named keeps it. To keep one in each organization's database, set its connection back to `None` in `with_config`.
 - **Remove `row_level_security()`** from an application with `DatabasePerOrganization`: it no longer boots with both, since each organization's database holds its rows alone.
+- **`organization:migrate` finishes the others when one fails.** It stopped at the first organization that failed; now it migrates the rest, then exits non-zero naming each that failed. A deploy script that relied on it stopping there sees the same exit code, with more organizations migrated. Its lock needs nothing set up, so you may now run it on every server of a deploy; on SQLite it leaves a `.lock` file beside each organization's file, removed with it on purge.
+- **An `Isolation` of your own** that wraps `DatabasePerOrganization` delegates the new `seed` to it, or the wrapper's organizations aren't seeded.
 
 ## 0.2.2
 

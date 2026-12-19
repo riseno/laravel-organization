@@ -9,9 +9,10 @@ use laravel::config::{Config, Env};
 use laravel::container::{Container, Inject, Registrar};
 use laravel::db::{self, col};
 use laravel::event::Event;
-use laravel::foundation::ServiceProvider;
+use laravel::foundation::{Host, ServiceProvider};
 use laravel::http::Request;
 use laravel::model::{Created, Deleted, Updated, create, update};
+use laravel::time::ToSpan;
 use serde_json::json;
 
 use crate::console::{
@@ -19,6 +20,7 @@ use crate::console::{
 };
 use crate::http::middleware::RememberSession;
 use crate::models::membership::Membership;
+use crate::scoping::isolation;
 use crate::tenancy::plan::PlanProvider;
 use crate::user::text_column;
 use crate::{
@@ -284,9 +286,9 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
 
         let events = app.events();
         events.listen(async |event: Event<Created<Organization>>| {
+            // Taking turns with `organization:migrate`, and registering the connection here...
             let isolation = &tenancy().await?.isolation;
-            isolation.create_database(&event.model).await?;
-            isolation.migrate(&event.model).await?;
+            isolation::prepare(&**isolation, &event.model, true).await?;
             OrganizationCreated {
                 organization: event.model.clone(),
             }
@@ -374,6 +376,15 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
             }
             Ok(())
         });
+        if !self.isolation.scopes_rows() {
+            // A worker reads a job's models again from their connections, organizations' created
+            // on other servers too, before the job's middleware could register them...
+            app.ticks()
+                .every(1.minutes(), isolation::register_connections)
+                .name("laravel-organization:connections")
+                .immediately()
+                .when(Host::is_worker);
+        }
     }
 
     async fn boot(&self, _app: &Container) -> laravel::Result<()> {

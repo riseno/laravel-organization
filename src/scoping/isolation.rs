@@ -1,12 +1,16 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use futures_util::future::BoxFuture;
 use laravel::config::database::{ConnectionConfig, Host, Source};
 use laravel::config::{Config, cache, queue, session, workflow};
 use laravel::db::{AssertSqlSafe, Driver, Migrations};
 use laravel::time::ToSpan;
 use laravel_database::db::migrations::Migrator;
+use laravel_database::db::seeders;
 
+use crate::scoping::lock;
 use crate::{Organization, service_provider};
 
 /// How organizations' data is kept apart.
@@ -81,6 +85,25 @@ pub trait Isolation: Send + Sync + 'static {
         Ok(0)
     }
 
+    /// Runs the organization's seeder on its database: after a new organization's migrations,
+    /// and on every organization's with `organization:migrate --seed`. Nothing by default.
+    ///
+    /// ```no_run
+    /// use laravel_organization::Isolation;
+    ///
+    /// # async fn example(isolation: &dyn Isolation, acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// isolation.seed(&acme).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The seeder's, after rolling back what it wrote.
+    async fn seed(&self, organization: &Organization) -> laravel::Result<()> {
+        let _ = organization;
+        Ok(())
+    }
+
     /// Drops the organization's database: when it's purged.
     ///
     /// # Errors
@@ -139,9 +162,16 @@ impl Isolation for SharedDatabase {
 /// [`central`](crate::central). So do the framework's database stores that name no connection:
 /// the cache and its locks, the queue, failed jobs, batches, feature flags, workflows and database
 /// sessions, which the provider points at the central connection.
+///
+/// `organization:migrate` brings every organization's database up to date after a deploy, one
+/// server at a time for each, so every server may run it at once. Queue workers register every
+/// organization's connection when they start and each minute, since they read a job's models
+/// again from it before the job's middleware runs. Jobs carry keys all the same: a job with a
+/// model of an organization created in the last minute can reach a worker before its tick.
 #[derive(Clone)]
 pub struct DatabasePerOrganization {
     migrations: Migrations,
+    seeder: Option<Arc<dyn Fn() -> BoxFuture<'static, laravel::Result<()>> + Send + Sync>>,
     name: Arc<dyn Fn(&Organization) -> String + Send + Sync>,
     pool: Arc<dyn Fn(ConnectionConfig) -> ConnectionConfig + Send + Sync>,
 }
@@ -170,6 +200,7 @@ impl DatabasePerOrganization {
     pub fn new() -> Self {
         Self {
             migrations: Migrations::default(),
+            seeder: None,
             name: Arc::new(|organization| {
                 format!(
                     "{}_{}",
@@ -192,6 +223,34 @@ impl DatabasePerOrganization {
     #[must_use]
     pub fn migrations(mut self, migrations: Migrations) -> Self {
         self.migrations.add(migrations);
+        self
+    }
+
+    /// The seeder of each organization's database, a `#[seeder]` function: it runs as the
+    /// organization, in a transaction on its database, after a new organization's migrations,
+    /// and on every organization's with `organization:migrate --seed`, so it must be safe to run
+    /// again, as with `first_or_create`.
+    ///
+    /// ```
+    /// use laravel::db::seeder;
+    ///
+    /// #[seeder]
+    /// pub async fn tenant() -> laravel::Result<()> {
+    ///     // Category::first_or_create(Category::name.eq("General"), ..).await?;
+    ///     Ok(())
+    /// }
+    ///
+    /// let isolation = laravel_organization::DatabasePerOrganization::new().seeder(tenant);
+    /// ```
+    ///
+    /// Each seeder it calls runs once, as in `db:seed`, and `Organization::current()` is the
+    /// organization being seeded.
+    #[must_use]
+    pub fn seeder<F>(mut self, seeder: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = laravel::Result<()>> + Send + 'static,
+    {
+        self.seeder = Some(Arc::new(move || Box::pin(seeder())));
         self
     }
 
@@ -247,8 +306,8 @@ impl DatabasePerOrganization {
     }
 
     /// A connection to the central database, outside any test or request transaction, for
-    /// statements such as `CREATE DATABASE`.
-    fn server() -> laravel::Result<laravel::db::Connection> {
+    /// statements such as `CREATE DATABASE` and the migrations' lock.
+    pub(crate) fn server() -> laravel::Result<laravel::db::Connection> {
         let manager = laravel::db::manager();
         let mut config = manager.configuration(&central_name())?;
         config.max_connections = 1;
@@ -349,6 +408,17 @@ impl Isolation for DatabasePerOrganization {
         ran
     }
 
+    async fn seed(&self, organization: &Organization) -> laravel::Result<()> {
+        let Some(seeder) = &self.seeder else {
+            return Ok(());
+        };
+        // As `db:seed` runs one: in a transaction, with each seeder it calls run once...
+        organization
+            .execute(|| seeders::run(seeder(), BTreeSet::new(), None))
+            .await
+            .map(drop)
+    }
+
     async fn drop_database(&self, organization: &Organization) -> laravel::Result<()> {
         let (driver, ConnectionConfig { source, .. }) = self.config(organization)?;
         let name = (self.name)(organization);
@@ -370,15 +440,50 @@ impl Isolation for DatabasePerOrganization {
                 server.close().await;
             }
             Driver::Sqlite => {
-                if let Some(file) = sqlite_file(&source)
-                    && file.exists()
-                {
-                    std::fs::remove_file(file)?;
+                if let Some(file) = sqlite_file(&source) {
+                    for file in [lock::lock_file(&file), file] {
+                        if file.exists() {
+                            std::fs::remove_file(file)?;
+                        }
+                    }
                 }
             }
         }
         Ok(())
     }
+}
+
+/// Makes the organization's database if it's missing, runs its pending migrations and, with
+/// `seed`, its seeder, and returns how many migrations ran: one server at a time for each
+/// organization's database, so `organization:migrate` on every server of a deploy, and the
+/// listener of a new organization, take turns.
+pub(crate) async fn prepare(
+    isolation: &dyn Isolation,
+    organization: &Organization,
+    seed: bool,
+) -> laravel::Result<usize> {
+    let work = Box::pin(async {
+        isolation.create_database(organization).await?;
+        let ran = isolation.migrate(organization).await?;
+        if seed {
+            isolation.seed(organization).await?;
+        }
+        Ok(ran)
+    });
+    lock::one_server_at_a_time(isolation, organization, work).await
+}
+
+/// Registers every organization's connection, as each queue worker's tick does, since a worker
+/// reads a job's models again from the connection each was read from, before the job's
+/// middleware runs. Registering opens nothing.
+pub(crate) async fn register_connections() -> laravel::Result<()> {
+    let isolation = &service_provider::tenancy().await?.isolation;
+    // ponytail: every organization's row each minute; read those created since the last tick if
+    // thousands of them make it slow.
+    for organization in Organization::query().get().await? {
+        isolation.connection(&organization);
+    }
+    Ok(())
 }
 
 /// A database's name, quoted for PostgreSQL.
@@ -501,7 +606,7 @@ fn sqlite_path(url: &str) -> Option<&str> {
 }
 
 /// The file of a SQLite source, relative to the application's base path.
-fn sqlite_file(source: &Source) -> Option<PathBuf> {
+pub(crate) fn sqlite_file(source: &Source) -> Option<PathBuf> {
     let Source::Url(url) = source else {
         return None;
     };

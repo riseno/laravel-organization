@@ -1,14 +1,17 @@
-//! A database for each organization: made and migrated with the organization, its requests and
-//! `execute` on it, the package's own tables and the framework's stores still central, its pool,
-//! `organization:migrate`, and dropped with the purge.
+//! A database for each organization: made, migrated and seeded with the organization, its
+//! requests and `execute` on it, the package's own tables and the framework's stores still
+//! central, its pool, `organization:migrate` on several servers at once, workers' connections, and
+//! dropped with the purge.
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use common::{Note, User, organization, user};
 use laravel::config::{cache, queue};
-use laravel::db;
+use laravel::db::{self, seeder};
 use laravel::feature::{HasFeatures, flag};
-use laravel::model::create;
+use laravel::model::{create, update, without_events};
 use laravel::queue::{Queueable, job};
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
@@ -364,6 +367,320 @@ async fn organization_migrate_migrates_each_database(app: Application) {
         .await
         .assert_successful()
         .assert_error_output_missing("Globex");
+}
+
+/// Two servers running `organization:migrate` at once, as every pod of a deploy does, take turns
+/// for each organization: one makes and migrates its database, and the other then finds nothing
+/// to do. Without the lock both make it, and the later fails on PostgreSQL's `create database`, or
+/// on a table the other made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_migrating_at_once_take_turns_for_each_organization() {
+    let servers = common::servers_with(2, per_organization_servers).await;
+    let taylor = servers.on(0, async || user("Taylor").await).await;
+
+    for round in 0..20 {
+        // The row alone, as an organization whose database a deploy hasn't made yet...
+        let slug = format!("round-{round}");
+        servers
+            .on(0, async || {
+                let created = create!(Organization {
+                    name: slug.clone(),
+                    owner_id: taylor.id
+                });
+                without_events(created.into_future()).await.unwrap()
+            })
+            .await;
+        let migrate = format!("organization:migrate --organization {slug}");
+        let (first, second) = tokio::join!(
+            servers.apps[0].command(&migrate),
+            servers.apps[1].command(&migrate),
+        );
+
+        let mut ran: Vec<_> = [first, second]
+            .iter()
+            .map(|migrated| {
+                migrated.assert_successful();
+                migrated.error_output().contains(": 1 migrations")
+            })
+            .collect();
+        ran.sort_unstable();
+        assert_eq!(ran, [false, true], "round {round}");
+    }
+}
+
+/// A new organization's listener and an `organization:migrate` on another server take turns too:
+/// the command waits while the listener migrates, so the listener's own migration can't fail on
+/// a table the command made meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_organizations_listener_and_a_migrate_take_turns() {
+    let servers = common::servers_with(2, per_organization_servers).await;
+    let taylor = servers.on(0, async || user("Taylor").await).await;
+    let (reached, migrate_may_start) = tokio::sync::oneshot::channel();
+    let (migrated, listener_may_go_on) = std::sync::mpsc::channel::<()>();
+    let app = servers.apps[1].clone();
+    let migrate = tokio::spawn(async move {
+        migrate_may_start.await.unwrap();
+        let result = app.command("organization:migrate").await;
+        let _ = migrated.send(());
+        result
+    });
+
+    let created = servers
+        .on(0, async || {
+            // The listener's first migration waits until the command on server 1 is done, or a
+            // second passed, as it does while the command waits for the lock...
+            let held = std::sync::Mutex::new(Some((reached, listener_may_go_on)));
+            db::manager().before_executing(move |query| {
+                let sql = query.sql.to_lowercase();
+                if sql.starts_with("create table")
+                    && sql.contains("notes")
+                    && let Some((reached, go_on)) = held.lock().unwrap().take()
+                {
+                    reached.send(()).unwrap();
+                    let _ = go_on.recv_timeout(std::time::Duration::from_secs(1));
+                }
+                Ok(())
+            });
+            create!(Organization {
+                name: "Acme",
+                owner_id: taylor.id
+            })
+            .await
+        })
+        .await;
+
+    created.unwrap();
+    migrate
+        .await
+        .unwrap()
+        .assert_successful()
+        .assert_error_output_contains("Migrated Acme (`acme`): 0 migrations");
+}
+
+/// One organization's failure doesn't stop the others': the command migrates the rest, names
+/// the one that failed and why, and exits non-zero.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn organization_migrate_goes_on_past_a_failing_organization() {
+    let servers = common::servers_with(2, per_organization_servers).await;
+    servers
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            for name in ["Acme", "Globex", "Initech"] {
+                let organization = organization(name, &taylor).await;
+                // Each set back a deploy, and Globex's notes left behind, so its migration fails...
+                organization
+                    .execute(|| async {
+                        if name != "Globex" {
+                            db::query!("drop table notes").statement().await?;
+                        }
+                        db::table("migrations").delete().await
+                    })
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+
+    let migrated = servers.apps[0].command("organization:migrate").await;
+
+    migrated
+        .assert_failed()
+        .assert_error_output_contains("Migrated Acme (`acme`): 1 migrations.")
+        .assert_error_output_contains("Globex (`globex`) failed:")
+        .assert_error_output_contains("Migrated Initech (`initech`): 1 migrations.")
+        .assert_error_output_contains("1 of 3 organizations failed: Globex (`globex`).");
+}
+
+/// Safe to run again, as `--seed` does: a note, unless the organization has it.
+#[seeder]
+pub async fn welcome() -> laravel::Result<()> {
+    Note::first_or_create(Note::body.eq("Welcome"), create!(Note { .. })).await?;
+    Ok(())
+}
+
+fn seeded() -> Application {
+    let isolation = isolation().seeder(welcome);
+    common::per_organization(OrganizationServiceProvider::new().isolation(isolation)).create()
+}
+
+async fn notes(organization: &Organization) -> Vec<String> {
+    let notes = organization.execute(|| Note::query().pluck(Note::body));
+    notes.await.unwrap()
+}
+
+/// A new organization's database is seeded after its migrations, as the organization, and
+/// `organization:migrate --seed` seeds every one's again.
+#[laravel::test(app = seeded)]
+async fn the_seeder_seeds_each_new_database_and_again_with_seed(app: Application) {
+    let acme = organization("Acme", &user("Taylor").await).await;
+    assert_eq!(notes(&acme).await, ["Welcome"]);
+    acme.execute(|| Note::query().delete()).await.unwrap();
+
+    app.command("organization:migrate")
+        .await
+        .assert_successful();
+    assert!(notes(&acme).await.is_empty());
+    app.command("organization:migrate --seed")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Migrated Acme (`acme`): 0 migrations, and seeded.");
+    assert_eq!(notes(&acme).await, ["Welcome"]);
+}
+
+static HALF_FAILS: AtomicBool = AtomicBool::new(false);
+
+/// Writes a note, then fails once `HALF_FAILS` says so.
+#[seeder]
+pub async fn half() -> laravel::Result<()> {
+    create!(Note { body: "Half" }).await?;
+    if HALF_FAILS.load(Ordering::Relaxed) {
+        return Err(laravel::Error::msg("the seeder failed halfway"));
+    }
+    Ok(())
+}
+
+fn half_seeded() -> Application {
+    let isolation = isolation().seeder(half);
+    common::per_organization(OrganizationServiceProvider::new().isolation(isolation)).create()
+}
+
+/// The seeder runs in a transaction, so one that fails leaves nothing of what it wrote.
+#[laravel::test(app = half_seeded)]
+async fn a_failing_seeder_rolls_back(app: Application) {
+    let acme = organization("Acme", &user("Taylor").await).await;
+    acme.execute(|| Note::query().delete()).await.unwrap();
+    HALF_FAILS.store(true, Ordering::Relaxed);
+
+    app.command("organization:migrate --seed")
+        .await
+        .assert_failed()
+        .assert_error_output_contains("the seeder failed halfway");
+
+    assert!(notes(&acme).await.is_empty());
+}
+
+static SEEDING: AtomicUsize = AtomicUsize::new(0);
+static MOST_AT_ONCE: AtomicUsize = AtomicUsize::new(0);
+
+/// Takes a tenth of a second, counting how many run at once.
+#[seeder]
+pub async fn slow() -> laravel::Result<()> {
+    let now = SEEDING.fetch_add(1, Ordering::SeqCst) + 1;
+    MOST_AT_ONCE.fetch_max(now, Ordering::SeqCst);
+    laravel::task::sleep(std::time::Duration::from_millis(100)).await;
+    SEEDING.fetch_sub(1, Ordering::SeqCst);
+    Ok(())
+}
+
+fn slowly_seeded() -> Application {
+    let isolation = isolation().seeder(slow);
+    common::per_organization(OrganizationServiceProvider::new().isolation(isolation)).create()
+}
+
+/// `--parallel 3` migrates and seeds three organizations at once, and no more; without it, one
+/// at a time.
+#[laravel::test(app = slowly_seeded)]
+async fn organization_migrate_takes_organizations_n_at_a_time(app: Application) {
+    let taylor = user("Taylor").await;
+    for name in ["Acme", "Globex", "Initech", "Umbrella"] {
+        organization(name, &taylor).await;
+    }
+
+    MOST_AT_ONCE.store(0, Ordering::SeqCst);
+    app.command("organization:migrate --seed --parallel 3")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Migrated Umbrella (`umbrella`)");
+    assert_eq!(MOST_AT_ONCE.load(Ordering::SeqCst), 3);
+
+    MOST_AT_ONCE.store(0, Ordering::SeqCst);
+    app.command("organization:migrate --seed")
+        .await
+        .assert_successful();
+    assert_eq!(MOST_AT_ONCE.load(Ordering::SeqCst), 1);
+}
+
+/// Carries a note, which a worker reads again from the connection it was read from, Acme's,
+/// before `InOrganization` runs.
+#[derive(Queueable)]
+pub struct EditNote {
+    pub note: Note,
+}
+
+#[job]
+impl EditNote {
+    fn middleware(&self) -> InOrganization {
+        InOrganization
+    }
+
+    async fn handle(mut self) -> laravel::Result<()> {
+        update!(self.note { body: "Edited" }).await.map(drop)
+    }
+}
+
+/// A worker that never served an organization can't read a job's model of it again, until the
+/// workers' tick registers every organization's connection; the server that created the
+/// organization registered it then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workers_register_every_organizations_connection() {
+    let servers = common::servers_on(
+        2,
+        per_organization_servers,
+        &[("QUEUE_CONNECTION", "database")],
+    )
+    .await;
+    let (acme, note) = servers
+        .on(0, async || {
+            let acme = organization("Acme", &user("Taylor").await).await;
+            let note = acme.execute(|| create!(Note { body: "Draft" })).await;
+            (acme, note.unwrap())
+        })
+        .await;
+    let edit = async |server: usize| {
+        let note = note.clone();
+        servers
+            .on(0, async || {
+                acme.execute(|| EditNote { note }.dispatch()).await
+            })
+            .await
+            .unwrap();
+        servers.apps[server]
+            .command("queue:work --stop-when-empty")
+            .await
+            .assert_successful();
+        servers
+            .on(server, async || {
+                let failed = db::table("failed_jobs").pluck::<String>("error");
+                failed.await.unwrap()
+            })
+            .await
+    };
+
+    let failed = edit(1).await;
+    assert!(
+        failed.len() == 1
+            && failed[0].contains(&format!("`organization_{}` isn't defined", acme.id)),
+        "{failed:?}"
+    );
+    assert_eq!(edit(0).await.len(), 1, "the creating server registered it");
+    servers.apps[1]
+        .tick("laravel-organization:connections")
+        .await
+        .unwrap();
+    assert_eq!(edit(1).await.len(), 1, "and server 1 once it ticked");
+    let notes = servers.on(1, async || notes(&acme).await).await;
+    assert_eq!(notes, ["Edited"]);
+}
+
+/// The tick runs on queue workers alone, every minute, and as soon as each starts.
+#[laravel::test(app = per_organization)]
+async fn the_connections_tick_runs_on_workers_from_their_start(app: Application) {
+    let ticks = format!("{:?}", *app.resolve::<laravel::task::Ticks>().await);
+
+    assert!(
+        ticks.contains(r#"name: "laravel-organization:connections", interval: 60s, jitter: 0ns, immediately: true, run_on_shutdown: false, when: true"#),
+        "{ticks}"
+    );
 }
 
 #[laravel::test(app = common::create)]

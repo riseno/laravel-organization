@@ -155,10 +155,11 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `Rule::exists_in_organization(M::column) -> Exists` | The framework's `exists`, within the current tenant |
 | | `#[validate(unique(M::column, filter = M::tenant_scope()))]` | The same, in an attribute; `exists` too |
 | `Isolation` | `connection(&Organization) -> Option<String>`, `scopes_rows() -> bool`, `check()` | How tenants are kept apart |
-| | `async create_database(&Organization)`, `async migrate(&Organization) -> usize`, `async drop_database(&Organization)` | An organization's own database, if it has one; nothing by default |
+| | `async create_database(&Organization)`, `async migrate(&Organization) -> usize`, `async seed(&Organization)`, `async drop_database(&Organization)` | An organization's own database, if it has one; nothing by default |
 | `SharedDatabase` | `Isolation` | One database, rows scoped by their tenant column; the default |
-| `DatabasePerOrganization` | `Isolation`: `::new()`, `.migrations(Migrations)`, `.database(\|organization\| name)` | A database for each organization, `{database}_{id}`, on the default connection's server; the framework's database stores that name no connection are pointed at the central one |
+| `DatabasePerOrganization` | `Isolation`: `::new()`, `.migrations(Migrations)`, `.database(\|organization\| name)` | A database for each organization, `{database}_{id}`, on the default connection's server; the framework's database stores that name no connection are pointed at the central one; queue workers register every organization's connection when they start and every minute, the `laravel-organization:connections` tick |
 | | `.pool(\|pool\| pool.max_connections(n))` | Each organization's pool, from 3 connections closed after 60 seconds unused |
+| | `.seeder(tenant)` | A `#[seeder]` fn, run as the organization in a transaction on its database: after a new organization's migrations, and with `organization:migrate --seed` |
 | `central(\|\| work)` | `async fn -> output` | Run `work` on the central database, from inside an organization with its own |
 | `rls::enable(tx, table)`, `rls::disable(tx, table)` | migration helpers | Row-level security on a scoped model's table, by `laravel_organization.organization_id`; nothing on MySQL and SQLite |
 
@@ -230,7 +231,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `organization:list [--trashed]` | List organizations with owner, member count and status |
 | `organization:purge` | Purge organizations trashed longer ago than `ORGANIZATION_PURGE_AFTER_DAYS`; scheduled daily |
 | `organization:verify-domains` | Check every custom domain's TXT record again; scheduled daily |
-| `organization:migrate [--organization <slug>]` | Create and migrate each organization's own database, with `DatabasePerOrganization` |
+| `organization:migrate [--organization <slug>] [--seed] [--parallel <n>]` | Create and migrate each organization's own database, with `DatabasePerOrganization`, and with `--seed` seed it; `n` at a time, one server at a time for each organization's database. Goes on past a failure, then exits non-zero naming each organization that failed |
 
 ## Error
 

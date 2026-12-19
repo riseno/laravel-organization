@@ -477,7 +477,29 @@ providers.add(OrganizationServiceProvider::<User>::new().isolation(
 ```
 
 - Each organization's database, `{database}_{id}` beside the default connection's, or a SQLite file beside its file, is created and migrated with `database/tenant` when the organization is created, and dropped when it's purged. `.database(|organization| ..)` names them yourself.
-- `laravel organization:migrate [--organization acme]` creates any that are missing and runs their pending migrations, as after a deploy that adds one.
+- `laravel organization:migrate` brings every organization's database up to date, as after a deploy that adds a migration: it creates any that are missing and runs their pending migrations.
+
+```shell
+laravel organization:migrate                        # every organization's database
+laravel organization:migrate --organization acme    # Acme's alone
+laravel organization:migrate --seed --parallel 4    # with the seeder too, four at a time
+```
+
+- Every server of a deploy may run it at once: one server at a time migrates each organization's database, under a lock on the central database named after it, PostgreSQL's advisory lock or MySQL's `GET_LOCK`, or on SQLite a `.lock` file beside the organization's file. The listener that makes a new organization's database takes the same lock, so a sign-up during a deploy waits for the command rather than failing on a table it made.
+- One organization's failure doesn't stop the others: they're migrated, then the command names each organization that failed and why, and exits non-zero, so the deploy hook sees it. Fix them and run it again.
+- `.seeder(..)` takes a `#[seeder]` function for each organization's database. It runs as the organization, in a transaction on its database, after a new organization's migrations, and on every organization's with `--seed`, so write it to run again, with `first_or_create`:
+
+```rust
+#[seeder]
+pub async fn tenant() -> laravel::Result<()> {
+    Category::first_or_create(Category::name.eq("General"), create!(Category { .. })).await?;
+    Ok(())
+}
+
+DatabasePerOrganization::new()
+    .migrations(tenant_migrations())
+    .seeder(tenant)
+```
 - Requests behind `IdentifyOrganization`, and `execute`, run with the organization's database as their default connection, registered as `organization_{id}`, so `create!(Invoice { .. })` and `Invoice::scoped()` go there.
 - The central database keeps the users, the package's tables and the framework's, and the package's own queries go to it whatever the default. Your code reaches it from inside an organization with `central`:
 
@@ -501,6 +523,15 @@ DatabasePerOrganization::new()
 ```
 
 - A server holds about 3 connections for each organization it served in the last minute, beside the central pool. With many organizations active at once, put PgBouncer in transaction mode in front of PostgreSQL.
+- Queue workers register every organization's connection when they start, and again every minute, and the server that creates an organization registers its own; registering opens nothing. A worker reads a job's models again from the connections they were read from, `organization_{id}`, before the job's middleware runs, so a job carrying a model of an organization created in the last minute can still fail on another worker, with "database connection `organization_7` isn't defined". So jobs carry keys, as they must with a shared database, and read their models in `handle`, once `InOrganization` switched the database:
+
+```rust
+#[derive(Queueable)]
+pub struct SendReport {
+    pub report_id: i64,
+}
+```
+
 - The default connection needs a URL, as `DATABASE_URL` gives it, to make the others from: the application doesn't start otherwise. A reader or writer given by URL, as `DB_WRITE_URL`, is pointed at each organization's database too.
 - Row-level security keeps organizations apart within one database, so `row_level_security()` stops an application with a database for each from starting.
 
@@ -765,7 +796,7 @@ laravel organization:create "Acme" --owner dana@example.com [--slug acme] [--per
 laravel organization:list [--trashed]
 laravel organization:purge
 laravel organization:verify-domains
-laravel organization:migrate [--organization acme]
+laravel organization:migrate [--organization acme] [--seed] [--parallel 4]
 ```
 
 What each does: [`docs/api.md`](docs/api.md#commands).
