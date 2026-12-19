@@ -4,7 +4,7 @@ Organizations, members and multi-tenancy for [Laravel Rust](https://laravel.com/
 
 ## Why
 
-Every SaaS needs the same account layer: organizations with projects, members with roles, invitations, and a current tenant that every query respects. This package is that layer, as Laravel-style models, middleware and policies. Tenants share one database by default, and a query of a scoped model that forgets the scope fails instead of returning another organization's rows.
+Every SaaS needs the same account layer: organizations with projects, members with roles, invitations, and a current tenant that every query respects. This package is that layer, as Laravel-style models, middleware and policies. Tenants share one database by default, and a query of a scoped model that forgets the scope fails instead of returning another organization's rows. Or each organization has [a database of its own](#a-database-for-each-organization), and a query of its tables on another database fails the same way.
 
 ## Installation
 
@@ -55,6 +55,17 @@ create!(Invoice { number: "1001" }).await?;             // organization_id fille
 pub async fn show(Scoped(invoice): Scoped<Invoice>) { /* .. */ }  // bound within the organization
 Invoice::all().await?;                                  // Err(UnscopedQuery): the scope is missing
 Invoice::without_organization_scope().get().await?;    // every organization's, on purpose
+
+// A database for each organization, which `laravel organization:migrate` keeps up to date
+providers.add(OrganizationServiceProvider::<User>::new().isolation(
+    DatabasePerOrganization::new().migrations(tenant_migrations()).seeder(tenant),
+));
+route.middleware(IdentifyOrganization::guests()).group(|route| { // login, SSO: no user yet
+    route.post("/login", login).middleware(ScopeSession);        // binds the session to it
+});
+#[in_organization_database]
+#[model]
+pub struct Category { pub id: i64, pub name: String }   // in each organization's database alone
 ```
 
 [`docs/api.md`](docs/api.md) lists every public type, method, event and error.
@@ -63,6 +74,7 @@ Invoice::without_organization_scope().get().await?;    // every organization's, 
 
 - **Start:** [Setup](#setup) · [Organizations and projects](#organizations-and-projects) · [Members and roles](#members-and-roles) · [Permissions](#permissions) · [Invitations](#invitations)
 - **Tenancy:** [The current organization](#the-current-organization) · [Scoped models](#scoped-models) · [Row-level security](#row-level-security) · [A database for each organization](#a-database-for-each-organization)
+- **A database for each organization:** [Setup](#a-database-for-each-organization) · [Migrations and seeding](#migrations-and-seeding) · [Tables only in each organization's database](#tables-only-in-each-organizations-database) · [The central database](#the-central-database) · [Queued jobs](#queued-jobs) · [Members](#members-in-each-organizations-database) and [routes before sign-in](#routes-before-sign-in) · [Pools and connections](#pools-and-connections)
 - **Running a SaaS:** [Plans](#plans) · [Settings and feature flags](#settings-and-feature-flags) · [Lifecycle](#lifecycle) · [Custom domains](#custom-domains) · [Beyond the database](#beyond-the-database) · [Impersonation and the audit log](#impersonation-and-the-audit-log)
 - **Reference:** [Policies](#policies) · [Events](#events) · [Commands](#commands) · [Configuration](#configuration) · [Testing](#testing) · [Limits](#limits)
 
@@ -370,7 +382,9 @@ impl SendInvoices {
 - `execute`'s organization is current for its work alone: `execute`s at once, as `join_all` over organizations runs them, each see their own, and so do the jobs they dispatch and their log lines. Its work returns a `laravel::Result`, as `db::transaction`'s callback does, and `organization.execute` and `project.execute` both return it.
 - A task spawned with `laravel::task::spawn` shares the request's context, so it runs in the request's organization. One spawned inside `execute` doesn't run in `execute`'s: call `execute` inside the task. `without_organization_scope` doesn't carry into spawned tasks, nor into futures running beside it.
 
-**Routes before sign-in**, as the login form, SSO and metadata, take `IdentifyOrganization::guests()`. It finds the organization by its domain, subdomain, path or header, not the session's, asks for no user or membership, and makes it current, as for members:
+### Routes before sign-in
+
+Routes before sign-in, as the login form, SSO and metadata, take `IdentifyOrganization::guests()`. It finds the organization by its domain, subdomain, path or header, not the session's, asks for no user or membership, and makes it current, as for members:
 
 ```rust
 route.middleware(IdentifyOrganization::guests()).group(|route| {
@@ -385,13 +399,14 @@ pub async fn login_form(Current(organization): Current<Organization>) -> String 
 
 - A request that names no organization, or names one that doesn't exist or is trashed, is a `404`, and a suspended organization is the `403` `Suspended`.
 - Views, Inertia props, log lines and queries get the organization, as behind `IdentifyOrganization`: its scoped models' rows, its database with [a database for each](#a-database-for-each-organization), and its row-level security.
+- Signing in members kept in each organization's database, after it: [Members in each organization's database](#members-in-each-organizations-database).
 
 ## Scoped models
 
 Mark a model whose rows belong to an organization with `#[belongs_to_organization]`, or to a project with `#[belongs_to_project]`, above `#[model]`. It needs a `pub organization_id: i64` (or `project_id`) column:
 
 ```rust
-use laravel::model::{create, model};
+use laravel::model::{create, model, update};
 use laravel_organization::prelude::*;
 
 #[belongs_to_organization]
@@ -481,7 +496,7 @@ providers.add(OrganizationServiceProvider::<User>::new().row_level_security());
 
 ## A database for each organization
 
-`DatabasePerOrganization` gives each organization a database of its own, on the default connection's server, for the tables of your scoped models:
+`DatabasePerOrganization` gives each organization a database of its own, on the default connection's server, for the tables of your scoped models and of the models each organization has alone, as stancl/tenancy's multi-database mode does:
 
 ```rust
 // src/app.rs
@@ -493,7 +508,15 @@ providers.add(OrganizationServiceProvider::<User>::new().isolation(
 ```
 
 - Each organization's database, `{database}_{id}` beside the default connection's, or a SQLite file beside its file, is created and migrated with `database/tenant` when the organization is created, and dropped when it's purged. `.database(|organization| ..)` names them yourself.
-- `laravel organization:migrate` brings every organization's database up to date, as after a deploy that adds a migration: it creates any that are missing and runs their pending migrations.
+- Requests behind `IdentifyOrganization` or [`IdentifyOrganization::guests()`](#routes-before-sign-in), and `execute`, run with the organization's database as their default connection, registered as `organization_{id}`, so `create!(Invoice { .. })` and `Invoice::scoped()` go there.
+- The scope's guard is off, since each database has one organization's rows; scoped models still fill in and check their tenant column. Another guard keeps [each organization's tables to its database](#tables-only-in-each-organizations-database).
+- The default connection needs a URL, as `DATABASE_URL` gives it, to make the others from: the application doesn't start otherwise.
+- The tables in `database/tenant` can't have foreign keys to central tables, such as `organizations`, since they're in another database.
+- Row-level security keeps organizations apart within one database, so `row_level_security()` stops an application with a database for each from starting.
+
+### Migrations and seeding
+
+`laravel organization:migrate` brings every organization's database up to date, as after a deploy that adds a migration: it creates any that are missing and runs their pending migrations.
 
 ```shell
 laravel organization:migrate                        # every organization's database
@@ -516,8 +539,30 @@ DatabasePerOrganization::new()
     .migrations(tenant_migrations())
     .seeder(tenant)
 ```
-- Requests behind `IdentifyOrganization`, and `execute`, run with the organization's database as their default connection, registered as `organization_{id}`, so `create!(Invoice { .. })` and `Invoice::scoped()` go there.
-- The central database keeps the users, the package's tables and the framework's, and the package's own queries go to it whatever the default. Your code reaches it from inside an organization with `central`:
+
+### Tables only in each organization's database
+
+A plain model whose table is in each organization's database, with no `organization_id`, takes `#[in_organization_database]` above `#[model]`; scoped models' tables count already. A query of one on another database fails, rather than read a central table of the same name:
+
+```rust
+#[in_organization_database]
+#[model]
+pub struct Category {            // a plain model, in each organization's database
+    pub id: i64,
+    pub name: String,
+}
+
+Category::query().get().await?;              // in a request or `execute`: the organization's categories
+central(|| Category::query().get()).await?;  // Err(NotInOrganizationDatabase { table: "categories" })
+```
+
+- Outside any organization, as in a command without `execute`, a query of one on the central database fails with `NoCurrentOrganization`, or `JobNotInOrganization` in a job dispatched inside one without `InOrganization`. Inside an organization, a query of one on any database but its own fails with `NotInOrganizationDatabase`, a `500`: the central one, inside `central`, or another organization's, through a model read there. A connection made with `db::manager().connect(..)`, as a new organization's migrations run on, and `without_organization_scope` get through.
+- The guard knows a query's table, not its model, so an organization's table can't have the name of a central table that the application still queries: the user model's or one of the package's stops the application from starting, and any other's central queries would fail. Rename one of the two, the organization's with a migration that `organization:migrate` runs.
+- An organization's [export](#lifecycle) has every row of these tables, from its database.
+
+### The central database
+
+The central database keeps the users, the package's tables and the framework's, and the package's own queries go to it whatever the default. Your code reaches it from inside an organization with `central`:
 
 ```rust
 pub async fn show(Current(organization): Current<Organization>) -> laravel::Result<Json<Value>> {
@@ -527,35 +572,12 @@ pub async fn show(Current(organization): Current<Organization>) -> laravel::Resu
 }
 ```
 
-- The scope's guard is off, since each database has one organization's rows; scoped models still fill in and check their tenant column.
-- Each organization's tables stay on its database: a query of one on another database fails, rather than read a central table of the same name. A plain model there, with no `organization_id`, takes `#[in_organization_database]` above `#[model]`; scoped models' tables count already:
+- The framework's database stores stay central: the provider points each one that names no connection at the central connection, so the cache and its locks, the queue, failed jobs, batches, feature flags, workflows and database sessions are shared by every organization and server. A connection you name, in the environment as `DB_CACHE_CONNECTION` or in `with_config`, stays. A config section you build yourself, as `#[config::section] fn cache(..)`, replaces the provider's, so name its stores' connection there.
+- On MySQL, keep the cache on Redis when many servers take one lock at once, as joins to one organization do: the framework's database lock can deadlock there.
 
-```rust
-#[in_organization_database]
-#[model]
-pub struct Member {              // a plain model, in each organization's database
-    pub id: i64,
-    pub email: String,
-}
+### Queued jobs
 
-Member::query().get().await?;                // in a request or `execute`: the organization's members
-central(|| Member::query().get()).await?;    // Err(NotInOrganizationDatabase { table: "members" })
-```
-
-- Outside any organization, as in a command without `execute`, a query of one on the central database fails with `NoCurrentOrganization`, or `JobNotInOrganization` in a job dispatched inside one without `InOrganization`. Inside an organization, a query of one on any database but its own fails with `NotInOrganizationDatabase`: the central one, inside `central`, or another organization's, through a model read there. A connection made with `db::manager().connect(..)`, as a new organization's migrations run on, and `without_organization_scope` get through.
-- The guard knows a query's table, not its model, so an organization's table can't have the name of a central table that the application still queries: the user model's or one of the package's stops the application from starting, and any other's central queries would fail. Rename one of the two, the organization's with a migration that `organization:migrate` runs.
-- The tables in `database/tenant` can't have foreign keys to central tables, such as `organizations`, since they're in another database.
-- The framework's database stores stay central: the provider points each one that names no connection at the central connection, so the cache and its locks, the queue, failed jobs, batches, feature flags, workflows and database sessions are shared by every organization and server. A connection you name, in the environment as `DB_CACHE_CONNECTION` or in `with_config`, stays. A config section you build yourself, as `#[config::section] fn cache(..)`, replaces the provider's, so name its stores' connection there. On MySQL, keep the cache on Redis when many servers take one lock at once, as joins to one organization do: the framework's database lock can deadlock there.
-- Each organization's connection pool has 3 connections, closed after a minute unused, on every server, whatever the central pool's size. `.pool(..)` sizes them, starting from that, with the framework's connection builder:
-
-```rust
-DatabasePerOrganization::new()
-    .migrations(tenant_migrations())
-    .pool(|pool| pool.max_connections(5).idle_timeout(5.minutes()))
-```
-
-- A server holds about 3 connections for each organization it served in the last minute, beside the central pool. With many organizations active at once, put PgBouncer in transaction mode in front of PostgreSQL.
-- Queue workers register every organization's connection when they start, and again every minute, and the server that creates an organization registers its own; registering opens nothing. A worker reads a job's models again from the connections they were read from, `organization_{id}`, before the job's middleware runs, so a job carrying a model of an organization created in the last minute can still fail on another worker, with "database connection `organization_7` isn't defined". So jobs carry keys, as they must with a shared database, and read their models in `handle`, once `InOrganization` switched the database:
+Queue workers register every organization's connection when they start, and again every minute, and the server that creates an organization registers its own; registering opens nothing. A worker reads a job's models again from the connections they were read from, `organization_{id}`, before the job's middleware runs, so a job carrying a model of an organization created in the last minute can still fail on another worker, with "database connection `organization_7` isn't defined". So jobs carry keys, as they must with a shared database, and read their models in `handle`, once `InOrganization` switched the database:
 
 ```rust
 #[derive(Queueable)]
@@ -564,10 +586,31 @@ pub struct SendReport {
 }
 ```
 
-- The default connection needs a URL, as `DATABASE_URL` gives it, to make the others from: the application doesn't start otherwise. A reader or writer given by URL, as `DB_WRITE_URL`, is pointed at each organization's database too.
-- Row-level security keeps organizations apart within one database, so `row_level_security()` stops an application with a database for each from starting.
+### Members in each organization's database
 
-**Members in each organization's database**, as stancl's tenant `users`, are a model of yours that derives `Authenticatable`, and sign in with a guard of your own, since Laravel Rust has one session guard, for the central users. `ScopeSession` binds the session to the organization of the first request through it, and refuses it at another's with the `403` `SessionOfAnotherOrganization`, so a session copied to another organization's host can't sign in as the member with the same key there:
+Members kept in each organization's database, as stancl's tenant `users`, are a model of yours that derives `Authenticatable`. Its table can't be `users`, the central user model's, as the [guard](#tables-only-in-each-organizations-database) tells tables apart by name: rename the organizations' table with a migration in `database/tenant`, which `organization:migrate` runs, or the central one.
+
+```rust
+// database/tenant/2026_12_20_000000_rename_users_to_members.rs
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tx.schema().rename("users", "members").await
+}
+
+// src/models/member.rs
+#[in_organization_database]
+#[model]
+#[derive(Authenticatable)]
+pub struct Member {
+    pub id: i64,
+    pub email: String,
+    #[serde(skip)]
+    pub password: PasswordHash,
+    #[serde(skip)]
+    pub remember_token: Option<RememberToken>,
+}
+```
+
+They sign in with a guard of your own, since Laravel Rust has one session guard, for the central users. `ScopeSession` binds the session to the organization of the first request through it, and refuses it at another's with the `403` `SessionOfAnotherOrganization`, so a session copied to another organization's host can't sign in as the member with the same key there:
 
 ```rust
 // src/http/guards.rs: the member whose key the session keeps, in the organization's database
@@ -603,6 +646,19 @@ session.put("member_id", member.id);
 - Put `ScopeSession` on the login route, so the session is bound before anyone signs in, and on every route of members. Keep the sign-out route, which calls `session.invalidate()`, out of it, so a session refused here can end.
 - Central users' routes don't take it, since they switch organizations in one session.
 - A session cookie that every subdomain shares, with `SESSION_DOMAIN=.example.com`, is bound to one organization too: a member signed in to Acme is refused at Globex's login until they sign out.
+
+### Pools and connections
+
+Each organization's connection pool has 3 connections, closed after a minute unused, on every server, whatever the central pool's size. `.pool(..)` sizes them, starting from that, with the framework's connection builder:
+
+```rust
+DatabasePerOrganization::new()
+    .migrations(tenant_migrations())
+    .pool(|pool| pool.max_connections(5).idle_timeout(5.minutes()))
+```
+
+- A server holds about 3 connections for each organization it served in the last minute, beside the central pool. With many organizations active at once, put PgBouncer in transaction mode in front of PostgreSQL.
+- A reader or writer of the default connection given by URL, as `DB_WRITE_URL` or a URL in `DB_READ_HOSTS`, is pointed at each organization's database too.
 
 ## Plans
 
@@ -699,7 +755,7 @@ acme.purge().await?;        // now
 - **Suspended:** `IdentifyOrganization` refuses its members with the framework's `403` page, which shows the error's message, so it reads the same with MiniJinja and Inertia; `resources/views/errors/403.html` restyles it. Someone who isn't a member gets `NotAMember`, as before, and doesn't learn that it's suspended.
 - **Trashed:** soft deleted, so it resolves to no request and lists in no user's organizations. `delete()` instead removes the row and, through foreign keys, everything that belongs to it.
 - **Purged:** deleted with its memberships, invitations, projects and every scoped model's rows, project models' first, its files on the default disk, and, with the `database` feature store, its and its projects' feature flag values. A scoped table doesn't need `cascade_on_delete`: a table whose rows another table's foreign key holds up is purged again after that one. The provider schedules `organization:purge` daily, on one runner.
-- **Exported:** the organization, its `memberships` and `invitations`, and each scoped model's table, every row serialized through its model, so `#[serde(skip)]` columns, such as an invitation's token hash, stay out.
+- **Exported:** the organization, its `memberships` and `invitations`, each scoped model's table and, with [a database for each](#a-database-for-each-organization), each [`#[in_organization_database]`](#tables-only-in-each-organizations-database) model's table there, every row serialized through its model, so `#[serde(skip)]` columns, such as an invitation's token hash, stay out.
 
 **A trashed project** is out of `Project::scoped()` and resolves to no `{project}` route, so a route that restores it names it by its key, from `Project::only_trashed()`:
 

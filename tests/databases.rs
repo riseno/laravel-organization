@@ -7,7 +7,9 @@ mod common;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use common::{Note, User, organization, user};
+use common::{
+    Note, User, isolation, organization, per_organization, per_organization_servers, user,
+};
 use laravel::config::{cache, queue};
 use laravel::db::{self, seeder};
 use laravel::feature::{HasFeatures, flag};
@@ -18,23 +20,10 @@ use laravel::time::ToSpan;
 use laravel_organization::prelude::*;
 use laravel_organization::{DatabasePerOrganization, OrganizationServiceProvider, Plan, central};
 
-/// Each test app's organizations' databases have names of their own, so tests running at once
-/// on one server don't share them.
-fn isolation() -> DatabasePerOrganization {
-    let run = laravel::str::random(8).to_lowercase();
-    DatabasePerOrganization::new()
-        .migrations(common::tenant_migrations())
-        .database(move |organization| format!("organization_test_{run}_{}", organization.id))
-}
-
-fn per_organization() -> Application {
-    common::per_organization(OrganizationServiceProvider::new().isolation(isolation())).create()
-}
-
 /// The framework's database stores, which name no connection, so the provider points them at the
 /// central one.
 fn with_database_stores() -> Application {
-    common::per_organization(OrganizationServiceProvider::new().isolation(isolation()))
+    common::per_organization_with(OrganizationServiceProvider::new().isolation(isolation()))
         .with_envs(DATABASE_STORES.iter().copied())
         .create()
 }
@@ -72,7 +61,7 @@ fn per_organization_on_a_plan() -> Application {
     let provider = OrganizationServiceProvider::new()
         .isolation(isolation())
         .plans([Plan::new("team").seats(2).max("projects", 1)]);
-    common::per_organization(provider).create()
+    common::per_organization_with(provider).create()
 }
 
 #[laravel::test(app = per_organization)]
@@ -198,7 +187,7 @@ async fn a_stores_connection_the_app_names_stays() {
 }
 
 fn with_stores_named() -> Application {
-    common::per_organization(OrganizationServiceProvider::new().isolation(isolation()))
+    common::per_organization_with(OrganizationServiceProvider::new().isolation(isolation()))
         .with_env("DB_QUEUE_CONNECTION", "jobs")
         .with_config(|config, _| {
             config.queue.failed = queue::DatabaseFailedJobs::new().connection("audit").into();
@@ -220,7 +209,7 @@ async fn an_organizations_pool_is_its_own() {
 
 fn with_a_pool() -> Application {
     let isolation = isolation().pool(|pool| pool.max_connections(5));
-    common::per_organization(OrganizationServiceProvider::new().isolation(isolation))
+    common::per_organization_with(OrganizationServiceProvider::new().isolation(isolation))
         .with_env("DB_MAX_CONNECTIONS", "20")
         .create()
 }
@@ -231,7 +220,7 @@ async fn row_level_security_is_refused_with_a_database_each() {
         .isolation(isolation())
         .row_level_security();
 
-    let error = common::per_organization(provider)
+    let error = common::per_organization_with(provider)
         .create()
         .boot()
         .await
@@ -316,13 +305,6 @@ async fn servers_inside_organizations_share_the_central_cache_and_queue() {
             assert_eq!(db::table("failed_jobs").count().await.unwrap(), 0);
         })
         .await;
-}
-
-/// Each server's provider, with organizations' databases named after the servers' own, so they
-/// are dropped with it.
-fn per_organization_servers() -> OrganizationServiceProvider<User> {
-    OrganizationServiceProvider::new()
-        .isolation(DatabasePerOrganization::new().migrations(common::tenant_migrations()))
 }
 
 #[laravel::test(app = per_organization)]
@@ -503,7 +485,7 @@ pub async fn welcome() -> laravel::Result<()> {
 
 fn seeded() -> Application {
     let isolation = isolation().seeder(welcome);
-    common::per_organization(OrganizationServiceProvider::new().isolation(isolation)).create()
+    common::per_organization_with(OrganizationServiceProvider::new().isolation(isolation)).create()
 }
 
 async fn notes(organization: &Organization) -> Vec<String> {
@@ -544,7 +526,7 @@ pub async fn half() -> laravel::Result<()> {
 
 fn half_seeded() -> Application {
     let isolation = isolation().seeder(half);
-    common::per_organization(OrganizationServiceProvider::new().isolation(isolation)).create()
+    common::per_organization_with(OrganizationServiceProvider::new().isolation(isolation)).create()
 }
 
 /// The seeder runs in a transaction, so one that fails leaves nothing of what it wrote.
@@ -577,7 +559,7 @@ pub async fn slow() -> laravel::Result<()> {
 
 fn slowly_seeded() -> Application {
     let isolation = isolation().seeder(slow);
-    common::per_organization(OrganizationServiceProvider::new().isolation(isolation)).create()
+    common::per_organization_with(OrganizationServiceProvider::new().isolation(isolation)).create()
 }
 
 /// `--parallel 3` migrates and seeds three organizations at once, and no more; without it, one
@@ -756,5 +738,5 @@ fn by_slug() -> Application {
     let isolation = DatabasePerOrganization::new()
         .migrations(common::tenant_migrations())
         .database(|organization| organization.slug.clone());
-    common::per_organization(OrganizationServiceProvider::new().isolation(isolation)).create()
+    common::per_organization_with(OrganizationServiceProvider::new().isolation(isolation)).create()
 }

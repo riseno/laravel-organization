@@ -31,8 +31,8 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | | `.execute(\|\| work).await -> Result<T>` | Run `work`, which returns a `laravel::Result<T>`, as this organization, for `work` alone: `execute`s at once each see their own; a task `work` spawns doesn't |
 | | `.trash()`, `.restore()`, `.trashed() -> bool` | Soft deletes, purged after `ORGANIZATION_PURGE_AFTER_DAYS`; `delete()` removes for good |
 | | `.suspend()`, `.unsuspend()`, `.suspended() -> bool` | `IdentifyOrganization` refuses a suspended organization with a `403` page |
-| | `.purge()` | Delete it with its memberships, invitations, projects, every scoped model's rows, its files on the default disk and, with the `database` feature store, its and its projects' flag values |
-| | `.export() -> Export` | Await for every row as JSON, keyed by table |
+| | `.purge()` | Delete it with its memberships, invitations, projects, every scoped model's rows, its files on the default disk, with the `database` feature store its and its projects' flag values, and with `DatabasePerOrganization` its database |
+| | `.export() -> Export` | Await for every row as JSON, keyed by table: its own, its members', invitations', domains' and audit log's, each scoped model's, and in a database of its own every row of each `#[in_organization_database]` model's table |
 | `Export` | `.store(path)`, `.disk(name)` | Write it to a file too: the default disk, `exports/{slug}.json` |
 | | `.transfer_ownership(&user)` | Make a member the owner; the old owner becomes the highest role below owner |
 | | `.invite(email) -> PendingInvitation` | Start an email invitation |
@@ -235,6 +235,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `organization:purge` | Purge organizations trashed longer ago than `ORGANIZATION_PURGE_AFTER_DAYS`; scheduled daily |
 | `organization:verify-domains` | Check every custom domain's TXT record again; scheduled daily |
 | `organization:migrate [--organization <slug>] [--seed] [--parallel <n>]` | Create and migrate each organization's own database, with `DatabasePerOrganization`, and with `--seed` seed it; `n` at a time, one server at a time for each organization's database. Goes on past a failure, then exits non-zero naming each organization that failed |
+| `laravel-organization:connections` | A tick, with `DatabasePerOrganization`: on queue workers, from their start and every minute, register every organization's connection |
 
 ## Error
 

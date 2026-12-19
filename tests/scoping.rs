@@ -6,7 +6,10 @@ mod common;
 
 use std::sync::Mutex;
 
-use common::{Employee, Invoice, Note, Task, User, error, organization, refused, user};
+use common::{
+    Employee, Invoice, Note, Task, User, error, isolation, organization, per_organization, refused,
+    user,
+};
 use laravel::auth::{Authenticatable, RememberToken};
 use laravel::db;
 use laravel::hash::PasswordHash;
@@ -14,7 +17,7 @@ use laravel::model::{create, model, update};
 use laravel::queue::{Queueable, job};
 use laravel::testing::prelude::*;
 use laravel_organization::prelude::*;
-use laravel_organization::{DatabasePerOrganization, Error, OrganizationServiceProvider, central};
+use laravel_organization::{Error, OrganizationServiceProvider, central};
 
 struct World {
     taylor: User,
@@ -591,19 +594,6 @@ async fn a_model_built_by_hand_cant_write_another_organizations_row() {
     assert!(!untouched[0].paid);
 }
 
-/// Each test app's organizations' databases have names of their own, so tests running at once on
-/// one server don't share them.
-fn isolation() -> DatabasePerOrganization {
-    let run = laravel::str::random(8).to_lowercase();
-    DatabasePerOrganization::new()
-        .migrations(common::tenant_migrations())
-        .database(move |organization| format!("organization_scoping_{run}_{}", organization.id))
-}
-
-fn per_organization() -> Application {
-    common::per_organization(OrganizationServiceProvider::new().isolation(isolation())).create()
-}
-
 /// Outside any organization, as a command without `execute` runs, an organization's table on the
 /// central database fails closed, though the central database has a table of that name: here the
 /// scoped `invoices`, which the central database of these tests has too.
@@ -694,24 +684,43 @@ async fn a_shared_database_has_no_guard_of_organization_tables() {
 }
 
 /// The export reads the central database's scoped tables inside `without_organization_scope`,
-/// which turns the guard off too, and the organization's from its own database; the purge drops
-/// that database.
+/// which turns the guard off too, and the organization's from its own database, with every row of
+/// its plain models' tables there; the purge drops that database.
 #[laravel::test(app = per_organization)]
 async fn the_export_and_the_purge_get_through() {
-    let acme = organization("Acme", &user("Taylor").await).await;
-    acme.execute(|| create!(Note { body: "Ours" }))
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+    acme.execute(|| async {
+        create!(Note { body: "Ours" }).await?;
+        create!(Employee {
+            email: "dana@acme.test"
+        })
+        .await
+    })
+    .await
+    .unwrap();
+    globex
+        .execute(|| {
+            create!(Employee {
+                email: "sam@globex.test"
+            })
+        })
         .await
         .unwrap();
 
-    let export = acme.export().await.unwrap();
+    let export = globex.execute(|| acme.export()).await.unwrap();
     acme.clone().purge().await.unwrap();
 
     assert_eq!(export["notes"][0]["body"], "Ours");
+    let employees = export["employees"].as_array().unwrap();
+    assert_eq!(employees.len(), 1, "{employees:?}");
+    assert_eq!(employees[0]["email"], "dana@acme.test");
     assert!(Organization::find(acme.id).await.unwrap().is_none());
 }
 
-/// A user model whose table has an organization table's name, as reqit's central and tenant
-/// `users` have.
+/// A user model whose table has an organization table's name, as a stancl/tenancy app's central
+/// and tenant `users` may.
 #[model(table = "employees")]
 #[derive(Authenticatable)]
 pub struct Staff {
@@ -789,12 +798,12 @@ impl CountEmployees {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jobs_on_two_servers_reach_only_their_organizations_database() {
     const EACH: usize = 5;
-    // Their organizations' databases named after the servers' own, the same on both...
-    let provider = || {
-        let isolation = DatabasePerOrganization::new().migrations(common::tenant_migrations());
-        OrganizationServiceProvider::new().isolation(isolation)
-    };
-    let servers = common::servers_on(2, provider, &[("QUEUE_CONNECTION", "database")]).await;
+    let servers = common::servers_on(
+        2,
+        common::per_organization_servers,
+        &[("QUEUE_CONNECTION", "database")],
+    )
+    .await;
     let (acme, globex) = servers
         .on(0, async || {
             let taylor = user("Taylor").await;

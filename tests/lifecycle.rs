@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Invoice, InvoiceLine, Task, error, organization, user};
+use common::{Employee, Invoice, InvoiceLine, Task, error, organization, user};
 use laravel::event;
 use laravel::feature::{HasFeatures, flag};
 use laravel::model::create;
@@ -241,6 +241,22 @@ async fn the_purge_runs_daily(app: Application) {
 async fn an_export_has_the_organizations_rows_and_no_one_elses() {
     let World { acme, .. } = world().await;
     acme.invite_link().create().await.unwrap();
+    // An organization database's table, in the one database every organization shares here...
+    laravel::db::default_connection()
+        .unwrap()
+        .schema()
+        .create("employees", |table| {
+            table.id();
+            table.string("email");
+            table.timestamps();
+        })
+        .await
+        .unwrap();
+    create!(Employee {
+        email: "sam@globex.test"
+    })
+    .await
+    .unwrap();
 
     let export = acme.export().await.unwrap();
 
@@ -259,6 +275,7 @@ async fn an_export_has_the_organizations_rows_and_no_one_elses() {
             .iter()
             .all(|invoice| invoice["organization_id"] == acme.id)
     );
+    assert!(export.get("employees").is_none(), "every organization's");
 }
 
 #[laravel::test(app = common::create)]

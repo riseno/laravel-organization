@@ -7,7 +7,8 @@ use laravel::time::Timestamp;
 use serde_json::{Map, Value};
 
 use crate::models::membership::Membership;
-use crate::scoping::scope::{Level, ScopedTable};
+use crate::scoping::organization_tables::OrganizationTable;
+use crate::scoping::scope::{Level, ScopedTable, own_databases};
 use crate::{
     Audit, Domain, Invitation, Organization, OrganizationConfig, OrganizationExported,
     OrganizationPurged, OrganizationSuspended, OrganizationUnsuspended, Project, central,
@@ -133,8 +134,9 @@ impl Organization {
     }
 
     /// Every row of the organization as JSON, keyed by table: the organization, its memberships,
-    /// invitations, domains and audit log, and each scoped model's rows, as the model serializes
-    /// them. Await it, or
+    /// invitations, domains and audit log, each scoped model's rows and, in a database of its own,
+    /// every row of each [`#[in_organization_database]`](crate::in_organization_database) model's
+    /// table, as the model serializes them. Await it, or
     /// [`store`](Export::store) it on a [`disk`](Export::disk) too:
     ///
     /// ```no_run
@@ -210,6 +212,23 @@ async fn export_scoped(
     without_organization_scope(async {
         for table in scoped_tables().await? {
             export.insert(table.table.into(), (table.export)(organization_id).await?);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Adds every row of each `#[in_organization_database]` table on the default connection, the
+/// organization's own database, to `export`.
+async fn export_organization_tables(export: &mut Map<String, Value>) -> laravel::Result<()> {
+    let connection = laravel::db::default_connection()?;
+    without_organization_scope(async {
+        for table in inventory::iter::<OrganizationTable> {
+            if let Some(rows) = table.export
+                && connection.schema().has_table(table.table).await?
+            {
+                export.insert(table.table.into(), rows().await?);
+            }
         }
         Ok(())
     })
@@ -303,7 +322,14 @@ impl Export {
         // The projects are central, and the application's scoped models are on the organization's
         // own database, when it has one...
         central(|| export_scoped(id, &mut export)).await?;
-        isolation::within(&organization, export_scoped(id, &mut export)).await?;
+        isolation::within(&organization, async {
+            export_scoped(id, &mut export).await?;
+            if own_databases() {
+                export_organization_tables(&mut export).await?;
+            }
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
         let export = Value::Object(export);
 
         let path = match (path, &disk) {

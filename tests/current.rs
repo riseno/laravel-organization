@@ -4,7 +4,9 @@
 
 mod common;
 
-use common::{Invoice, Note, User, organization, user};
+use common::{
+    Invoice, Note, User, isolation, organization, per_organization, per_organization_servers, user,
+};
 use futures_util::future::join_all;
 use laravel::auth::{Authenticatable, Authenticate, Authenticated, RememberToken, RequestGuard};
 use laravel::crypt::{Cipher, Encrypter};
@@ -16,8 +18,7 @@ use laravel::routing::Router;
 use laravel::testing::prelude::*;
 use laravel_organization::prelude::*;
 use laravel_organization::{
-    DatabasePerOrganization, OrganizationConfig, OrganizationServiceProvider, OrganizationSwitched,
-    Resolver,
+    OrganizationConfig, OrganizationServiceProvider, OrganizationSwitched, Resolver,
 };
 use serde_json::json;
 
@@ -620,19 +621,6 @@ async fn a_guests_route_sets_row_level_security(app: Application) {
         .assert_json(json!({ "setting": acme.id.to_string() }));
 }
 
-/// Each test app's organizations' databases have names of their own, so tests running at once
-/// on one server don't share them.
-fn isolation() -> DatabasePerOrganization {
-    let run = laravel::str::random(8).to_lowercase();
-    DatabasePerOrganization::new()
-        .migrations(common::tenant_migrations())
-        .database(move |organization| format!("organization_test_{run}_{}", organization.id))
-}
-
-fn per_organization() -> Application {
-    common::per_organization(OrganizationServiceProvider::new().isolation(isolation())).create()
-}
-
 #[laravel::test(app = per_organization)]
 async fn a_guests_route_runs_on_the_organizations_database(app: Application) {
     let World { acme, .. } = world().await;
@@ -758,8 +746,9 @@ async fn a_scoped_session_is_its_organizations_alone_on_every_server() {
         .await;
 }
 
-/// A member of an organization's own database, as stancl's tenant `users`, whom the README's
-/// guard signs in.
+/// A member of an organization's own database, as stancl's tenant `users` renamed `members`, whom
+/// the README's guard signs in.
+#[in_organization_database]
 #[model]
 #[derive(Authenticatable)]
 pub struct Member {
@@ -803,7 +792,7 @@ fn members_routes(route: &mut Router) {
 
 /// Each organization's database with a member, and the README's guard on its routes.
 fn with_members() -> Application {
-    common::per_organization(OrganizationServiceProvider::new().isolation(isolation()))
+    common::per_organization_with(OrganizationServiceProvider::new().isolation(isolation()))
         .with_routing(|routing, _| {
             routing.web(members_routes);
         })
@@ -861,9 +850,4 @@ async fn a_member_of_the_organizations_database_is_signed_in_there_alone(app: Ap
         .header("accept", "application/json")
         .await
         .assert_unauthorized();
-}
-
-fn per_organization_servers() -> OrganizationServiceProvider<User> {
-    OrganizationServiceProvider::new()
-        .isolation(DatabasePerOrganization::new().migrations(common::tenant_migrations()))
 }

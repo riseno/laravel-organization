@@ -105,7 +105,7 @@ organization table that runs off the current organization's database.
   and fails: ignore the row by its key instead.
 - With a database for each organization, the guard knows a statement's table, not the model that
   built it, so an organization's table can't share its name with a central table the application
-  still queries, as reqit's tenant and central `users` would: with the user model's or one of the
+  still queries, as stancl/tenancy's tenant `users` beside a central `users` would: with the user model's or one of the
   package's, the application doesn't start, and with another, the central model's queries fail
   too. Rename one of the two.
 - A table in a list after a comma, as `from users, members`, counts only where it qualifies a

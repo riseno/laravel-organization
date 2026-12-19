@@ -469,6 +469,19 @@ booting, as a role list without the owner does. The package's own `OrganizationP
 Drafted before the code, for reqit's port from stancl/tenancy's multi-database mode. Each part
 grows the existing `DatabasePerOrganization` mode; `SharedDatabase` apps see no change.
 
+The sketches below show the API as built. Changed while writing it: SQLite's migrate lock is a
+`.lock` file beside each organization's file, not a lock in the process, since
+`organization:migrate` runs in a process of its own beside the server's listener; the PostgreSQL
+and MySQL locks are named after the organization's database, not its id, and PostgreSQL's is
+`pg_advisory_xact_lock`. `NotInOrganizationDatabase` is a `500`, a bug in the code that no member
+can fix. The guard knows a query's table, not its model, so an organization's table can't be named
+as a central one the app still queries: `users`, with a central `User`, stops the boot, and the
+members' model is on `members`. The guard counts a table where a statement names it (after
+`from`, `join`, `into`, `update` or `using`, or qualifying a column), and lets through connections
+made with `db::manager().connect(..)`, as migrations run on, and `without_organization_scope`. The
+members' guard is a `RequestGuard` of the app's own behind `Authenticate::via::<Members>()`. An
+organization's export has its `#[in_organization_database]` tables.
+
 ## Setup, pools and stores
 
 ```rust
@@ -512,8 +525,8 @@ laravel organization:migrate [--organization acme] [--seed] [--parallel 4]
   organizations at a time with `--parallel 4`.
 - **One server at a time per organization:** each organization's create, migrate and seed run under
   a lock on the central database, so deploy hooks on every pod, or a cron during a deploy, can run
-  it at once. PostgreSQL takes `pg_advisory_lock`, MySQL `GET_LOCK`, each on a connection of its
-  own that ends with the lock; SQLite, one process, a lock in the process. Not the database cache's
+  it at once. PostgreSQL takes `pg_advisory_xact_lock`, MySQL `GET_LOCK`, each on a connection of its
+  own that ends with the lock; SQLite a `.lock` file beside the organization's. Not the database cache's
   lock, which deadlocks on MySQL when servers replace an expired row at once. The listener that
   creates a new organization's database takes the same lock.
 - **It goes on past a failure:** the rest are migrated, then it exits non-zero, naming each
@@ -552,7 +565,7 @@ route.middleware(IdentifyOrganization::guests()).group(|route| {
 
 // The app's members, in each organization's database, behind a guard of the app's own
 route
-    .middleware((IdentifyOrganization::guests(), ScopeSession, AuthenticateMember))
+    .middleware((IdentifyOrganization::guests(), ScopeSession, Authenticate::via::<Members>()))
     .group(|route| { /* .. */ });
 
 pub async fn login_form(Current(organization): Current<Organization>) { /* .. */ }
@@ -578,7 +591,7 @@ pub async fn login_form(Current(organization): Current<Organization>) { /* .. */
 ```rust
 #[in_organization_database]
 #[model]
-pub struct Member {              // reqit's tenant users: a plain model, no organization_id
+pub struct Member {              // reqit's tenant users, on `members`: a plain model, no organization_id
     pub id: i64,
     pub email: String,
 }
@@ -590,7 +603,8 @@ central(|| Member::query().get()).await?;    // Err(NotInOrganizationDatabase { 
 - A query of an organization's table on the central connection fails rather than read the central
   table of the same name, which `users` would be: `NoCurrentOrganization` outside any organization
   (a job without `InOrganization`, a command without `execute`), and the new
-  `NotInOrganizationDatabase { table }` inside `central` or on another organization's connection.
+  `NotInOrganizationDatabase { table }`, a `500`, inside `central` or on another organization's
+  connection.
 - Organization tables are those of models with `#[in_organization_database]` above `#[model]`,
   and in this mode the scoped models', `#[belongs_to_organization]` and `#[belongs_to_project]`.
   The guard reads each statement's tables and connection in `before_executing`, as the shared
@@ -605,3 +619,6 @@ central(|| Member::query().get()).await?;    // Err(NotInOrganizationDatabase { 
 - `organization:migrate` goes on past a failing organization and exits non-zero at the end.
 - A query of an organization's table on the central connection fails where it read the central
   table.
+- `IdentifyOrganization` is a struct with a constant of the same name, so a pattern or literal of
+  the unit struct uses the constant.
+- An organization's table named as the user model's or one of the package's stops the boot.

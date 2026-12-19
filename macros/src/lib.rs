@@ -65,21 +65,27 @@ pub fn in_organization_database(args: TokenStream, item: TokenStream) -> TokenSt
             ),
         ))
     } else {
-        let table = organization_table(name);
+        let table = organization_table(
+            name,
+            quote!(::core::option::Option::Some(|| {
+                ::laravel_organization::__private::export_organization_table(#name::query())
+            })),
+        );
         Ok(quote!(#item #table))
     };
     result.unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
 /// Registers the model's table as one in each organization's database, for the guard of
-/// `DatabasePerOrganization`.
-fn organization_table(name: &syn::Ident) -> TokenStream2 {
+/// `DatabasePerOrganization` and, with `export`, the organization's export.
+fn organization_table(name: &syn::Ident, export: TokenStream2) -> TokenStream2 {
     let model_name = name.to_string();
     quote! {
         ::laravel_organization::__private::inventory::submit! {
             ::laravel_organization::__private::OrganizationTable {
                 model: #model_name,
                 table: <#name as ::laravel::model::Model>::META.table,
+                export: #export,
             }
         }
     }
@@ -183,7 +189,8 @@ fn scope(mut item: ItemStruct, level: Level, central: bool) -> syn::Result<Token
         }
     });
     // A scoped model's rows are in each organization's database when it has one...
-    let organization_table = (!central).then(|| organization_table(&name));
+    let organization_table =
+        (!central).then(|| organization_table(&name, quote!(::core::option::Option::None)));
 
     Ok(quote! {
         #item

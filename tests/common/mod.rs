@@ -13,7 +13,9 @@ use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel::validation::{Rule, Rules, Valid, ValidatesRequest};
 use laravel_organization::prelude::*;
-use laravel_organization::{FakeDns, OrganizationServiceProvider, leave_impersonation};
+use laravel_organization::{
+    DatabasePerOrganization, FakeDns, OrganizationServiceProvider, leave_impersonation,
+};
 use serde_json::{Value, json};
 
 laravel::db::migrations!(fn migrations = "tests/migrations");
@@ -77,7 +79,7 @@ pub struct Note {
     pub updated_at: Timestamp,
 }
 
-/// An organization's employee, as reqit's members: a plain model whose table is in each
+/// An organization's employee, as stancl's tenant users: a plain model whose table is in each
 /// organization's own database alone, with `DatabasePerOrganization`.
 #[laravel_organization::in_organization_database]
 #[model]
@@ -145,8 +147,28 @@ pub fn configure_with(provider: OrganizationServiceProvider<User>) -> Applicatio
 
 /// The app with a provider whose `DatabasePerOrganization` puts the scoped models' tables in each
 /// organization's database, so the central one gets no project models' tables.
-pub fn per_organization(provider: OrganizationServiceProvider<User>) -> ApplicationBuilder {
+pub fn per_organization_with(provider: OrganizationServiceProvider<User>) -> ApplicationBuilder {
     base(provider)
+}
+
+/// A database for each organization, named for the test, so tests at once don't share one.
+pub fn isolation() -> DatabasePerOrganization {
+    let run = laravel::str::random(8).to_lowercase();
+    DatabasePerOrganization::new()
+        .migrations(tenant_migrations())
+        .database(move |organization| format!("organization_test_{run}_{}", organization.id))
+}
+
+/// The app with a database for each organization.
+pub fn per_organization() -> Application {
+    per_organization_with(OrganizationServiceProvider::new().isolation(isolation())).create()
+}
+
+/// A provider for `servers_with` with a database for each organization, named after the servers'
+/// own, `{database}_{id}`, the same on each, which `Servers` drops.
+pub fn per_organization_servers() -> OrganizationServiceProvider<User> {
+    OrganizationServiceProvider::new()
+        .isolation(DatabasePerOrganization::new().migrations(tenant_migrations()))
 }
 
 /// The app with `ORGANIZATION_PROJECTS=false`, without the tables of project models.

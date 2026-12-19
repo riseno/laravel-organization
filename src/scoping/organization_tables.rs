@@ -1,5 +1,7 @@
-use laravel::db::QueryInfo;
+use futures_util::future::BoxFuture;
+use laravel::db::{Builder, QueryInfo};
 use laravel::model::Model;
+use serde::Serialize;
 
 use crate::http::current;
 use crate::models::membership::Membership;
@@ -14,9 +16,21 @@ use crate::{Audit, Domain, Error, Invitation, Isolation, Organization, Project};
 pub struct OrganizationTable {
     pub model: &'static str,
     pub table: &'static str,
+    /// Every row, for an organization's export: a scoped model's are exported by its tenant
+    /// column instead.
+    pub export: Option<fn() -> BoxFuture<'static, laravel::Result<serde_json::Value>>>,
 }
 
 inventory::collect!(OrganizationTable);
+
+/// The rows of an `#[in_organization_database]` model, as JSON.
+#[doc(hidden)]
+pub fn export<M: Model + Serialize>(
+    rows: Builder<M>,
+) -> BoxFuture<'static, laravel::Result<serde_json::Value>> {
+    let rows = rows.get();
+    Box::pin(async move { Ok(serde_json::to_value(rows.await?)?) })
+}
 
 /// The name of a connection made with `db::manager().connect(..)`, as an organization's
 /// migrations run on, which names its database itself.
@@ -94,7 +108,7 @@ fn collision<'a>(
     tables: impl IntoIterator<Item = &'a OrganizationTable>,
     central: &[(&str, &str)],
 ) -> Result<(), String> {
-    for OrganizationTable { model, table } in tables {
+    for OrganizationTable { model, table, .. } in tables {
         if let Some((central, _)) = central.iter().find(|(_, name)| name == table) {
             return Err(format!(
                 "`{model}` keeps its rows in each organization's database, in `{table}`, but the central `{central}` has a table of that name too, and the guard tells their queries apart by table, not by model, so it would refuse `{central}`'s as well. Rename one of the two: `{model}`'s with `#[model(table = \"..\")]` and a migration of each organization's database, run by `organization:migrate`."
@@ -111,6 +125,7 @@ mod tests {
     const MEMBERS: OrganizationTable = OrganizationTable {
         model: "Member",
         table: "members",
+        export: None,
     };
 
     fn named(sql: &str) -> Option<&'static str> {
@@ -156,6 +171,7 @@ mod tests {
         let users = OrganizationTable {
             model: "Member",
             table: "users",
+            export: None,
         };
 
         let refused = collision([&MEMBERS, &users], &central).unwrap_err();

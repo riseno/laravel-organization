@@ -256,7 +256,8 @@ pub mod prelude {
         IdentifyOrganization, Impersonate, InOrganization, Invitation, Organization,
         OrganizationChannels, OrganizationPolicy, OrganizationRules, Project, ProjectPolicy,
         ProtectFromImpersonation, RequirePermission, RequireRole, Role, ScopeSession, Scoped,
-        Tenant, belongs_to_organization, belongs_to_project, without_organization_scope,
+        Tenant, belongs_to_organization, belongs_to_project, in_organization_database,
+        without_organization_scope,
     };
 }
 
@@ -265,6 +266,8 @@ pub mod __private {
     pub use inventory;
 
     pub use crate::scoping::isolation::central_name;
-    pub use crate::scoping::organization_tables::OrganizationTable;
+    pub use crate::scoping::organization_tables::{
+        OrganizationTable, export as export_organization_table,
+    };
     pub use crate::scoping::scope::{Level, ScopedTable, TenantColumn, export, purge};
 }
