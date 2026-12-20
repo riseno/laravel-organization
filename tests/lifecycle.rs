@@ -12,7 +12,8 @@ use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use laravel_organization::prelude::*;
 use laravel_organization::{
-    Error, OrganizationExported, OrganizationPurged, OrganizationSuspended, OrganizationUnsuspended,
+    Error, OrganizationExported, OrganizationPurged, OrganizationServiceProvider,
+    OrganizationSuspended, OrganizationUnsuspended,
 };
 
 struct World {
@@ -276,6 +277,37 @@ async fn an_export_has_the_organizations_rows_and_no_one_elses() {
             .all(|invoice| invoice["organization_id"] == acme.id)
     );
     assert!(export.get("employees").is_none(), "every organization's");
+}
+
+/// A database for each organization, and project models' tables on the central database too, as
+/// one kept there or left from a shared database, with every organization's rows.
+fn with_central_project_tables() -> Application {
+    common::configure_with(OrganizationServiceProvider::new().isolation(common::isolation()))
+        .create()
+}
+
+/// With a database each, the central database's project model tables are read for the
+/// organization's projects' rows: Globex's task there isn't in Acme's export.
+#[laravel::test(app = with_central_project_tables)]
+async fn an_export_has_no_other_organizations_rows_of_the_central_database() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+    let website = create!(globex.projects() { name: "Website" })
+        .await
+        .unwrap();
+    without_organization_scope(laravel::db::table("tasks").insert(laravel::db::values! {
+        project_id: website.id,
+        title: "Globex's",
+        created_at: laravel::now(),
+        updated_at: laravel::now(),
+    }))
+    .await
+    .unwrap();
+
+    let export = acme.export().await.unwrap();
+
+    assert_eq!(export["tasks"], serde_json::json!([]), "{export}");
 }
 
 #[laravel::test(app = common::create)]

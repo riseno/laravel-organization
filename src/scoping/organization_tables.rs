@@ -109,7 +109,10 @@ fn collision<'a>(
     central: &[(&str, &str)],
 ) -> Result<(), String> {
     for OrganizationTable { model, table, .. } in tables {
-        if let Some((central, _)) = central.iter().find(|(_, name)| name == table) {
+        if let Some((central, _)) = central
+            .iter()
+            .find(|(_, name)| name.eq_ignore_ascii_case(table))
+        {
             return Err(format!(
                 "`{model}` keeps its rows in each organization's database, in `{table}`, but the central `{central}` has a table of that name too, and the guard tells their queries apart by table, not by model, so it would refuse `{central}`'s as well. Rename one of the two: `{model}`'s with `#[model(table = \"..\")]` and a migration of each organization's database, run by `organization:migrate`."
             ));
@@ -181,5 +184,11 @@ mod tests {
             "{refused}"
         );
         assert_eq!(collision([&MEMBERS], &central), Ok(()));
+        // The guard reads names in any case, so the refusal does too...
+        let capitals = OrganizationTable {
+            table: "Users",
+            ..users
+        };
+        assert!(collision([&capitals], &central).is_err());
     }
 }

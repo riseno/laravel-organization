@@ -66,7 +66,8 @@ impl IdentifyOrganization {
     /// For routes before sign-in, such as the login form, SSO and metadata: it finds the
     /// organization by its domain, subdomain, path or header, not the session's, and asks for no
     /// user or membership. It makes it current, as for members, and runs the rest of the request on
-    /// its database.
+    /// its database. A project is current only when the route's `{project}` names it, not the
+    /// `X-Project` header.
     ///
     /// ```no_run
     /// use laravel::routing::Router;
@@ -128,7 +129,12 @@ impl Middleware for IdentifyOrganization {
         }
         let slug = request
             .route("project")
-            .or_else(|| request.header(config.project_header.as_str()))
+            // A visitor's header names no project, so one who guesses a slug learns nothing of it...
+            .or_else(|| {
+                request
+                    .header(config.project_header.as_str())
+                    .filter(|_| !self.guests)
+            })
             .filter(|_| config.projects)
             .map(str::to_owned);
         let project = match slug {

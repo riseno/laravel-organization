@@ -37,8 +37,8 @@ The provider registers a `before_executing` callback on every connection, and
   `UnscopedInsert`.
 - **Upserts**, `insert_or_ignore` and `REPLACE` of a scoped table, which skip, overwrite or
   delete whichever row they conflict with, are refused outside `without_organization_scope`.
-- **Each driver's SQL, and SQL written by hand**, read alike: the guard ignores case, quoting and
-  spacing. On MySQL, which has no `returning`, `create!` reads the new row back by its key, which
+- **Each driver's SQL, and SQL written by hand**, read alike: the guard ignores case, the table's
+  name's too, quoting and spacing. On MySQL, which has no `returning`, `create!` reads the new row back by its key, which
   the guard allows only as the statement right after the insert succeeded, from the same call.
 
 ## Each organization's tables

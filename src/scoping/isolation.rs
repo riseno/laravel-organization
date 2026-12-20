@@ -254,7 +254,10 @@ impl DatabasePerOrganization {
         self
     }
 
-    /// Names each organization's database yourself, or its SQLite file's stem.
+    /// Names each organization's database yourself, or its SQLite file's stem, from what never
+    /// changes and is never another organization's, as the id: a name from the slug follows a
+    /// rename to another database, and gives the old one, rows and all, to the next organization
+    /// that takes the slug.
     ///
     /// ```
     /// let isolation = laravel_organization::DatabasePerOrganization::new()

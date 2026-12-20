@@ -398,6 +398,7 @@ pub async fn login_form(Current(organization): Current<Organization>) -> String 
 ```
 
 - A request that names no organization, or names one that doesn't exist or is trashed, is a `404`, and a suspended organization is the `403` `Suspended`.
+- The route's `{project}` names the current project, not the `X-Project` header, so a visitor who guesses a project's slug learns nothing of it.
 - Views, Inertia props, log lines and queries get the organization, as behind `IdentifyOrganization`: its scoped models' rows, its database with [a database for each](#a-database-for-each-organization), and its row-level security.
 - Signing in members kept in each organization's database, after it: [Members in each organization's database](#members-in-each-organizations-database).
 
@@ -507,7 +508,7 @@ providers.add(OrganizationServiceProvider::<User>::new().isolation(
 ));
 ```
 
-- Each organization's database, `{database}_{id}` beside the default connection's, or a SQLite file beside its file, is created and migrated with `database/tenant` when the organization is created, and dropped when it's purged. `.database(|organization| ..)` names them yourself.
+- Each organization's database, `{database}_{id}` beside the default connection's, or a SQLite file beside its file, is created and migrated with `database/tenant` when the organization is created, and dropped when it's purged. `.database(|organization| ..)` names them yourself, from what never changes and is never another organization's, as the id: a name from the slug follows a rename to another database, and gives the old one, rows and all, to the next organization that takes the slug.
 - Requests behind `IdentifyOrganization` or [`IdentifyOrganization::guests()`](#routes-before-sign-in), and `execute`, run with the organization's database as their default connection, registered as `organization_{id}`, so `create!(Invoice { .. })` and `Invoice::scoped()` go there.
 - The scope's guard is off, since each database has one organization's rows; scoped models still fill in and check their tenant column. Another guard keeps [each organization's tables to its database](#tables-only-in-each-organizations-database).
 - The default connection needs a URL, as `DATABASE_URL` gives it, to make the others from: the application doesn't start otherwise.
@@ -557,7 +558,7 @@ central(|| Category::query().get()).await?;  // Err(NotInOrganizationDatabase { 
 ```
 
 - Outside any organization, as in a command without `execute`, a query of one on the central database fails with `NoCurrentOrganization`, or `JobNotInOrganization` in a job dispatched inside one without `InOrganization`. Inside an organization, a query of one on any database but its own fails with `NotInOrganizationDatabase`, a `500`: the central one, inside `central`, or another organization's, through a model read there. A connection made with `db::manager().connect(..)`, as a new organization's migrations run on, and `without_organization_scope` get through.
-- The guard knows a query's table, not its model, so an organization's table can't have the name of a central table that the application still queries: the user model's or one of the package's stops the application from starting, and any other's central queries would fail. Rename one of the two, the organization's with a migration that `organization:migrate` runs.
+- The guard knows a query's table, not its model, so an organization's table can't have the name of a central table that the application still queries: the user model's or one of the package's stops the application from starting, and any other's central queries would fail, the framework's too, as the database queue's `jobs` or the `sessions`. Rename one of the two, the organization's with a migration that `organization:migrate` runs.
 - An organization's [export](#lifecycle) has every row of these tables, from its database.
 
 ### The central database
@@ -572,7 +573,7 @@ pub async fn show(Current(organization): Current<Organization>) -> laravel::Resu
 }
 ```
 
-- The framework's database stores stay central: the provider points each one that names no connection at the central connection, so the cache and its locks, the queue, failed jobs, batches, feature flags, workflows and database sessions are shared by every organization and server. A connection you name, in the environment as `DB_CACHE_CONNECTION` or in `with_config`, stays. A config section you build yourself, as `#[config::section] fn cache(..)`, replaces the provider's, so name its stores' connection there.
+- The framework's database stores stay central: the provider points each one that names no connection at the central connection, so the cache and its locks, the queue, failed jobs, batches, feature flags, workflows and database sessions are shared by every organization and server. So are their keys: a value `laravel::cache::put("stats", ..)` caches in Acme's request, Globex's reads, and a rate limit's key counts for every organization. Keep an organization's values under its own keys, with [`cache()`](#beyond-the-database), as `laravel_organization::cache()?.put("stats", ..)`, or its id in the key. A connection you name, in the environment as `DB_CACHE_CONNECTION` or in `with_config`, stays. A config section you build yourself, as `#[config::section] fn cache(..)`, replaces the provider's, so name its stores' connection there.
 - On MySQL, keep the cache on Redis when many servers take one lock at once, as joins to one organization do: the framework's database lock can deadlock there.
 
 ### Queued jobs
@@ -610,10 +611,10 @@ pub struct Member {
 }
 ```
 
-They sign in with a guard of your own, since Laravel Rust has one session guard, for the central users. `ScopeSession` binds the session to the organization of the first request through it, and refuses it at another's with the `403` `SessionOfAnotherOrganization`, so a session copied to another organization's host can't sign in as the member with the same key there:
+They sign in with a guard of your own, since Laravel Rust has one session guard, for the central users. Each organization's members are numbered from 1, so the session keeps a member's key for the organization they signed in to, and the guard reads the current organization's alone: a session copied to another organization's host signs no one in there. `ScopeSession` binds the session to the organization of the first request through it too, and refuses it at another's with the `403` `SessionOfAnotherOrganization`:
 
 ```rust
-// src/http/guards.rs: the member whose key the session keeps, in the organization's database
+// src/http/guards.rs: the member whose key the session keeps for this organization, in its database
 #[singleton]
 pub struct Members;
 
@@ -621,7 +622,10 @@ impl RequestGuard for Members {
     type User = Member;
 
     async fn user(&self, request: &mut Request) -> laravel::Result<Option<Member>> {
-        match request.session()?.get::<i64>("member_id") {
+        let Some(organization) = Organization::current() else {
+            return Ok(None);
+        };
+        match request.session()?.get::<i64>(&format!("members.{}", organization.id)) {
             Some(id) => Member::find(id).await,
             None => Ok(None),
         }
@@ -640,9 +644,10 @@ route
 // In `login`, once the member's password checks out:
 let session = request.session()?;
 session.regenerate()?; // a new id, still bound to the organization
-session.put("member_id", member.id);
+session.put(&format!("members.{}", organization.id), member.id); // for this organization alone
 ```
 
+- Keep the member's key under the organization's id, as above, in every route that signs a member in, SSO's too: a key alone, as `member_id`, would sign the member with that number in at every organization whose routes the session reaches without `ScopeSession`.
 - Put `ScopeSession` on the login route, so the session is bound before anyone signs in, and on every route of members. Keep the sign-out route, which calls `session.invalidate()`, out of it, so a session refused here can end.
 - Central users' routes don't take it, since they switch organizations in one session.
 - A session cookie that every subdomain shares, with `SESSION_DOMAIN=.example.com`, is bound to one organization too: a member signed in to Acme is refused at Globex's login until they sign out.

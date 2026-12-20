@@ -13,6 +13,7 @@ use laravel::routing::RouteModel;
 use serde::Serialize;
 
 use crate::http::current::{self, Grant};
+use crate::scoping::isolation::central_name;
 use crate::{Error, OrganizationConfig, Project};
 
 /// The level whose rows a scoped model's rows belong to.
@@ -178,12 +179,18 @@ pub struct ScopedTable {
 }
 
 /// The rows of a scoped model that belong to the organization, at either level: in its own
-/// database, all of them.
+/// database, all of them, and on the central one, those of its projects, as every organization's
+/// are there.
 fn rows_of<M: BelongsToTenant>(organization_id: i64) -> Builder<M> {
     let TenantColumn { level, column } = M::__TENANT;
+    let connection = M::META.connection.map_or_else(
+        || laravel::db::manager().default_connection_name(),
+        str::to_owned,
+    );
+    let own_database = own_databases() && connection != central_name();
     M::__query().filter(match level {
         Level::Organization => column.eq(organization_id),
-        Level::Project if own_databases() => column.expr().is_not_null(),
+        Level::Project if own_database => column.expr().is_not_null(),
         Level::Project => column.is_in(
             Project::query()
                 .filter(Project::organization_id.eq(organization_id))
@@ -370,9 +377,9 @@ fn inserted_into<'a>(
         .find(|word| !MODIFIERS.contains(word))?;
     let target = target.split('(').next()?;
     let name = target.rsplit_once('.').map_or(target, |(_, name)| name);
-    tables
-        .into_iter()
-        .find(|table| table.table == target || table.table == name)
+    tables.into_iter().find(|table| {
+        table.table.eq_ignore_ascii_case(target) || table.table.eq_ignore_ascii_case(name)
+    })
 }
 
 /// An insert gets its tenant from the model's `creating` hook, so one that no hook checked, such
@@ -423,16 +430,22 @@ fn is_name(character: char) -> bool {
     character.is_ascii_alphanumeric() || character == '_'
 }
 
-/// Where `name` appears in `sql` as a whole name, as `(before, after)`.
+/// Where `name`, in any case, appears in `sql`, normalized, as a whole name, as `(before, after)`.
 pub(super) fn occurrences<'a>(
     sql: &'a str,
-    name: &'a str,
+    name: &str,
 ) -> impl Iterator<Item = (&'a str, &'a str)> {
-    sql.match_indices(name).filter_map(move |(at, _)| {
-        let (before, after) = (&sql[..at], &sql[at + name.len()..]);
-        let whole = !before.ends_with(is_name) && !after.starts_with(is_name);
-        whole.then_some((before, after))
-    })
+    // In lower case, as `sql` is, so a table named with capitals is found too...
+    let name = name.to_ascii_lowercase();
+    let found: Vec<_> = sql
+        .match_indices(name.as_str())
+        .filter_map(|(at, _)| {
+            let (before, after) = (&sql[..at], &sql[at + name.len()..]);
+            let whole = !before.ends_with(is_name) && !after.starts_with(is_name);
+            whole.then_some((before, after))
+        })
+        .collect();
+    found.into_iter()
 }
 
 /// What follows each mention of the table's tenant column in `sql`, unqualified or qualified with
@@ -468,8 +481,8 @@ fn by_key(sql: &str, table: &ScopedTable) -> bool {
     let Some((_, condition)) = sql.split_once(" where ") else {
         return false;
     };
-    let Some(placeholder) = condition.strip_prefix(&format!("{}.{} = ", table.table, table.key))
-    else {
+    let key = format!("{}.{} = ", table.table, table.key).to_ascii_lowercase();
+    let Some(placeholder) = condition.strip_prefix(&key) else {
         return false;
     };
     let placeholder = placeholder.strip_suffix(" limit 1").unwrap_or(placeholder);

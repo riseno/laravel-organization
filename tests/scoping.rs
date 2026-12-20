@@ -594,6 +594,47 @@ async fn a_model_built_by_hand_cant_write_another_organizations_row() {
     assert!(!untouched[0].paid);
 }
 
+/// A scoped model whose table's name has capitals, which the guard reads in SQL it lowers.
+#[belongs_to_organization]
+#[model(table = "Ledgers")]
+pub struct Ledger {
+    pub id: i64,
+    pub organization_id: i64,
+    pub entry: String,
+}
+
+/// A table named with capitals is guarded as any other: its reads need the scope, and its
+/// hook-less inserts are refused.
+#[laravel::test(app = common::create)]
+async fn a_table_named_with_capitals_is_guarded_too() {
+    let World { acme, globex, .. } = world().await;
+    globex
+        .execute(|| create!(Ledger { entry: "Globex's" }))
+        .await
+        .unwrap();
+
+    let (read, planted) = acme
+        .execute(|| async {
+            let read = Ledger::all().await.map(drop);
+            let planted = db::table("Ledgers")
+                .insert(db::values! { organization_id: globex.id, entry: "planted" })
+                .await
+                .map(drop);
+            Ok((read, planted))
+        })
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(error(&read.unwrap_err()), Error::UnscopedQuery { .. }),
+        "Acme read Globex's ledger"
+    );
+    assert!(
+        matches!(error(&planted.unwrap_err()), Error::UnscopedInsert { .. }),
+        "Acme planted a row in Globex's ledger"
+    );
+}
+
 /// Outside any organization, as a command without `execute` runs, an organization's table on the
 /// central database fails closed, though the central database has a table of that name: here the
 /// scoped `invoices`, which the central database of these tests has too.
@@ -618,6 +659,9 @@ async fn an_organizations_table_isnt_read_on_the_central_database() {
     ] {
         assert_eq!(error(&read), Error::NoCurrentOrganization);
     }
+    // A table named with capitals too, which the central database has...
+    let read = Ledger::query().count().await.map(drop).unwrap_err();
+    assert_eq!(error(&read), Error::NoCurrentOrganization);
 }
 
 /// Inside an organization, its tables are on its own database alone: not on the central one,

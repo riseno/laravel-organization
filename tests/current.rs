@@ -597,6 +597,36 @@ async fn a_guests_inertia_page_gets_the_organization(app: Application) {
         );
 }
 
+/// Before sign-in, a header names no project: a visitor who guesses a project's slug learns
+/// neither that it exists nor its name, on a login page or anywhere else.
+#[laravel::test(app = common::create)]
+async fn a_guests_route_takes_no_project_from_a_header(app: Application) {
+    let World { acme, .. } = world().await;
+    create!(acme.projects() { name: "Acquisition" })
+        .await
+        .unwrap();
+
+    app.get("/welcome")
+        .header("host", "acme.example.test")
+        .header("x-project", "acquisition")
+        .await
+        .assert_ok()
+        .assert_json(slugs(Some("acme"), None));
+    app.get("/welcome/view")
+        .header("host", "acme.example.test")
+        .header("x-project", "acquisition")
+        .await
+        .assert_dont_see("Acquisition");
+    #[cfg(feature = "inertia")]
+    app.get("/welcome/page")
+        .header("host", "acme.example.test")
+        .header("x-project", "acquisition")
+        .header("x-inertia", "true")
+        .await
+        .assert_inertia()
+        .equals("project", serde_json::Value::Null);
+}
+
 fn with_rls() -> Application {
     common::configure_with(OrganizationServiceProvider::new().row_level_security()).create()
 }
@@ -641,6 +671,37 @@ async fn a_guests_route_runs_on_the_organizations_database(app: Application) {
         .header("host", "globex.example.test")
         .await
         .assert_see("Globex");
+}
+
+/// Requests at once on one server, to Acme and Globex, each run on their own organization's
+/// database, though they take turns on one thread.
+#[laravel::test(app = per_organization)]
+async fn requests_at_once_each_run_on_their_organizations_database(app: Application) {
+    let World { acme, globex, .. } = world().await;
+    for organization in [&acme, &globex] {
+        let body = format!("{}'s", organization.name);
+        organization
+            .execute(|| {
+                create!(Note {
+                    body: body.as_str()
+                })
+            })
+            .await
+            .unwrap();
+    }
+    let slug = |i: usize| ["acme", "globex"][i % 2];
+
+    let answers = join_all((0..20).map(|i| {
+        app.get("/welcome/notes")
+            .header("host", format!("{}.example.test", slug(i)))
+            .into_future()
+    }))
+    .await;
+
+    for (i, answer) in answers.iter().enumerate() {
+        let theirs = if i % 2 == 0 { "Acme's" } else { "Globex's" };
+        answer.assert_ok().assert_json(json!([theirs]));
+    }
 }
 
 /// The first request through `ScopeSession` binds the session to its organization, and a sign-in
@@ -760,23 +821,42 @@ pub struct Member {
     pub remember_token: Option<RememberToken>,
 }
 
-/// The README's guard: the member whose key the session keeps, in the organization's database.
+/// The README's guard: the member whose key the session keeps for this organization, in its
+/// database.
 pub struct Members;
 
 impl RequestGuard for Members {
     type User = Member;
 
     async fn user(&self, request: &mut Request) -> laravel::Result<Option<Member>> {
-        match request.session()?.get::<i64>("member_id") {
+        let Some(organization) = Organization::current() else {
+            return Ok(None);
+        };
+        match request
+            .session()?
+            .get::<i64>(&format!("members.{}", organization.id))
+        {
             Some(id) => Member::find(id).await,
             None => Ok(None),
         }
     }
 }
 
+/// The README's sign-in, once the member's password checks out: their key, for this organization
+/// alone, in a new session.
+async fn sign_in(
+    Current(organization): Current<Organization>,
+    request: Request,
+) -> laravel::Result<&'static str> {
+    let session = request.session()?;
+    session.regenerate()?;
+    session.put(&format!("members.{}", organization.id), 1);
+    Ok("signed in")
+}
+
 fn members_routes(route: &mut Router) {
     route
-        .post("/members/sign-in", common::sign_in_member)
+        .post("/members/sign-in", sign_in)
         .middleware((IdentifyOrganization::guests(), ScopeSession));
     route
         .get(
@@ -786,6 +866,16 @@ fn members_routes(route: &mut Router) {
         .middleware((
             IdentifyOrganization::guests(),
             ScopeSession,
+            Authenticate::via::<Members>(),
+        ));
+    // A route of members that forgot `ScopeSession`, which the guard alone keeps to its own...
+    route
+        .get(
+            "/members/profile",
+            |Authenticated(member): Authenticated<Member>| async move { member.email },
+        )
+        .middleware((
+            IdentifyOrganization::guests(),
             Authenticate::via::<Members>(),
         ));
 }
@@ -850,4 +940,16 @@ async fn a_member_of_the_organizations_database_is_signed_in_there_alone(app: Ap
         .header("accept", "application/json")
         .await
         .assert_unauthorized();
+    app.get("/members/profile")
+        .header("host", host("acme"))
+        .with_cookies_from(&signed_in)
+        .await
+        .assert_see("dana@acme.test");
+    app.get("/members/profile")
+        .header("host", host("globex"))
+        .header("accept", "application/json")
+        .with_cookies_from(&signed_in)
+        .await
+        .assert_unauthorized()
+        .assert_dont_see("sam@globex.test");
 }
