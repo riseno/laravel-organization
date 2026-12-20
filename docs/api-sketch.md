@@ -397,7 +397,7 @@ laravel_organization::central(|| async { User::find(id).await }).await?;   // th
 laravel organization:migrate [--organization acme]   # each organization's database: created if missing, migrated
 ```
 
-An organization's database, `{database}_{id}` on the default connection's server, is created and
+An organization's database, `{database}_organization{id}` on the default connection's server, is created and
 migrated when the organization is, and dropped when it's purged. Requests behind
 `IdentifyOrganization` and `execute` run with it as their default connection, registered at
 runtime as `organization_{id}`. It holds the application's scoped models' tables; the central
@@ -482,6 +482,13 @@ made with `db::manager().connect(..)`, as migrations run on, and `without_organi
 members' guard is a `RequestGuard` of the app's own behind `Authenticate::via::<Members>()`. An
 organization's export has its `#[in_organization_database]` tables.
 
+Changed by the dogfood test: organizations' databases are `{database}_organization{id}`, since
+`{database}_{id}` is the name of a framework test copy, and under `refresh_database`
+`{copy}_organization{id}` whatever `.database(..)` says, dropped by the next test on the copy.
+Pools start at 1 connection, not 3, and a server warns at boot when its pools could pass the
+database's `max_connections`. A framework store's table the app uses stops the boot too, as
+the queue's `jobs`. `central` is in the prelude.
+
 ## Setup, pools and stores
 
 ```rust
@@ -493,13 +500,13 @@ providers.add(OrganizationServiceProvider::<User>::new().isolation(
         .migrations(tenant_migrations())
         .seeder(tenant)                                            // a #[seeder] fn: each new organization's database
         .database(|organization| format!("tenant_{}", organization.id))
-        .pool(|pool| pool.max_connections(5)),                     // each starts at 3 connections, closed after 60 s unused
+        .pool(|pool| pool.max_connections(5)),                     // each starts at 1 connection, closed after 60 s unused
 ));
 ```
 
-- **Each organization's pool is small:** 3 connections, closed after 60 seconds unused, on every
+- **Each organization's pool is small:** 1 connection, closed after 60 seconds unused, on every
   server, whatever the central pool's size. `.pool(|pool| ..)` starts from that and takes the
-  framework's `ConnectionConfig` builder. So a server holds about 3 for each organization it served
+  framework's `ConnectionConfig` builder. So a server holds one for each organization it served
   in the last minute, beside the central pool; with many organizations active at once, put
   PgBouncer in transaction mode in front of PostgreSQL. A reader or writer of the central
   connection given by URL (`DB_WRITE_URL`, a URL in `DB_READ_HOSTS`) names the organization's
@@ -612,7 +619,9 @@ central(|| Member::query().get()).await?;    // Err(NotInOrganizationDatabase { 
 
 ## Upgrading to 0.3
 
-- Organizations' pools are 3 connections, not the central pool's size: size them with `.pool(..)`.
+- Organizations' pools are 1 connection, not the central pool's size: size them with `.pool(..)`.
+- Organizations' databases are `{database}_organization{id}`, not 0.2's `{database}_{id}`: rename
+  them, or keep the old names with `.database(..)`.
 - The database stores name the central connection: an app that wants one in each organization's
   database sets its connection back to `None` in `with_config`.
 - Remove `.row_level_security()` from an app with `DatabasePerOrganization`.
@@ -621,4 +630,5 @@ central(|| Member::query().get()).await?;    // Err(NotInOrganizationDatabase { 
   table.
 - `IdentifyOrganization` is a struct with a constant of the same name, so a pattern or literal of
   the unit struct uses the constant.
-- An organization's table named as the user model's or one of the package's stops the boot.
+- An organization's table named as the user model's, one of the package's or a framework store's
+  that the app uses stops the boot.

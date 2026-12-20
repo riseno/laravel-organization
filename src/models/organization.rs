@@ -126,7 +126,10 @@ impl Organization {
     }
 
     /// Makes this the current organization for the rest of the request, command or job. Queued
-    /// jobs dispatched afterwards run in it too.
+    /// jobs dispatched afterwards run in it too. With
+    /// [`DatabasePerOrganization`](crate::DatabasePerOrganization) it doesn't switch the database,
+    /// as a request's middleware and [`execute`](Self::execute) do, so its tables' queries fail
+    /// with `NotInOrganizationDatabase`: run the code inside `execute`.
     ///
     /// ```no_run
     /// # fn example(acme: laravel_organization::Organization) {

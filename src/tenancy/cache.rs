@@ -88,7 +88,8 @@ impl OrganizationCache {
         }
     }
 
-    /// `key` as the store keeps it for this organization, as `organization:42:stats`.
+    /// `key` as this organization's cache gives it to the store, as `organization:42:stats`,
+    /// which the store keeps under the cache's prefix too.
     ///
     /// ```no_run
     /// # fn example(acme: laravel_organization::Organization) {

@@ -74,7 +74,7 @@ pub struct Category { pub id: i64, pub name: String }   // in each organization'
 
 - **Start:** [Setup](#setup) · [Organizations and projects](#organizations-and-projects) · [Members and roles](#members-and-roles) · [Permissions](#permissions) · [Invitations](#invitations)
 - **Tenancy:** [The current organization](#the-current-organization) · [Scoped models](#scoped-models) · [Row-level security](#row-level-security) · [A database for each organization](#a-database-for-each-organization)
-- **A database for each organization:** [Setup](#a-database-for-each-organization) · [Migrations and seeding](#migrations-and-seeding) · [Tables only in each organization's database](#tables-only-in-each-organizations-database) · [The central database](#the-central-database) · [Queued jobs](#queued-jobs) · [Members](#members-in-each-organizations-database) and [routes before sign-in](#routes-before-sign-in) · [Pools and connections](#pools-and-connections)
+- **A database for each organization:** [Setup](#a-database-for-each-organization) · [Migrations and seeding](#migrations-and-seeding) · [Tables only in each organization's database](#tables-only-in-each-organizations-database) · [The central database](#the-central-database) · [Queued jobs](#queued-jobs) · [Members](#members-in-each-organizations-database) and [routes before sign-in](#routes-before-sign-in) · [Pools and connections](#pools-and-connections) · [Testing](#testing-with-a-database-for-each-organization)
 - **Running a SaaS:** [Plans](#plans) · [Settings and feature flags](#settings-and-feature-flags) · [Lifecycle](#lifecycle) · [Custom domains](#custom-domains) · [Beyond the database](#beyond-the-database) · [Impersonation and the audit log](#impersonation-and-the-audit-log)
 - **Reference:** [Policies](#policies) · [Events](#events) · [Commands](#commands) · [Configuration](#configuration) · [Testing](#testing) · [Limits](#limits)
 
@@ -352,9 +352,10 @@ Organization::current();                   // the request's organization, or Non
 Project::current();
 user.switch_to(&acme).await?;              // for the session resolver, on `web` routes
 acme.execute(|| async { /* .. */ Ok(()) }).await?; // as Acme, then back
-acme.make_current();                       // and Organization::forget_current()
+acme.make_current();                       // and Organization::forget_current(), not its database
 ```
 
+- `make_current` doesn't switch the database [with a database for each](#a-database-for-each-organization), where requests and `execute` do: run the code inside `execute`, as stancl's `tenancy()->initialize()` would.
 - A name that matches nothing is a `404`, a guest is a `401`, and a user who isn't a member is a `403` that doesn't name the organization, so trying slugs tells nobody what's behind them.
 - A host that isn't a verified custom domain names nothing, so the next resolver decides: `tasks.acme.test` may be the session's organization.
 - A route with `{organization}` is for that organization alone: a request whose domain, subdomain or header names another is a `404`, whatever the resolvers' order, so a handler that binds `organization: Organization` itself gets the one the membership check passed. The session isn't compared, since it only falls back.
@@ -380,6 +381,15 @@ impl SendInvoices {
 ```
 - Instead of failing, `InOrganization.delete_when_missing()` deletes a job whose organization or project is trashed or deleted, as Laravel's `$deleteWhenMissingModels` does, and `InOrganization.release_when_suspended(10.minutes())` puts one back on the queue while its organization is suspended; a job may use both. A release counts toward the job's tries, as in Laravel, so give such a job a window, as `#[job(retry_for = 1.days())]`, or `tries`: with the default single try, it fails for good on the run after its release.
 - `execute`'s organization is current for its work alone: `execute`s at once, as `join_all` over organizations runs them, each see their own, and so do the jobs they dispatch and their log lines. Its work returns a `laravel::Result`, as `db::transaction`'s callback does, and `organization.execute` and `project.execute` both return it.
+- Work for every organization, as stancl's `tenants:run` does it, as a scheduled command's, is `execute` in a loop over the organizations that aren't trashed or suspended:
+
+```rust
+let active = Organization::deleted_at.is_null() & Organization::suspended_at.is_null();
+for organization in Organization::query().filter(active).get().await? {
+    organization.execute(expire_stale_requests).await?;
+}
+```
+
 - A task spawned with `laravel::task::spawn` shares the request's context, so it runs in the request's organization. One spawned inside `execute` doesn't run in `execute`'s: call `execute` inside the task. `without_organization_scope` doesn't carry into spawned tasks, nor into futures running beside it.
 
 ### Routes before sign-in
@@ -401,6 +411,7 @@ pub async fn login_form(Current(organization): Current<Organization>) -> String 
 - The route's `{project}` names the current project, not the `X-Project` header, so a visitor who guesses a project's slug learns nothing of it.
 - Views, Inertia props, log lines and queries get the organization, as behind `IdentifyOrganization`: its scoped models' rows, its database with [a database for each](#a-database-for-each-organization), and its row-level security.
 - Signing in members kept in each organization's database, after it: [Members in each organization's database](#members-in-each-organizations-database).
+- The application's own routes, as its sign-up and its owners' login, take neither middleware. One on a path that an organization's route has too, as `/login`, goes in a group with the central domain, as stancl's `central_domains` does, since the router prefers a route with a domain: `route.domain("example.com").group(|route| { route.get("/login", central_login); })`.
 
 ## Scoped models
 
@@ -508,7 +519,8 @@ providers.add(OrganizationServiceProvider::<User>::new().isolation(
 ));
 ```
 
-- Each organization's database, `{database}_{id}` beside the default connection's, or a SQLite file beside its file, is created and migrated with `database/tenant` when the organization is created, and dropped when it's purged. `.database(|organization| ..)` names them yourself, from what never changes and is never another organization's, as the id: a name from the slug follows a rename to another database, and gives the old one, rows and all, to the next organization that takes the slug.
+- Each organization's database, `{database}_organization{id}` beside the default connection's, as `app_organization7`, or a SQLite file beside its file, is created and migrated with `database/tenant` when the organization is created, and dropped when it's purged. No copy of the central database that the framework's `refresh_database` gives a test has such a name, and [in a test](#testing-with-a-database-for-each-organization) each organization's is named after the test's copy. `.database(|organization| ..)` names them yourself, from what never changes and is never another organization's, as the id: a name from the slug follows a rename to another database, and gives the old one, rows and all, to the next organization that takes the slug.
+- The organization's database is made, migrated and seeded before `create!` returns, in the request, command or job that creates the organization, so a sign-up takes longer with every migration of `database/tenant`, as stancl's pipeline does when it isn't queued.
 - Requests behind `IdentifyOrganization` or [`IdentifyOrganization::guests()`](#routes-before-sign-in), and `execute`, run with the organization's database as their default connection, registered as `organization_{id}`, so `create!(Invoice { .. })` and `Invoice::scoped()` go there.
 - The scope's guard is off, since each database has one organization's rows; scoped models still fill in and check their tenant column. Another guard keeps [each organization's tables to its database](#tables-only-in-each-organizations-database).
 - The default connection needs a URL, as `DATABASE_URL` gives it, to make the others from: the application doesn't start otherwise.
@@ -517,7 +529,12 @@ providers.add(OrganizationServiceProvider::<User>::new().isolation(
 
 ### Migrations and seeding
 
-`laravel organization:migrate` brings every organization's database up to date, as after a deploy that adds a migration: it creates any that are missing and runs their pending migrations.
+`laravel organization:migrate` brings every organization's database up to date, as after a deploy that adds a migration: it creates any that are missing and runs their pending migrations. `migrations!` compiles the migrations into the binary, so have `build.rs` watch the directory, as it does `database/migrations`, or a new file there is left out until another change rebuilds the crate:
+
+```rust
+// build.rs
+println!("cargo::rerun-if-changed=database/tenant");
+```
 
 ```shell
 laravel organization:migrate                        # every organization's database
@@ -558,7 +575,7 @@ central(|| Category::query().get()).await?;  // Err(NotInOrganizationDatabase { 
 ```
 
 - Outside any organization, as in a command without `execute`, a query of one on the central database fails with `NoCurrentOrganization`, or `JobNotInOrganization` in a job dispatched inside one without `InOrganization`. Inside an organization, a query of one on any database but its own fails with `NotInOrganizationDatabase`, a `500`: the central one, inside `central`, or another organization's, through a model read there. A connection made with `db::manager().connect(..)`, as a new organization's migrations run on, and `without_organization_scope` get through.
-- The guard knows a query's table, not its model, so an organization's table can't have the name of a central table that the application still queries: the user model's or one of the package's stops the application from starting, and any other's central queries would fail, the framework's too, as the database queue's `jobs` or the `sessions`. Rename one of the two, the organization's with a migration that `organization:migrate` runs.
+- The guard knows a query's table, not its model, so an organization's table can't have the name of a central table that the application still queries. The user model's, one of the package's, or one of the framework's database stores that the application uses stops the application from starting: the queue's `jobs`, `failed_jobs` and batches', the cache's `cache` and `cache_locks`, `sessions`, `features` and the workflow store's, with the variable that renames the store's, as `DB_QUEUE_TABLE`. Any other's central queries would fail. Rename one of the two, the organization's with a migration that `organization:migrate` runs.
 - An organization's [export](#lifecycle) has every row of these tables, from its database.
 
 ### The central database
@@ -566,6 +583,8 @@ central(|| Category::query().get()).await?;  // Err(NotInOrganizationDatabase { 
 The central database keeps the users, the package's tables and the framework's, and the package's own queries go to it whatever the default. Your code reaches it from inside an organization with `central`:
 
 ```rust
+use laravel_organization::prelude::*; // `central` and `Current` with the rest
+
 pub async fn show(Current(organization): Current<Organization>) -> laravel::Result<Json<Value>> {
     let invoices = Invoice::scoped().get().await?;                             // Acme's database
     let owner = central(|| User::find_or_fail(organization.owner_id)).await?;  // the central one
@@ -651,18 +670,21 @@ session.put(&format!("members.{}", organization.id), member.id); // for this org
 - Put `ScopeSession` on the login route, so the session is bound before anyone signs in, and on every route of members. Keep the sign-out route, which calls `session.invalidate()`, out of it, so a session refused here can end.
 - Central users' routes don't take it, since they switch organizations in one session.
 - A session cookie that every subdomain shares, with `SESSION_DOMAIN=.example.com`, is bound to one organization too: a member signed in to Acme is refused at Globex's login until they sign out.
+- The package's members are the central users' memberships, so `organization:list`'s Members column and `organization.members()` count those, as the owner, not the members in each organization's database.
 
 ### Pools and connections
 
-Each organization's connection pool has 3 connections, closed after a minute unused, on every server, whatever the central pool's size. `.pool(..)` sizes them, starting from that, with the framework's connection builder:
+Each organization's connection pool has 1 connection, closed after a minute unused, on every server, whatever the central pool's size. `.pool(..)` sizes them, starting from that, with the framework's connection builder:
 
 ```rust
 DatabasePerOrganization::new()
     .migrations(tenant_migrations())
-    .pool(|pool| pool.max_connections(5).idle_timeout(5.minutes()))
+    .pool(|pool| pool.max_connections(3).idle_timeout(5.minutes()))
 ```
 
-- A server holds about 3 connections for each organization it served in the last minute, beside the central pool. With many organizations active at once, put PgBouncer in transaction mode in front of PostgreSQL.
+- A server holds one connection for each organization it served in the last minute, beside the central pool, 10 or `DB_MAX_CONNECTIONS`. Keep `servers × (central pool + each organization's pool × organizations a server serves at once)` under the database's `max_connections`, 100 by default on PostgreSQL and 151 on MySQL: past it, the database refuses connections and requests fail with 500s. Two servers serving 40 organizations in a minute hold up to 2 × (10 + 40) = 100. A server logs a warning when it starts if it alone could pass it, with every organization served at once.
+- Requests to one organization on one server take turns on its connection, and a transaction holds it until it ends: give an organization's pool more connections for long transactions or many requests at once to it.
+- With many organizations active at once, put PgBouncer in transaction mode in front of PostgreSQL: the servers' connections then count against its `max_client_conn`, and its own pool is what PostgreSQL holds.
 - A reader or writer of the default connection given by URL, as `DB_WRITE_URL` or a URL in `DB_READ_HOSTS`, is pointed at each organization's database too.
 
 ## Plans
@@ -1005,6 +1027,21 @@ curl -b taylor -X POST localhost:8000/invite-links                        # a li
 ```
 
 `key:generate` writes the key to `.env`, and the data goes to `organization-demo.sqlite`, both beside where you run it.
+
+### Testing with a database for each organization
+
+With `refresh_database`, each test borrows a copy of the central database, as `app_test_3`. An organization it creates gets a database made from the copy's server and named after it, `app_test_3_organization7`, whatever `.database(..)` names, so tests at once never share one, and none reaches an organization's database outside the tests:
+
+```rust
+let acme = create!(Organization { name: "Acme", owner_id: owner.user_id() }).await?; // made and migrated
+acme.execute(|| create!(Category { name: "Billing" })).await?;                       // rolls back with the test
+app.get("http://acme.localhost/categories").acting_as(&owner).await.assert_ok();     // on its subdomain
+```
+
+- The test's `DATABASE_URL` needn't exist, as the framework makes its copies on the server without it. Give the tests a database of their own, as `app_test`, not the development one: the framework rebuilds any database named as one of its copies, `{database}_{n}`, which an organization's never is with the default names, but one that `.database(..)` names might be.
+- The organization's row rolls back with the test, but its database, made and migrated outside the test's transaction, stays until the next test on the same copy starts, which drops it; a run leaves the last test's on each copy. An organization that a `seed_once` seeder made keeps its database for every test on the copy.
+- The organization's connection runs in the test's transaction too, so what the test writes there rolls back. Its migrations, as `organization:migrate`'s, run on connections of their own: they don't see the test's rows, and a migration the test sets back through the organization's connection still counts as run for them. A statement on another connection that writes a row the test wrote waits for the test's transaction, which never ends, so keep the test's writes to an organization's tables in `execute` or in its requests.
+- A request goes to an organization's subdomain of `ORGANIZATION_DOMAIN` with the whole URL, as `http://acme.localhost/categories` with `APP_URL=http://localhost`, or names it with the `X-Organization` header.
 
 ## Limits
 

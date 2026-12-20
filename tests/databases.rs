@@ -18,7 +18,7 @@ use laravel::queue::{Queueable, job};
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use laravel_organization::prelude::*;
-use laravel_organization::{DatabasePerOrganization, OrganizationServiceProvider, Plan, central};
+use laravel_organization::{DatabasePerOrganization, OrganizationServiceProvider, Plan};
 
 /// The framework's database stores, which name no connection, so the provider points them at the
 /// central one.
@@ -470,9 +470,9 @@ async fn organization_migrate_goes_on_past_a_failing_organization() {
 
     migrated
         .assert_failed()
-        .assert_error_output_contains("Migrated Acme (`acme`): 1 migrations.")
+        .assert_error_output_contains("Migrated Acme (`acme`): 1 migration.")
         .assert_error_output_contains("Globex (`globex`) failed:")
-        .assert_error_output_contains("Migrated Initech (`initech`): 1 migrations.")
+        .assert_error_output_contains("Migrated Initech (`initech`): 1 migration.")
         .assert_error_output_contains("1 of 3 organizations failed: Globex (`globex`).");
 }
 
@@ -749,4 +749,169 @@ fn by_slug() -> Application {
         .migrations(common::tenant_migrations())
         .database(|organization| organization.slug.clone());
     common::per_organization_with(OrganizationServiceProvider::new().isolation(isolation)).create()
+}
+
+/// Tests at once each borrow a copy of the central database, `{database}_1` and `{database}_2`,
+/// whose first organizations have the same id: each organization's database is named after its
+/// test's copy, so they don't share one, nor take one named as a copy, or as an organization's
+/// outside the tests, `{database}_organization{id}`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_test_names_its_organizations_databases_after_its_copy() {
+    let database = common::Database::new("organization_copies");
+    let tests = [
+        common::refreshing(&database).create(),
+        common::refreshing(&database).create(),
+    ];
+
+    let mut names = Vec::new();
+    for (i, test) in tests.iter().enumerate() {
+        let (copy, acme, name) = test
+            .scope(async || {
+                let copy = common::current_database().await.unwrap();
+                let acme = organization("Acme", &user("Taylor").await).await;
+                let name = acme
+                    .execute(|| async {
+                        create!(Note {
+                            body: format!("test {i}")
+                        })
+                        .await?;
+                        common::current_database().await
+                    })
+                    .await
+                    .unwrap();
+                (copy, acme, name)
+            })
+            .await;
+        assert_eq!(name, format!("{copy}_organization{}", acme.id));
+        names.push(name);
+    }
+
+    assert_ne!(names[0], names[1]);
+    for (i, test) in tests.iter().enumerate() {
+        let notes = test
+            .scope(async || {
+                let acme = Organization::query().first().await.unwrap().unwrap();
+                acme.execute(|| Note::query().pluck(Note::body))
+                    .await
+                    .unwrap()
+            })
+            .await;
+        assert_eq!(notes, [format!("test {i}")]);
+    }
+}
+
+/// A test may name a database that doesn't exist, as the framework makes its copies on the
+/// server without it: an organization's database is made from the copy's connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_organization_is_made_in_a_test_whose_database_doesnt_exist() {
+    let database = common::Database::new("organization_unmade");
+    let test = common::refreshing(&database).create();
+
+    test.scope(async || {
+        let acme = organization("Acme", &user("Taylor").await).await;
+        acme.execute(|| create!(Note { body: "Made" }))
+            .await
+            .unwrap();
+        assert!(!database.has(&database.name).await);
+    })
+    .await;
+}
+
+/// Seeds an organization into each test's copy once, for every test on it.
+#[seeder]
+pub async fn initech() -> laravel::Result<()> {
+    organization("Initech", &user("Peter").await).await;
+    Ok(())
+}
+
+/// An organization's database outlives its test, whose transaction rolls the organization's row
+/// back: the next test on the copy drops it when it starts. One whose organization the copy still
+/// has, as a `seed_once` seeder's, stays for every test.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_test_on_a_copy_drops_the_organizations_databases_the_last_one_left() {
+    let database = common::Database::new("organization_leftovers");
+    let first = common::refreshing(&database).seed_once(initech).create();
+    let (copy, left, seeded) = first
+        .scope(async || {
+            let acme = organization("Acme", &user("Taylor").await).await;
+            let initech = Organization::query()
+                .filter(Organization::slug.eq("initech"))
+                .first()
+                .await
+                .unwrap()
+                .unwrap();
+            let name = |organization: &Organization| {
+                let organization = organization.clone();
+                async move {
+                    organization
+                        .execute(common::current_database)
+                        .await
+                        .unwrap()
+                }
+            };
+            (
+                common::current_database().await.unwrap(),
+                name(&acme).await,
+                name(&initech).await,
+            )
+        })
+        .await;
+    drop(first);
+
+    let second = common::refreshing(&database).seed_once(initech).create();
+    second
+        .scope(async || {
+            // This database's copies are this test's alone, so the second takes the first's...
+            assert_eq!(common::current_database().await.unwrap(), copy);
+            assert!(!database.has(&left).await, "{left}");
+            assert!(database.has(&seeded).await, "{seeded}");
+            let initech = Organization::query().first().await.unwrap().unwrap();
+            let notes = initech.execute(|| Note::query().count()).await;
+            assert_eq!(notes.unwrap(), 0);
+        })
+        .await;
+}
+
+/// One server that could open more connections than the database takes, its central pool and a
+/// pool for every organization in use at once, warns when it starts. On PostgreSQL and MySQL:
+/// SQLite has no limit.
+#[tokio::test]
+async fn a_server_that_could_run_the_database_out_of_connections_says_so_when_it_starts() {
+    if std::env::var("TEST_DATABASE_URL").is_err() {
+        return;
+    }
+    let servers = common::servers_with(2, || {
+        OrganizationServiceProvider::new().isolation(
+            DatabasePerOrganization::new()
+                .migrations(common::tenant_migrations())
+                .pool(|pool| pool.max_connections(500)),
+        )
+    })
+    .await;
+    servers
+        .on(0, async || {
+            organization("Acme", &user("Taylor").await).await
+        })
+        .await;
+    let log = common::Log::default();
+    let _logging = tracing::subscriber::set_default(log.clone());
+
+    // Server 1 starts now, with Acme there, and warns from a task of its own...
+    servers.on(1, async || ()).await;
+    let warned = async {
+        while !log
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("One server could open"))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), warned)
+        .await
+        .expect("no warning");
+    let line = log.0.lock().unwrap().join("\n");
+    assert!(line.contains("510 connections"), "{line}");
 }

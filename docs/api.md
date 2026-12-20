@@ -1,7 +1,7 @@
 # API reference
 
 Every public item of `laravel_organization`, one line each. `use laravel_organization::prelude::*;`
-imports the traits and the common types. Methods return `laravel::Result`; a failure carries an
+imports the traits, the common types and `central`. Methods return `laravel::Result`; a failure carries an
 [`Error`](#error) with its HTTP status.
 
 ## Setup
@@ -27,7 +27,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `Organization` | `#[model]`: `id, owner_id, name, slug, personal, settings, deleted_at, suspended_at, created_at, updated_at` | Created with `create!(Organization { name, owner_id })`; slug from the name, transliterated to ASCII, unique, lowercase letters, digits and dashes; route key `slug` |
 | | `.projects()`, `.invitations()` | Relation queries |
 | | `Organization::current() -> Option<Organization>` | The current organization |
-| | `.make_current()`, `Organization::forget_current()` | Set or clear it |
+| | `.make_current()`, `Organization::forget_current()` | Set or clear it, not the database: with `DatabasePerOrganization`, `execute` switches that |
 | | `.execute(\|\| work).await -> Result<T>` | Run `work`, which returns a `laravel::Result<T>`, as this organization, for `work` alone: `execute`s at once each see their own; a task `work` spawns doesn't |
 | | `.trash()`, `.restore()`, `.trashed() -> bool` | Soft deletes, purged after `ORGANIZATION_PURGE_AFTER_DAYS`; `delete()` removes for good |
 | | `.suspend()`, `.unsuspend()`, `.suspended() -> bool` | `IdentifyOrganization` refuses a suspended organization with a `403` page |
@@ -160,8 +160,8 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | `Isolation` | `connection(&Organization) -> Option<String>`, `scopes_rows() -> bool`, `check()` | How tenants are kept apart |
 | | `async create_database(&Organization)`, `async migrate(&Organization) -> usize`, `async seed(&Organization)`, `async drop_database(&Organization)` | An organization's own database, if it has one; nothing by default |
 | `SharedDatabase` | `Isolation` | One database, rows scoped by their tenant column; the default |
-| `DatabasePerOrganization` | `Isolation`: `::new()`, `.migrations(Migrations)`, `.database(\|organization\| name)` | A database for each organization, `{database}_{id}`, on the default connection's server; the framework's database stores that name no connection are pointed at the central one, their keys every organization's; queue workers register every organization's connection when they start and every minute, the `laravel-organization:connections` tick; an organization's table named as the user model's or one of the package's stops the boot |
-| | `.pool(\|pool\| pool.max_connections(n))` | Each organization's pool, from 3 connections closed after 60 seconds unused |
+| `DatabasePerOrganization` | `Isolation`: `::new()`, `.migrations(Migrations)`, `.database(\|organization\| name)` | A database for each organization, `{database}_organization{id}`, on the default connection's server, or under `refresh_database` `{copy}_organization{id}` after the test's copy, which the next test on the copy drops; the framework's database stores that name no connection are pointed at the central one, their keys every organization's; queue workers register every organization's connection when they start and every minute, with the `laravel-organization:connections` tick, not a command (a test runs it with `app.tick(..)`); an organization's table named as the user model's, one of the package's or a framework store's that the application uses stops the boot |
+| | `.pool(\|pool\| pool.max_connections(n))` | Each organization's pool, from 1 connection closed after 60 seconds unused; a server warns when it starts if its central pool and every organization's could pass the database's `max_connections` |
 | | `.seeder(tenant)` | A `#[seeder]` fn, run as the organization in a transaction on its database: after a new organization's migrations, and with `organization:migrate --seed` |
 | `central(\|\| work)` | `async fn -> output` | Run `work` on the central database, from inside an organization with its own |
 | `rls::enable(tx, table)`, `rls::disable(tx, table)` | migration helpers | Row-level security on a scoped model's table, by `laravel_organization.organization_id`; nothing on MySQL and SQLite |
@@ -172,7 +172,7 @@ imports the traits and the common types. Methods return `laravel::Result`; a fai
 | --- | --- | --- |
 | `cache()` | `-> Result<OrganizationCache>` | The current organization's cache; `NoCurrentOrganization` without one |
 | `Organization` | `.cache() -> OrganizationCache` | Its cache: keys under `organization:{id}:` in the default store |
-| `OrganizationCache` | `.store(name)`, `.key(key) -> String` | Another store; the key as stored |
+| `OrganizationCache` | `.store(name)`, `.key(key) -> String` | Another store; the key it gives the store, which adds the cache's prefix |
 | | `.get`, `.has`, `.put`, `.add`, `.remember`, `.pull`, `.forget`, `.increment`, `.lock` | The framework's `Repository` methods, with the organization in the key |
 | `storage()` | `-> Result<OrganizationStorage>` | The current organization's files |
 | `Organization` | `.storage() -> OrganizationStorage` | Its files: paths under `organizations/{id}/` on the default disk |
@@ -231,11 +231,10 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | Command | Does |
 | --- | --- |
 | `organization:create <name> --owner <email> [--slug <slug>] [--personal]` | Create an organization |
-| `organization:list [--trashed]` | List organizations with owner, member count and status |
+| `organization:list [--trashed]` | List organizations with owner, member count (the central memberships) and status |
 | `organization:purge` | Purge organizations trashed longer ago than `ORGANIZATION_PURGE_AFTER_DAYS`; scheduled daily |
 | `organization:verify-domains` | Check every custom domain's TXT record again; scheduled daily |
 | `organization:migrate [--organization <slug>] [--seed] [--parallel <n>]` | Create and migrate each organization's own database, with `DatabasePerOrganization`, and with `--seed` seed it; `n` at a time, one server at a time for each organization's database. Goes on past a failure, then exits non-zero naming each organization that failed |
-| `laravel-organization:connections` | A tick, with `DatabasePerOrganization`: on queue workers, from their start and every minute, register every organization's connection |
 
 ## Error
 
@@ -251,7 +250,7 @@ plain words. What the developer can do instead, as raising a plan's limit, is in
 | `UnscopedQuery { model, table, column, level }` | 500 | A query of a scoped table without its tenant column, or an upsert, `insert_or_ignore` or `REPLACE` of one |
 | `UnscopedInsert { model, table, column, level }` | 500 | An insert of a scoped table that ran no hooks, such as `Invoice::insert`, inside a tenant |
 | `CrossTenantWrite { model, level }` | 403 | A write to another tenant's row, or moving a row |
-| `NotInOrganizationDatabase { table }` | 500 | With `DatabasePerOrganization`, a query of an organization's table inside an organization on another database: the central one, inside `central`, or another organization's |
+| `NotInOrganizationDatabase { table }` | 500 | With `DatabasePerOrganization`, a query of an organization's table inside an organization on another database: the central one, inside `central` or after `make_current`, which doesn't switch databases, or another organization's |
 | `OrganizationNotFound(name)`, `ProjectNotFound(name)` | 404 | The request names nothing that exists, or its route names another organization than its domain, subdomain or header; or a project's create in a trashed organization |
 | `NoOrganizationNamed` | 404 | No resolver found a name; with a session, the user belongs to no organization |
 | `Unauthenticated` | 401 | A guest on an organization's route |

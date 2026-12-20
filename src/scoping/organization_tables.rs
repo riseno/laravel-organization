@@ -1,4 +1,5 @@
 use futures_util::future::BoxFuture;
+use laravel::config::{Config, cache, features, queue, session, workflow};
 use laravel::db::{Builder, QueryInfo};
 use laravel::model::Model;
 use serde::Serialize;
@@ -89,10 +90,11 @@ fn named<'a>(
 }
 
 /// What stops the application from starting: an organization table with the name of a central
-/// table the package knows, the user model's or one of its own. The guard reads a query's table,
-/// not its model, so it would refuse the central model's queries too.
-pub(crate) fn check(user_model: &str, user_table: &str) -> Result<(), String> {
-    let central = [
+/// table the package knows, the user model's, one of its own, or one of the framework's stores
+/// the application uses. The guard reads a query's table, not its model, so it would refuse the
+/// central model's or store's queries too.
+pub(crate) fn check(config: &Config, user_model: &str, user_table: &str) -> Result<(), String> {
+    let mut central: Vec<Central> = [
         (user_model, user_table),
         (Organization::META.name, Organization::META.table),
         (Membership::META.name, Membership::META.table),
@@ -100,21 +102,112 @@ pub(crate) fn check(user_model: &str, user_table: &str) -> Result<(), String> {
         (Project::META.name, Project::META.table),
         (Domain::META.name, Domain::META.table),
         (Audit::META.name, Audit::META.table),
-    ];
+    ]
+    .into_iter()
+    .map(|(model, table)| Central::model(model, table))
+    .collect();
+    central.extend(stores(config));
     collision(inventory::iter::<OrganizationTable>, &central)
+}
+
+/// A central table an organization's can't be named as: whose it is, and how to rename it.
+struct Central {
+    table: String,
+    /// The central model or store, as "the central `User`" or "the database queue".
+    owner: String,
+    /// How to rename the central one, as "`DB_QUEUE_TABLE`", for a store.
+    rename: Option<String>,
+}
+
+impl Central {
+    fn model(model: &str, table: &str) -> Self {
+        Self {
+            table: table.to_owned(),
+            owner: format!("the central `{model}`"),
+            rename: None,
+        }
+    }
+
+    fn store(owner: &str, table: &str, rename: &str) -> Self {
+        Self {
+            // A table qualified by its schema, as `queue.jobs`, is read as its name...
+            table: table.rsplit('.').next().unwrap_or(table).to_owned(),
+            owner: owner.to_owned(),
+            rename: Some(rename.to_owned()),
+        }
+    }
+}
+
+/// The tables of the framework's database stores the application uses, which stay central: the
+/// default queue connection's, failed jobs', batches', the default cache store's and its locks',
+/// sessions', feature flags' and the default workflow store's.
+fn stores(config: &Config) -> Vec<Central> {
+    let mut tables: Vec<(&str, &str, &str)> = Vec::new();
+    let queue = config.queue.connections.get(&config.queue.default);
+    if let Some(queue::ConnectionConfig::Database(queue)) = queue {
+        tables.push(("the database queue", &queue.table, "`DB_QUEUE_TABLE`"));
+    }
+    if let queue::FailedJobs::Database(failed) = &config.queue.failed {
+        let rename = "`DB_QUEUE_FAILED_TABLE`";
+        tables.push(("the failed jobs' store", &failed.table, rename));
+    }
+    let batches = &config.queue.batches;
+    for table in [&batches.table, &batches.jobs_table] {
+        let rename = "`config.queue.batches` in `with_config`";
+        tables.push(("the queue's batch store", table, rename));
+    }
+    let caches = match config.cache.stores.get(&config.cache.default) {
+        Some(cache::StoreConfig::Failover(failover)) => failover.stores.clone(),
+        _ => vec![config.cache.default.clone()],
+    };
+    for name in caches {
+        if let Some(cache::StoreConfig::Database(store)) = config.cache.stores.get(&name) {
+            tables.push(("the database cache", &store.table, "`DB_CACHE_TABLE`"));
+            let locks = "`DB_CACHE_LOCK_TABLE`";
+            tables.push(("the database cache", &store.lock_table, locks));
+        }
+    }
+    if config.session.driver == session::Driver::Database {
+        let table = &config.session.table;
+        tables.push(("the database session store", table, "`SESSION_TABLE`"));
+    }
+    if config.features.store == features::Store::Database {
+        let table = &config.features.table;
+        tables.push(("the feature flag store", table, "`DB_FEATURE_TABLE`"));
+    }
+    let workflow = config.workflow.stores.get(&config.workflow.default);
+    if let Some(workflow::StoreConfig::Database(store)) = workflow {
+        for table in [
+            &store.runs_table,
+            &store.steps_table,
+            &store.waits_table,
+            &store.resumes_table,
+            &store.attributes_table,
+        ] {
+            tables.push(("the workflow store", table, "its `tables` in `with_config`"));
+        }
+    }
+    tables
+        .into_iter()
+        .map(|(owner, table, rename)| Central::store(owner, table, rename))
+        .collect()
 }
 
 fn collision<'a>(
     tables: impl IntoIterator<Item = &'a OrganizationTable>,
-    central: &[(&str, &str)],
+    central: &[Central],
 ) -> Result<(), String> {
     for OrganizationTable { model, table, .. } in tables {
-        if let Some((central, _)) = central
+        if let Some(Central { owner, rename, .. }) = central
             .iter()
-            .find(|(_, name)| name.eq_ignore_ascii_case(table))
+            .find(|central| central.table.eq_ignore_ascii_case(table))
         {
+            let rename = rename
+                .as_ref()
+                .map(|rename| format!(", or the central one with {rename}"))
+                .unwrap_or_default();
             return Err(format!(
-                "`{model}` keeps its rows in each organization's database, in `{table}`, but the central `{central}` has a table of that name too, and the guard tells their queries apart by table, not by model, so it would refuse `{central}`'s as well. Rename one of the two: `{model}`'s with `#[model(table = \"..\")]` and a migration of each organization's database, run by `organization:migrate`."
+                "`{model}` keeps its rows in each organization's database, in `{table}`, but {owner} has a table of that name too, and the guard tells their queries apart by table, not by model, so it would refuse those of {owner} as well. Rename one of the two: `{model}`'s with `#[model(table = \"..\")]` and a migration of each organization's database, run by `organization:migrate`{rename}."
             ));
         }
     }
@@ -170,7 +263,10 @@ mod tests {
 
     #[test]
     fn a_table_named_as_a_central_one_stops_the_boot() {
-        let central = [("User", "users"), ("Project", "projects")];
+        let central = [
+            Central::model("User", "users"),
+            Central::model("Project", "projects"),
+        ];
         let users = OrganizationTable {
             model: "Member",
             table: "users",
@@ -190,5 +286,52 @@ mod tests {
             ..users
         };
         assert!(collision([&capitals], &central).is_err());
+    }
+
+    #[test]
+    fn a_table_named_as_a_store_the_application_uses_stops_the_boot() {
+        let tables = |env: &[(&str, &str)]| -> Vec<String> {
+            let config = Config::from_env(&laravel::config::Env::from_iter(env.iter().copied()));
+            stores(&config)
+                .into_iter()
+                .map(|store| store.table)
+                .collect()
+        };
+        let jobs = OrganizationTable {
+            model: "JobPosting",
+            table: "jobs",
+            export: None,
+        };
+
+        let on_redis = tables(&[("QUEUE_CONNECTION", "redis"), ("CACHE_STORE", "memory")]);
+        assert!(!on_redis.contains(&"jobs".to_owned()), "{on_redis:?}");
+        assert!(!on_redis.contains(&"cache".to_owned()), "{on_redis:?}");
+        assert!(on_redis.contains(&"failed_jobs".to_owned()), "{on_redis:?}");
+        let on_database = tables(&[
+            ("QUEUE_CONNECTION", "database"),
+            ("DB_QUEUE_TABLE", "queue.jobs"),
+            ("CACHE_STORE", "database"),
+            ("SESSION_DRIVER", "database"),
+        ]);
+        for table in ["jobs", "cache", "cache_locks", "sessions", "job_batches"] {
+            assert!(
+                on_database.contains(&table.to_owned()),
+                "{table}: {on_database:?}"
+            );
+        }
+
+        let config = Config::from_env(&laravel::config::Env::from_iter([(
+            "QUEUE_CONNECTION",
+            "database",
+        )]));
+        let refused = collision([&jobs], &stores(&config)).unwrap_err();
+        assert!(
+            refused.starts_with("`JobPosting` keeps its rows in each organization's database, in `jobs`, but the database queue has a table of that name too"),
+            "{refused}"
+        );
+        assert!(
+            refused.ends_with("or the central one with `DB_QUEUE_TABLE`."),
+            "{refused}"
+        );
     }
 }

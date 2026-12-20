@@ -23,7 +23,7 @@ use laravel::errors::Status;
 pub enum Error {
     /// Code that needs the current organization ran without one.
     #[error(
-        "No organization is current. Put `IdentifyOrganization` on the route, or run the code inside `organization.execute(..)`; read every organization's rows with `without_organization_scope()`."
+        "No organization is current. Put `IdentifyOrganization` on the route, or run the code inside `organization.execute(..)`. To read every organization's rows, use `without_organization_scope()` in a shared database, or each organization's `execute` with a database for each."
     )]
     NoCurrentOrganization,
     /// A queued job dispatched inside an organization ran in none, since its `middleware`
@@ -91,10 +91,11 @@ pub enum Error {
     },
     /// With [`DatabasePerOrganization`](crate::DatabasePerOrganization), a query of a table in
     /// each organization's database ran inside an organization on another database: the central
-    /// one, inside [`central`](crate::central), or another organization's, through a model read
-    /// there.
+    /// one, inside [`central`](crate::central) or after
+    /// [`make_current`](crate::Organization::make_current), which doesn't switch databases, or
+    /// another organization's, through a model read there.
     #[error(
-        "`{table}` is in each organization's own database, but this query runs on another one: the central database, inside `central(..)`, or another organization's, through a model read there. Query `{table}` outside `central(..)`, and read the model again in the organization the code runs in."
+        "`{table}` is in each organization's own database, but this query runs on another one: the central database, inside `central(..)` or after `make_current()`, which doesn't switch databases, or another organization's, through a model read there. Run the code inside `organization.execute(..)`, query `{table}` outside `central(..)`, and read the model again in the organization the code runs in."
     )]
     NotInOrganizationDatabase {
         /// The table, such as `members`.
@@ -394,7 +395,7 @@ pub enum Error {
     /// A request behind [`ScopeSession`](crate::ScopeSession) whose session the first request
     /// through it bound to another organization, as a session cookie copied to another
     /// organization's host is.
-    #[error("This session is for another organization. Sign in here again.")]
+    #[error("This session is for another organization. Sign out, then sign in here.")]
     #[status(403)]
     SessionOfAnotherOrganization,
 }
@@ -605,7 +606,7 @@ mod tests {
         assert!(
             elsewhere
                 .to_string()
-                .contains("Query `members` outside `central(..)`"),
+                .contains("Run the code inside `organization.execute(..)`, query `members` outside `central(..)`"),
             "{elsewhere}"
         );
 

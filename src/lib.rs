@@ -256,7 +256,7 @@ pub mod prelude {
         IdentifyOrganization, Impersonate, InOrganization, Invitation, Organization,
         OrganizationChannels, OrganizationPolicy, OrganizationRules, Project, ProjectPolicy,
         ProtectFromImpersonation, RequirePermission, RequireRole, Role, ScopeSession, Scoped,
-        Tenant, belongs_to_organization, belongs_to_project, in_organization_database,
+        Tenant, belongs_to_organization, belongs_to_project, central, in_organization_database,
         without_organization_scope,
     };
 }

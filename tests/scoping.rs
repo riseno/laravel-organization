@@ -17,7 +17,7 @@ use laravel::model::{create, model, update};
 use laravel::queue::{Queueable, job};
 use laravel::testing::prelude::*;
 use laravel_organization::prelude::*;
-use laravel_organization::{Error, OrganizationServiceProvider, central};
+use laravel_organization::{Error, OrganizationServiceProvider};
 
 struct World {
     taylor: User,
@@ -662,6 +662,38 @@ async fn an_organizations_table_isnt_read_on_the_central_database() {
     // A table named with capitals too, which the central database has...
     let read = Ledger::query().count().await.map(drop).unwrap_err();
     assert_eq!(error(&read), Error::NoCurrentOrganization);
+    // Whose message doesn't send the developer to the central database for every organization's...
+    let message = error(&read).to_string();
+    assert!(
+        message.contains("or each organization's `execute` with a database for each"),
+        "{message}"
+    );
+}
+
+/// `make_current` makes an organization current, as for its jobs and log lines, but doesn't
+/// switch the database, as stancl's `initialize` does: its tables' queries fail, with a message
+/// that names it and says to use `execute`.
+#[laravel::test(app = per_organization)]
+async fn make_current_doesnt_switch_the_database() {
+    let acme = organization("Acme", &user("Taylor").await).await;
+
+    acme.make_current();
+    let read = Employee::query().count().await.unwrap_err();
+    Organization::forget_current();
+
+    let refused = error(&read);
+    assert_eq!(
+        refused,
+        Error::NotInOrganizationDatabase { table: "employees" }
+    );
+    let message = refused.to_string();
+    assert!(
+        message.contains("after `make_current()`, which doesn't switch databases")
+            && message.contains("Run the code inside `organization.execute(..)`"),
+        "{message}"
+    );
+    let ours = acme.execute(|| Employee::query().count()).await.unwrap();
+    assert_eq!(ours, 0);
 }
 
 /// Inside an organization, its tables are on its own database alone: not on the central one,
@@ -798,6 +830,67 @@ async fn an_organization_table_named_as_the_users_stops_the_boot() {
         error.contains("`Employee` keeps its rows in each organization's database, in `employees`, but the central `Staff` has a table of that name too"),
         "{error}"
     );
+}
+
+/// An organization's table named as one of the framework's central tables that the application
+/// uses, as the database queue's `jobs`, stops it from starting, naming the variable that renames
+/// the central one; a store it doesn't use, as the database cache with the memory store, doesn't.
+#[tokio::test]
+async fn an_organization_table_named_as_a_frameworks_store_stops_the_boot() {
+    let boot = async |envs: &[(&str, &str)]| {
+        common::per_organization_with(OrganizationServiceProvider::new().isolation(isolation()))
+            .with_envs(envs.iter().copied())
+            .create()
+            .boot()
+            .await
+            .map_err(|error| error.to_string())
+    };
+
+    for (envs, store) in [
+        (
+            &[
+                ("QUEUE_CONNECTION", "database"),
+                ("DB_QUEUE_TABLE", "employees"),
+            ][..],
+            "the database queue has a table of that name too",
+        ),
+        (
+            &[("DB_QUEUE_FAILED_TABLE", "employees")],
+            "or the central one with `DB_QUEUE_FAILED_TABLE`",
+        ),
+        (
+            &[
+                ("CACHE_STORE", "database"),
+                ("DB_CACHE_LOCK_TABLE", "employees"),
+            ],
+            "or the central one with `DB_CACHE_LOCK_TABLE`",
+        ),
+        (
+            &[
+                ("SESSION_DRIVER", "database"),
+                ("SESSION_TABLE", "employees"),
+            ],
+            "or the central one with `SESSION_TABLE`",
+        ),
+        (
+            &[
+                ("FEATURE_STORE", "database"),
+                ("DB_FEATURE_TABLE", "employees"),
+            ],
+            "or the central one with `DB_FEATURE_TABLE`",
+        ),
+    ] {
+        let error = boot(envs).await.expect_err("booting should fail");
+        assert!(
+            error.contains(
+                "`Employee` keeps its rows in each organization's database, in `employees`"
+            ) && error.contains(store),
+            "{error}"
+        );
+    }
+    boot(&[("CACHE_STORE", "memory"), ("DB_CACHE_TABLE", "employees")])
+        .await
+        .unwrap();
 }
 
 static FAILED: Mutex<Vec<String>> = Mutex::new(Vec::new());

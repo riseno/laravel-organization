@@ -55,8 +55,9 @@ impl MigrateOrganizations {
             let named = format!("{} (`{}`)", organization.name, organization.slug);
             match prepared {
                 Ok(ran) => {
+                    let migrations = if ran == 1 { "migration" } else { "migrations" };
                     let seeded = if seed { ", and seeded" } else { "" };
-                    console.info(format!("Migrated {named}: {ran} migrations{seeded}."));
+                    console.info(format!("Migrated {named}: {ran} {migrations}{seeded}."));
                 }
                 Err(error) => {
                     console.error(format!("{named} failed: {error:#}"));

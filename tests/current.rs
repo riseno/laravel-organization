@@ -729,7 +729,7 @@ async fn a_scoped_session_is_its_organizations_alone(app: Application) {
             .with_cookies_from(&signed_in)
             .await
             .assert_forbidden()
-            .assert_see("This session is for another organization. Sign in here again.");
+            .assert_see("This session is for another organization. Sign out, then sign in here.");
     }
     let theirs = app
         .post("/welcome/sign-in")

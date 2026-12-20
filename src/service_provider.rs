@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -24,10 +24,11 @@ use crate::scoping::isolation;
 use crate::tenancy::plan::PlanProvider;
 use crate::user::text_column;
 use crate::{
-    Dns, Error, FakeDns, HasOrganizations, ImpersonationStarted, ImpersonationStopped, Isolation,
-    MemberRemoved, Organization, OrganizationConfig, OrganizationCreated, OrganizationTrashed,
-    OwnershipTransferred, Project, ProjectCreated, Role, RoleChanged, SharedDatabase, SystemDns,
-    Tenant, Unlimited, central, models::audit, role, scoping::scope, tenancy::auto_join,
+    DatabasePerOrganization, Dns, Error, FakeDns, HasOrganizations, ImpersonationStarted,
+    ImpersonationStopped, Isolation, MemberRemoved, Organization, OrganizationConfig,
+    OrganizationCreated, OrganizationTrashed, OwnershipTransferred, Project, ProjectCreated, Role,
+    RoleChanged, SharedDatabase, SystemDns, Tenant, Unlimited, central, models::audit, role,
+    scoping::scope, tenancy::auto_join,
 };
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -53,6 +54,8 @@ pub struct OrganizationServiceProvider<U> {
     permissions: HashMap<Role, Vec<String>>,
     plans: Arc<dyn PlanProvider>,
     isolation: Arc<dyn Isolation>,
+    /// The isolation, when it's a `DatabasePerOrganization`, whose pools the boot sizes up.
+    databases: Option<DatabasePerOrganization>,
     dns: Arc<dyn Dns>,
     rls: bool,
     users: PhantomData<fn() -> U>,
@@ -74,6 +77,7 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
             permissions: HashMap::new(),
             plans: Arc::new(Unlimited),
             isolation: Arc::new(SharedDatabase),
+            databases: None,
             dns: Arc::new(SystemDns),
             rls: false,
             users: PhantomData,
@@ -172,6 +176,8 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
     /// ```
     #[must_use]
     pub fn isolation(mut self, isolation: impl Isolation) -> Self {
+        let any: &dyn std::any::Any = &isolation;
+        self.databases = any.downcast_ref::<DatabasePerOrganization>().cloned();
         self.isolation = Arc::new(isolation);
         self
     }
@@ -251,6 +257,7 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
             dns: Arc::clone(&self.dns),
             fake_dns: Mutex::default(),
             rls: self.rls,
+            test_copy: OnceLock::new(),
         });
         // A refusal's message is the end user's; what the developer can do goes to the log...
         app.errors().render(|error: &Error, _: &Request, _| {
@@ -404,11 +411,12 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
             db::manager().listen(scope::inserted);
         } else {
             use crate::scoping::organization_tables;
-            organization_tables::check(U::META.name, U::META.table)
+            organization_tables::check(&config, U::META.name, U::META.table)
                 .map_err(|message| laravel::abort_with(500, message))?;
             let isolation = Arc::clone(&self.isolation);
             db::manager()
                 .before_executing(move |query| organization_tables::guard(query, &*isolation));
+            isolation::boot(self.databases.clone()).await?;
         }
         Ok(())
     }
@@ -479,6 +487,9 @@ pub(crate) struct Tenancy {
     pub(crate) fake_dns: Mutex<Option<FakeDns>>,
     /// Whether requests set the organization for row-level security.
     pub(crate) rls: bool,
+    /// The name of the copy of the central database that `refresh_database` gave the test, once
+    /// it's read, which organizations' databases are named after.
+    pub(crate) test_copy: OnceLock<Option<String>>,
 }
 
 impl Tenancy {

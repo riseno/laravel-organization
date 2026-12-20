@@ -5,9 +5,10 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use laravel::config::database::{ConnectionConfig, Host, Source};
 use laravel::config::{Config, cache, queue, session, workflow};
-use laravel::db::{AssertSqlSafe, Driver, Migrations};
+use laravel::db::{AssertSqlSafe, Connection, Driver, Migrations};
 use laravel::time::ToSpan;
 use laravel_database::db::migrations::Migrator;
+use laravel_database::db::migrations::refresh::RefreshDatabase;
 use laravel_database::db::seeders;
 
 use crate::scoping::lock;
@@ -136,10 +137,10 @@ impl Isolation for SharedDatabase {
     }
 }
 
-/// A database for each organization, on the default connection's server: `{database}_{id}`, or a
-/// SQLite file beside the default one. It's created and migrated with the organization, dropped
-/// when the organization is purged, and registered at runtime as the connection
-/// `organization_{id}`, which the organization's requests and
+/// A database for each organization, on the default connection's server:
+/// `{database}_organization{id}`, or a SQLite file beside the default one. It's created and
+/// migrated with the organization, dropped when the organization is purged, and registered at
+/// runtime as the connection `organization_{id}`, which the organization's requests and
 /// [`execute`](Organization::execute) run on.
 ///
 /// ```no_run
@@ -191,7 +192,8 @@ impl std::fmt::Debug for DatabasePerOrganization {
 }
 
 impl DatabasePerOrganization {
-    /// Each organization's database named `{database}_{id}`, after the default connection's.
+    /// Each organization's database named `{database}_organization{id}`, after the default
+    /// connection's, which no copy of it that `refresh_database` gives a test is named.
     ///
     /// ```
     /// let isolation = laravel_organization::DatabasePerOrganization::new();
@@ -203,7 +205,7 @@ impl DatabasePerOrganization {
             seeder: None,
             name: Arc::new(|organization| {
                 format!(
-                    "{}_{}",
+                    "{}_organization{}",
                     central_database().unwrap_or_default(),
                     organization.id
                 )
@@ -263,6 +265,10 @@ impl DatabasePerOrganization {
     /// let isolation = laravel_organization::DatabasePerOrganization::new()
     ///     .database(|organization| format!("tenant_{}", organization.id));
     /// ```
+    ///
+    /// In a test that refreshes the database, each organization's database is named after the
+    /// test's copy of the central one instead, `{copy}_organization{id}`, so tests at once never
+    /// share one, and none reaches a database outside the tests.
     #[must_use]
     pub fn database(
         mut self,
@@ -272,19 +278,21 @@ impl DatabasePerOrganization {
         self
     }
 
-    /// Sizes each organization's connection pool, on every server. Each starts with 3
-    /// connections, closed after 60 seconds unused, whatever the central pool's size, so a server
-    /// holds about 3 for each organization it served in the last minute, beside the central pool.
+    /// Sizes each organization's connection pool, on every server. Each starts with 1
+    /// connection, closed after 60 seconds unused, whatever the central pool's size, so a server
+    /// holds one for each organization it served in the last minute, beside the central pool.
     ///
     /// ```
     /// use laravel::time::ToSpan;
     ///
     /// let isolation = laravel_organization::DatabasePerOrganization::new()
-    ///     .pool(|pool| pool.max_connections(5).idle_timeout(5.minutes()));
+    ///     .pool(|pool| pool.max_connections(3).idle_timeout(5.minutes()));
     /// ```
     ///
-    /// Once many organizations are active at once, put PgBouncer in transaction mode between the
-    /// servers and PostgreSQL, or use a server with `max_connections` to match.
+    /// Keep `servers × (central pool + each organization's pool × organizations a server serves
+    /// at once)` under the database's `max_connections`, 100 by default on PostgreSQL: a server
+    /// warns when it starts if it alone could pass it. Once many organizations are active at
+    /// once, put PgBouncer in transaction mode between the servers and PostgreSQL.
     #[must_use]
     pub fn pool(
         mut self,
@@ -298,21 +306,35 @@ impl DatabasePerOrganization {
         format!("organization_{}", organization.id)
     }
 
+    /// The organization's database: [`database`](Self::database)'s name for it, or in a test
+    /// that refreshes the database, one after the test's copy.
+    fn database_name(&self, organization: &Organization) -> String {
+        match test_copy() {
+            Some(copy) => format!("{copy}_organization{}", organization.id),
+            None => (self.name)(organization),
+        }
+    }
+
     /// The organization's connection: the default connection's, on the organization's database,
     /// with a pool of its own.
     fn config(&self, organization: &Organization) -> laravel::Result<(Driver, ConnectionConfig)> {
         let central = laravel::db::manager().configuration(&central_name())?;
-        let name = (self.name)(organization);
+        let name = self.database_name(organization);
         let (driver, config) =
             tenant_config(central, &name).ok_or_else(|| laravel::Error::msg(UNSUPPORTED))?;
         Ok((driver, (self.pool)(config)))
     }
 
     /// A connection to the central database, outside any test or request transaction, for
-    /// statements such as `CREATE DATABASE` and the migrations' lock.
-    pub(crate) fn server() -> laravel::Result<laravel::db::Connection> {
+    /// statements such as `CREATE DATABASE` and the migrations' lock: in a test, to its copy,
+    /// as the database the test names may not exist.
+    pub(crate) fn server() -> laravel::Result<Connection> {
         let manager = laravel::db::manager();
-        let mut config = manager.configuration(&central_name())?;
+        let central = manager.configuration(&central_name())?;
+        let mut config = match test_copy() {
+            Some(copy) => tenant_config(central.clone(), &copy).map_or(central, |(_, copy)| copy),
+            None => central,
+        };
         config.max_connections = 1;
         manager.connect(config)
     }
@@ -350,7 +372,7 @@ impl Isolation for DatabasePerOrganization {
 
     async fn create_database(&self, organization: &Organization) -> laravel::Result<()> {
         let (driver, ConnectionConfig { source, .. }) = self.config(organization)?;
-        let name = (self.name)(organization);
+        let name = self.database_name(organization);
         match driver {
             Driver::Postgres => {
                 let server = Self::server()?;
@@ -424,36 +446,35 @@ impl Isolation for DatabasePerOrganization {
 
     async fn drop_database(&self, organization: &Organization) -> laravel::Result<()> {
         let (driver, ConnectionConfig { source, .. }) = self.config(organization)?;
-        let name = (self.name)(organization);
+        let name = self.database_name(organization);
         laravel::db::manager().remove_connection(&Self::connection_name(organization));
-        match driver {
-            Driver::Postgres => {
-                let server = Self::server()?;
-                let sql = format!(
-                    "drop database if exists {} with (force)",
-                    quote_postgres(&name)
-                );
-                server.query(AssertSqlSafe(sql)).statement().await?;
-                server.close().await;
-            }
-            Driver::MySql | Driver::MariaDb => {
-                let server = Self::server()?;
-                let sql = format!("drop database if exists `{}`", name.replace('`', "``"));
-                server.query(AssertSqlSafe(sql)).statement().await?;
-                server.close().await;
-            }
-            Driver::Sqlite => {
-                if let Some(file) = sqlite_file(&source) {
-                    for file in [lock::lock_file(&file), file] {
-                        if file.exists() {
-                            std::fs::remove_file(file)?;
-                        }
+        if driver == Driver::Sqlite {
+            if let Some(file) = sqlite_file(&source) {
+                for file in [lock::lock_file(&file), file] {
+                    if file.exists() {
+                        std::fs::remove_file(file)?;
                     }
                 }
             }
+            return Ok(());
         }
-        Ok(())
+        let server = Self::server()?;
+        let dropped = drop_named(&server, &name).await;
+        server.close().await;
+        dropped
     }
+}
+
+/// Drops the PostgreSQL or MySQL database `name` from `server`.
+async fn drop_named(server: &Connection, name: &str) -> laravel::Result<()> {
+    let sql = match server.driver() {
+        Driver::Postgres => format!(
+            "drop database if exists {} with (force)",
+            quote_postgres(name)
+        ),
+        _ => format!("drop database if exists `{}`", name.replace('`', "``")),
+    };
+    server.query(AssertSqlSafe(sql)).statement().await.map(drop)
 }
 
 /// Makes the organization's database if it's missing, runs its pending migrations and, with
@@ -465,6 +486,8 @@ pub(crate) async fn prepare(
     organization: &Organization,
     seed: bool,
 ) -> laravel::Result<usize> {
+    // A `seed_once` seeder's organizations are made before the provider boots...
+    find_test_copy().await?;
     let work = Box::pin(async {
         isolation.create_database(organization).await?;
         let ran = isolation.migrate(organization).await?;
@@ -487,6 +510,147 @@ pub(crate) async fn register_connections() -> laravel::Result<()> {
         isolation.connection(&organization);
     }
     Ok(())
+}
+
+/// What a database for each organization needs when the application boots: in a test that
+/// refreshes the database, its copy's name, and the databases earlier tests on the copy left
+/// dropped; elsewhere, in the background, a warning when one server could run the database out
+/// of connections.
+pub(crate) async fn boot(databases: Option<DatabasePerOrganization>) -> laravel::Result<()> {
+    match (find_test_copy().await?, databases) {
+        (Some(copy), _) => drop_leftovers(&copy).await,
+        (None, Some(databases)) => {
+            laravel::task::spawn(async move {
+                if let Ok(Some(warning)) = pools_warning(&databases).await {
+                    tracing::warn!(target: "laravel_organization", "{warning}");
+                }
+            });
+            Ok(())
+        }
+        (None, None) => Ok(()),
+    }
+}
+
+/// The name of the copy of the central database that `refresh_database` gave the test, read
+/// once, or `None` outside such a test, or with SQLite in memory, which has no copy.
+async fn find_test_copy() -> laravel::Result<Option<String>> {
+    let tenancy = service_provider::tenancy().await?;
+    if let Some(copy) = tenancy.test_copy.get() {
+        return Ok(copy.clone());
+    }
+    let copy = match laravel::resolve::<RefreshDatabase>().await {
+        Ok(_) => copy_name().await?,
+        Err(_) => None,
+    };
+    Ok(tenancy.test_copy.get_or_init(|| copy).clone())
+}
+
+/// The name of the database the central connection is on, a SQLite file's stem.
+async fn copy_name() -> laravel::Result<Option<String>> {
+    let central = laravel::db::connection(&central_name())?;
+    let name: Option<String> = match central.driver() {
+        Driver::Postgres => central.query("select current_database()").scalar().await?,
+        Driver::MySql | Driver::MariaDb => central.query("select database()").scalar().await?,
+        Driver::Sqlite => {
+            let main = "select file from pragma_database_list where name = 'main'";
+            let file: Option<String> = central.query(main).scalar().await?;
+            file.as_deref()
+                .and_then(|file| Path::new(file).file_stem())
+                .map(|stem| stem.to_string_lossy().into_owned())
+        }
+    };
+    Ok(name.filter(|name| !name.is_empty()))
+}
+
+/// The test's copy that [`find_test_copy`] found.
+fn test_copy() -> Option<String> {
+    let tenancy =
+        laravel_core::container::built::<service_provider::Tenancy>("DatabasePerOrganization");
+    tenancy.test_copy.get().cloned().flatten()
+}
+
+/// Drops the organizations' databases that earlier tests on the copy left,
+/// `{copy}_organization{id}`: their organizations' rows rolled back with them, but their
+/// databases, made and migrated outside the test's transaction, stayed. One whose organization
+/// the copy has, as a `seed_once` seeder's, stays.
+async fn drop_leftovers(copy: &str) -> laravel::Result<()> {
+    let kept: BTreeSet<i64> = Organization::query()
+        .pluck(Organization::id)
+        .await?
+        .into_iter()
+        .collect();
+    let prefix = format!("{copy}_organization");
+    let left = |name: &str| {
+        name.strip_prefix(&prefix)
+            .and_then(|id| id.parse().ok())
+            .is_some_and(|id| !kept.contains(&id))
+    };
+    let central = laravel::db::manager().configuration(&central_name())?;
+    if let Some(file) = sqlite_file(&central.source) {
+        // Each one's file, its lock, and its `-wal` and `-shm`, beside the central one...
+        let directory = file.parent().unwrap_or(Path::new("."));
+        for entry in std::fs::read_dir(directory)?.flatten() {
+            let file = entry.file_name();
+            let file = file.to_string_lossy();
+            if file
+                .split_once(".sqlite")
+                .is_some_and(|(name, _)| left(name))
+            {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        return Ok(());
+    }
+    let server = DatabasePerOrganization::server()?;
+    let list = match server.driver() {
+        Driver::Postgres => "select datname::text as name from pg_database where datname like $1",
+        _ => "select schema_name as name from information_schema.schemata where schema_name like ?",
+    };
+    let dropped = async {
+        let rows = server
+            .query(list)
+            .bind(format!("{prefix}%"))
+            .select()
+            .await?;
+        for row in rows.iter() {
+            let name: String = row.try_get("name")?;
+            if left(&name) {
+                drop_named(&server, &name).await?;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    server.close().await;
+    dropped
+}
+
+/// What one server could open, its central pool and a pool for every organization, all in use
+/// at once, when it's more than the database takes, on PostgreSQL and MySQL.
+async fn pools_warning(databases: &DatabasePerOrganization) -> laravel::Result<Option<String>> {
+    let central = laravel::db::connection(&central_name())?;
+    let limit: Option<i64> = match central.driver() {
+        Driver::Postgres => {
+            let sql = "select current_setting('max_connections')::bigint";
+            central.query(sql).scalar().await?
+        }
+        Driver::MySql | Driver::MariaDb => {
+            let sql = "select cast(@@max_connections as signed)";
+            central.query(sql).scalar().await?
+        }
+        Driver::Sqlite => return Ok(None),
+    };
+    let active = || Organization::query().filter(Organization::deleted_at.is_null());
+    let (Some(limit), Some(first)) = (limit, active().first().await?) else {
+        return Ok(None);
+    };
+    let organizations = active().count().await?;
+    let each = u64::from(databases.config(&first)?.1.max_connections);
+    let own = u64::from(central.configuration().max_connections);
+    let most = own + each * organizations;
+    Ok((most > limit.unsigned_abs()).then(|| format!(
+        "One server could open {most} connections to the database, {own} for the central pool and {each} for each of the {organizations} organizations', and the database takes {limit}. Keep servers × (the central pool + each organization's pool × the organizations a server serves at once) under its `max_connections`: smaller pools with `DatabasePerOrganization::pool(..)` and `DB_MAX_CONNECTIONS`, or PgBouncer in transaction mode in front of PostgreSQL."
+    )))
 }
 
 /// A database's name, quoted for PostgreSQL.
@@ -554,7 +718,7 @@ fn central_database() -> Option<String> {
 }
 
 /// The connection to the database `name` beside the central one: its URL's, its readers' and
-/// writer's, with a pool of 3 connections closed after a minute unused. A reader or writer given
+/// writer's, with a pool of 1 connection closed after a minute unused. A reader or writer given
 /// by host keeps the URL's database already; one given by URL names the central database, so it's
 /// swapped too, else the organization's reads or writes would go there.
 fn tenant_config(central: ConnectionConfig, name: &str) -> Option<(Driver, ConnectionConfig)> {
@@ -562,7 +726,7 @@ fn tenant_config(central: ConnectionConfig, name: &str) -> Option<(Driver, Conne
         return None;
     };
     let (driver, url) = tenant_url(url, name)?;
-    let mut config = central.max_connections(3).idle_timeout(60.seconds());
+    let mut config = central.max_connections(1).idle_timeout(60.seconds());
     config.source = Source::Url(url);
     for endpoint in config.read.iter_mut().chain(config.write.iter_mut()) {
         for host in &mut endpoint.hosts {
@@ -700,7 +864,7 @@ mod tests {
 
         assert_eq!(driver, Driver::Postgres);
         assert!(matches!(&tenant.source, Source::Url(url) if url == "postgres://app@db/acme_7"));
-        assert_eq!(tenant.max_connections, 3);
+        assert_eq!(tenant.max_connections, 1);
         assert_eq!(tenant.idle_timeout, Some(60.seconds().into()));
         let hosts = |endpoint: Option<Endpoint>| -> Vec<String> {
             endpoint
