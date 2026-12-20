@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-For 0.3.0, for `laravel-rust` 0.3.0: a database for each organization, ready for production, on several servers, as stancl/tenancy's multi-database mode is used. Some behavior changed for applications with `DatabasePerOrganization`, and one type changed shape for every application: read Upgrading, below, before you update. An application with the default shared database that names `IdentifyOrganization` only as a value sees no change. No migrations.
+For 0.3.0, for `laravel-rust` 0.4.0: a database for each organization, ready for production, on several servers, as stancl/tenancy's multi-database mode is used. Some behavior changed for applications with `DatabasePerOrganization`, and one type changed shape for every application: read Upgrading, below, before you update. An application with the default shared database that names `IdentifyOrganization` only as a value sees no change. No migrations.
 
 - `DatabasePerOrganization::new().pool(|pool| ..)` sizes each organization's connection pool, which starts at 3 connections closed after 60 seconds unused.
 - A reader or writer of the central connection given by URL, as `DB_WRITE_URL` or a URL in `DB_READ_HOSTS`, is pointed at each organization's database too, where an organization's writes or reads through it went to the central database.
@@ -23,6 +23,7 @@ For 0.3.0, for `laravel-rust` 0.3.0: a database for each organization, ready for
 
 For every application:
 
+- **Move to `laravel-rust` 0.4.0**, which this release requires, with the v0.4.0 section of its upgrade guide; laravel-organization 0.2 stays on 0.3. A `RequestGuard` of your own, as the README's for members, takes `request: &mut Request`. Nothing of this package's own API changed for it.
 - **`IdentifyOrganization` is a struct with private fields**, and a constant of the same name, as `InOrganization` became in 0.2, so `IdentifyOrganization` as a value, in `route.middleware((Authenticate, IdentifyOrganization))`, works as before. Code that names it as a unit struct's pattern or literal, as `IdentifyOrganization {}`, uses the constant, `IdentifyOrganization`, instead. A rustdoc link to it says `struct@IdentifyOrganization`, as the constant makes the bare name ambiguous.
 - **An `Isolation` of your own** gains `seed`, which does nothing unless you write it; one that wraps `DatabasePerOrganization` delegates `seed` to it, or the wrapper's organizations aren't seeded.
 

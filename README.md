@@ -8,11 +8,11 @@ Every SaaS needs the same account layer: organizations with projects, members wi
 
 ## Installation
 
-Requires Rust 1.99 or newer and `laravel-rust` 0.3.0, on SQLite, PostgreSQL or MySQL.
+Requires Rust 1.99 or newer and `laravel-rust` 0.4.0, on SQLite, PostgreSQL or MySQL. For `laravel-rust` 0.3, use laravel-organization 0.2.
 
 ```toml
 [dependencies]
-laravel-organization = "0.2"
+laravel-organization = "0.3"
 ```
 
 Then register the provider and run `migrate`: see [Setup](#setup).
@@ -620,7 +620,7 @@ pub struct Members;
 impl RequestGuard for Members {
     type User = Member;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<Member>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<Member>> {
         match request.session()?.get::<i64>("member_id") {
             Some(id) => Member::find(id).await,
             None => Ok(None),
@@ -1003,7 +1003,7 @@ curl -b taylor -X POST localhost:8000/invite-links                        # a li
 
 ## Limits
 
-What a package can't do on Laravel Rust 0.3.0, in short. Each one, the tests that pin it down, and the upstream hook that would lift it are in [`docs/scoping.md`](docs/scoping.md):
+What a package can't do on Laravel Rust 0.4.0, in short. Each one, the tests that pin it down, and the upstream hook that would lift it are in [`docs/scoping.md`](docs/scoping.md):
 
 - **Model reads aren't scoped automatically:** `Invoice::all()`, `find`, `refresh` and plain route binding fail with `UnscopedQuery`. Use `scoped()`, `tenant_scope()` and `Scoped<M>`.
 - **A queued job runs in its organization only with `InOrganization`** in its `middleware`, since a package can't act when a job starts; and it can't carry a scoped model, which the worker reloads by key alone: carry its key and read it with `scoped()`.

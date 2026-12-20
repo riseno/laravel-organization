@@ -231,10 +231,8 @@ fn three_projects() -> OrganizationServiceProvider<common::User> {
 /// Ten servers create a project each at once in an organization whose plan allows three, one of
 /// which it has from before the plan had a limit, so it has no place in the plan: two are made,
 /// and every create that lost the race for a place fails with `PlanLimitReached`, never at the
-/// database. On PostgreSQL and MySQL all but two create inside a transaction, as a request with
-/// row-level security does, which losing the race doesn't end. SQLite's transactions take their
-/// lock at their first write, so one that read first fails once another server wrote: there,
-/// none does.
+/// database. All but two create inside a transaction, as a request with row-level security does,
+/// which losing the race doesn't end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn servers_creating_projects_at_once_keep_to_the_plan() {
     let servers = common::servers_with(10, three_projects).await;
@@ -250,7 +248,6 @@ async fn servers_creating_projects_at_once_keep_to_the_plan() {
         .await;
     warm_up(&servers, &acme).await;
 
-    let sqlite = common::database_url().starts_with("sqlite:");
     let creates: Vec<_> = (0..servers.apps.len())
         .map(|server| {
             let app = servers.apps[server].clone();
@@ -259,7 +256,7 @@ async fn servers_creating_projects_at_once_keep_to_the_plan() {
                 app.scope(async || {
                     let name = format!("Project {server}");
                     let create = async || create!(acme.projects() { name: name }).await;
-                    let created = if server > 1 && !sqlite {
+                    let created = if server > 1 {
                         laravel::db::transaction(async |_| create().await).await
                     } else {
                         create().await

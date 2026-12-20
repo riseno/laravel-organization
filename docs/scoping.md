@@ -133,7 +133,7 @@ that puts the outer organization back when it ends.
 
 ## Upstream hooks
 
-What a package can't do on Laravel Rust 0.3.0, and the hook in `laravel-rust-database` that would
+What a package can't do on Laravel Rust 0.4.0, and the hook in `laravel-rust-database` that would
 let it:
 
 - **Scoping every model query.** Have `model::__query::<M>()`, which every model query starts from

@@ -542,7 +542,8 @@ async fn a_transfer_racing_the_removal_of_its_heir_fails_and_keeps_the_owner() {
 
 /// Runs `late` on server 0, holding its first statement that `holds` matches, lowercased, until
 /// `early` has run on server 1: so the other server's write lands between `late`'s check and its
-/// own.
+/// own. A transaction's start is matched as `begin`: SQLite's, `BEGIN IMMEDIATE`, takes the
+/// database's write lock, so a write held inside one keeps the other server from writing at all.
 async fn between<T: Send + 'static, U>(
     servers: &common::Servers,
     holds: fn(&str) -> bool,
@@ -561,13 +562,23 @@ async fn between<T: Send + 'static, U>(
     let late = servers
         .on(0, async || {
             let held = std::sync::Mutex::new(Some((reached, late_may_go_on)));
-            laravel::db::manager().before_executing(move |query| {
-                if holds(&query.sql.to_lowercase())
+            let hold = std::sync::Arc::new(move |sql: &str| {
+                if holds(sql)
                     && let Some((reached, go_on)) = held.lock().unwrap().take()
                 {
                     reached.send(()).unwrap();
                     go_on.recv().unwrap();
                 }
+            });
+            let at_begin = hold.clone();
+            laravel::db::manager().before_starting_transaction(move |_, level| {
+                if level == 0 {
+                    at_begin("begin");
+                }
+                Ok(())
+            });
+            laravel::db::manager().before_executing(move |query| {
+                hold(&query.sql.to_lowercase());
                 Ok(())
             });
             late().await
@@ -662,9 +673,10 @@ async fn servers_adding_the_same_domain_at_once_both_get_it() {
         let acme = acme.clone();
         async move { acme.domains().add("app.acme.com").await }
     };
+    // Held before its insert's transaction, after its check...
     let (theirs, ours) = between(
         &servers,
-        |sql| sql.starts_with("insert into") && sql.contains("organization_domains"),
+        |sql| sql == "begin",
         theirs,
         async || acme.domains().add("app.acme.com").await,
     )

@@ -766,7 +766,7 @@ pub struct Members;
 impl RequestGuard for Members {
     type User = Member;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<Member>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<Member>> {
         match request.session()?.get::<i64>("member_id") {
             Some(id) => Member::find(id).await,
             None => Ok(None),

@@ -24,13 +24,13 @@ database = ["laravel/database"]
 inertia = ["laravel/inertia"]
 
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false }
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false }
 # `organization:migrate` runs an organization's migrations on its connection, which only the
 # database crate's `Migrator` does.
-laravel-database = { package = "laravel-rust-database", version = "=0.3.0", default-features = false }
+laravel-database = { package = "laravel-rust-database", version = "=0.4.0", default-features = false }
 # The current organization and project stay in the context's own memory (`Context::local`, which
 # the `laravel` crate keeps to its own crates), so a queued job's payload carries their keys alone.
-laravel-core = { package = "laravel-rust-core", version = "=0.3.0", default-features = false }
+laravel-core = { package = "laravel-rust-core", version = "=0.4.0", default-features = false }
 laravel-organization-macros = { path = "macros", version = "=0.2.2" }
 # `PlanProvider` and `Isolation` are trait objects, which `async fn` in traits can't be yet.
 async-trait = "0.1"
@@ -56,7 +56,7 @@ tokio = { version = "1", default-features = false, features = ["rt"] }
 tracing = "0.1"
 
 [dev-dependencies]
-laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite", "minijinja"] }
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-sqlite", "minijinja"] }
 tokio = { version = "1", features = ["macros", "rt"] }
 
 # Sign-up, organizations, an invitation link and a scoped model, which the README's "Trying it

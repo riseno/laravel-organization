@@ -272,9 +272,8 @@ impl Project {
             let row = || {
                 Self::query().filter(Self::organization_id.eq(organization_id) & Self::id.eq(id))
             };
-            // Its first write locks the row, since SQLite takes its lock only for a write, and a
-            // transaction that read first fails once another server wrote. The `updating` hook
-            // claims the place...
+            // Its first write locks the row, so a restore of it at once on another server waits
+            // for this one. The `updating` hook claims the place...
             central(|| {
                 laravel::db::transaction(async |_| {
                     update!(row() { updated_at: laravel::now() }).await?;

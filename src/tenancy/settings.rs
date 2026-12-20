@@ -201,7 +201,7 @@ impl SettingsMut<'_> {
 
     /// Reads the row again in a transaction, after a write that locks it, applies `change` to its
     /// settings, saves them if `change` changed them, and puts the row in the model. The write
-    /// comes first, since SQLite takes its lock only for a write.
+    /// comes first, so the read waits for another server's change to the row.
     async fn change(self, change: impl FnOnce(&mut Value) -> bool) -> laravel::Result<()> {
         match self.0 {
             Owner::Organization(organization) => {
