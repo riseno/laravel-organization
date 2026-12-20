@@ -368,6 +368,8 @@ async fn claim(
     now: &ZonedDateTime,
     stale: &ZonedDateTime,
 ) -> laravel::Result<bool> {
+    // Two keys and a timestamp, none of them NULL or a string, so `insert_or_ignore` skips only a
+    // duplicate on every driver.
     let claim = values! { organization_id: organization, slot: place, claimed_at: now };
     if central(|| db::table(SLOTS).insert_or_ignore(claim)).await? == 1 {
         return Ok(true);

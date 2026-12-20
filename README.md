@@ -8,7 +8,7 @@ Every SaaS needs the same account layer: organizations with projects, members wi
 
 ## Installation
 
-Requires Rust 1.99 or newer and `laravel-rust` 0.4.0, on SQLite, PostgreSQL or MySQL. For `laravel-rust` 0.3, use laravel-organization 0.2.
+Requires Rust 1.99 or newer and `laravel-rust` 0.4.0, on SQLite, PostgreSQL or MySQL. For `laravel-rust` 0.3, use laravel-organization 0.2.x.
 
 ```toml
 [dependencies]

@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+Released on 2026-12-20, for `laravel-rust` 0.4.0.
 
 For 0.3.0, for `laravel-rust` 0.4.0: a database for each organization, ready for production, on several servers, as stancl/tenancy's multi-database mode is used. Some behavior changed for applications with `DatabasePerOrganization`, and one type changed shape for every application: read Upgrading, below, before you update. An application with the default shared database that names `IdentifyOrganization` only as a value sees no change. No migrations.
 
