@@ -546,12 +546,20 @@ async fn a_failing_seeder_rolls_back(app: Application) {
 
 static SEEDING: AtomicUsize = AtomicUsize::new(0);
 static MOST_AT_ONCE: AtomicUsize = AtomicUsize::new(0);
+static WAIT_FOR: AtomicUsize = AtomicUsize::new(1);
 
-/// Takes a tenth of a second, counting how many run at once.
+/// Takes a tenth of a second, counting how many run at once, after waiting up to five seconds
+/// until `WAIT_FOR` have run at once, so a slow runner that starts them apart still overlaps them.
 #[seeder]
 pub async fn slow() -> laravel::Result<()> {
     let now = SEEDING.fetch_add(1, Ordering::SeqCst) + 1;
     MOST_AT_ONCE.fetch_max(now, Ordering::SeqCst);
+    for _ in 0..50 {
+        if MOST_AT_ONCE.load(Ordering::SeqCst) >= WAIT_FOR.load(Ordering::SeqCst) {
+            break;
+        }
+        laravel::task::sleep(std::time::Duration::from_millis(100)).await;
+    }
     laravel::task::sleep(std::time::Duration::from_millis(100)).await;
     SEEDING.fetch_sub(1, Ordering::SeqCst);
     Ok(())
@@ -572,6 +580,7 @@ async fn organization_migrate_takes_organizations_n_at_a_time(app: Application) 
     }
 
     MOST_AT_ONCE.store(0, Ordering::SeqCst);
+    WAIT_FOR.store(3, Ordering::SeqCst);
     app.command("organization:migrate --seed --parallel 3")
         .await
         .assert_successful()
@@ -579,6 +588,7 @@ async fn organization_migrate_takes_organizations_n_at_a_time(app: Application) 
     assert_eq!(MOST_AT_ONCE.load(Ordering::SeqCst), 3);
 
     MOST_AT_ONCE.store(0, Ordering::SeqCst);
+    WAIT_FOR.store(1, Ordering::SeqCst);
     app.command("organization:migrate --seed")
         .await
         .assert_successful();
