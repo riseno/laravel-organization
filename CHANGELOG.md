@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.3
+
+Released on 2026-12-21, for `laravel-rust` 0.4.0.
 
 No migrations, and the plaintext export works as before.
 
