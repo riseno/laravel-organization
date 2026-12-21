@@ -12,7 +12,7 @@ use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use laravel_organization::prelude::*;
 use laravel_organization::{
-    Error, OrganizationExported, OrganizationPurged, OrganizationServiceProvider,
+    Error, ExportFile, OrganizationExported, OrganizationPurged, OrganizationServiceProvider,
     OrganizationSuspended, OrganizationUnsuspended,
 };
 
@@ -462,6 +462,258 @@ async fn an_export_with_files_decrypts_the_encrypted_ones() {
     assert!(
         failed.contains("`photos/7.jpg` doesn't decrypt"),
         "{failed}"
+    );
+}
+
+/// The export's download, in a request of `organization`'s by `user`, from the cache, where an
+/// application might keep the `ExportFile` until it's downloaded.
+async fn downloaded(
+    app: &Application,
+    user: &common::User,
+    organization: &str,
+    file: &ExportFile,
+) -> laravel::testing::TestResponse {
+    laravel::cache::put("export", file, 10.minutes())
+        .await
+        .unwrap();
+    app.get("/exports/download")
+        .header("x-organization", organization)
+        .acting_as(user)
+        .await
+}
+
+/// An encrypted export, its zip or its JSON, is written encrypted with the organization's key, so
+/// none of it is on the disk in the clear, and downloads decrypted, named for the organization, as
+/// `storage().encrypted()` reads it too; it has no URL, which would download what its owner can't
+/// open. A plain export downloads as it's stored.
+#[laravel::test(app = common::create)]
+async fn an_encrypted_export_is_written_encrypted_and_downloads_decrypted(app: Application) {
+    let local = storage::fake("local").unwrap();
+    let World { taylor, acme, .. } = world().await;
+    acme.storage()
+        .encrypted()
+        .put("letters/1.pdf", "%PDF-1.7 Dear parents")
+        .await
+        .unwrap();
+    acme.storage().put("plain.txt", "As stored").await.unwrap();
+    let download = async |file: &ExportFile| downloaded(&app, &taylor, "acme", file).await;
+
+    let zip = acme.export().with_files().encrypted().await.unwrap();
+
+    assert!(
+        zip.path
+            .starts_with(&format!("organizations/{}/exports/", acme.id))
+            && zip.path.ends_with(".zip"),
+        "{zip:?}"
+    );
+    let stored = local.get(&zip.path).await.unwrap();
+    assert!(stored.starts_with(b"LOFILE\x01"));
+    for plaintext in [
+        "Dear parents",
+        "As stored",
+        "export.json",
+        "\"slug\": \"acme\"",
+    ] {
+        let found = stored
+            .windows(plaintext.len())
+            .any(|bytes| bytes == plaintext.as_bytes());
+        assert!(!found, "{plaintext} is on the disk");
+    }
+    let downloaded = download(&zip).await;
+    downloaded.assert_ok().assert_download("acme.zip");
+    let entries = unzipped(downloaded.bytes());
+    let mut names: Vec<_> = entries.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["export.json", "files/letters/1.pdf", "files/plain.txt"]
+    );
+    let entry = |name: &str| hex::decode(entries[name].as_str().unwrap()).unwrap();
+    assert_eq!(entry("files/letters/1.pdf"), b"%PDF-1.7 Dear parents");
+    assert_eq!(entry("files/plain.txt"), b"As stored");
+    let json: serde_json::Value = serde_json::from_slice(&entry("export.json")).unwrap();
+    assert_eq!(json["organization"]["id"], acme.id);
+    let relative = zip.path.strip_prefix(&acme.storage().path("")).unwrap();
+    let read = acme.storage().encrypted().get(relative).await.unwrap();
+    assert_eq!(read, downloaded.bytes());
+    let refused = zip.temporary_url(24.hours()).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("`file.download().await`"),
+        "{refused}"
+    );
+
+    // ...its JSON, at a path outside the organization's files too...
+    for json in [
+        acme.export().encrypted().await.unwrap(),
+        acme.export()
+            .encrypted()
+            .store("backups/acme.json")
+            .await
+            .unwrap(),
+    ] {
+        assert!(local.get(&json.path).await.unwrap().starts_with(b"LOFILE"));
+        let downloaded = download(&json).await;
+        downloaded.assert_ok().assert_download("acme.json");
+        assert_eq!(downloaded.json()["organization"]["id"], acme.id);
+    }
+
+    // ...and a plain export as it's stored.
+    let plain = acme.export().with_files().await.unwrap();
+    let downloaded = download(&plain).await;
+    downloaded.assert_ok().assert_download("acme.zip");
+    assert_eq!(downloaded.bytes(), &local.get(&plain.path).await.unwrap());
+}
+
+/// An encrypted export changed by a byte or cut short doesn't download: changed in its header or
+/// its first chunk, or not encrypted at all, it fails before the response starts; further on, the
+/// response ends early, short of the zip's end, so the browser marks the download as failed.
+#[laravel::test(app = common::create)]
+async fn an_encrypted_export_changed_or_cut_short_doesnt_download(app: Application) {
+    let local = storage::fake("local").unwrap();
+    let World { taylor, acme, .. } = world().await;
+    let photo: Vec<u8> = (0..300_000_u32).map(|i| (i % 251) as u8).collect();
+    acme.storage().put("photo.jpg", photo).await.unwrap();
+    let zip = acme.export().with_files().encrypted().await.unwrap();
+    let sealed = local.get(&zip.path).await.unwrap().to_vec();
+    let chunks = (sealed.len() - 39).div_ceil(65_552);
+    assert!(chunks >= 5, "{chunks}");
+    let flipped = |position: usize| {
+        let mut changed = sealed.clone();
+        changed[position] ^= 0x01;
+        changed
+    };
+    let plain = acme.export().with_files().await.unwrap();
+    let plain = local.get(&plain.path).await.unwrap().to_vec();
+    let download = async || downloaded(&app, &taylor, "acme", &zip).await;
+
+    // The header is 39 bytes, and each chunk 64 KiB and its 16-byte tag...
+    for (what, changed) in [
+        ("its version", flipped(6)),
+        ("its salt", flipped(20)),
+        ("its first chunk", flipped(39 + 100)),
+        ("its first chunk's tag", flipped(39 + 65_536 + 15)),
+        ("the header alone", sealed[..39].to_vec()),
+        ("not encrypted", plain.clone()),
+    ] {
+        local.put(&zip.path, changed).await.unwrap();
+        let failed = zip.download().await.map(drop).unwrap_err().to_string();
+        assert!(failed.contains("doesn't decrypt"), "{what}: {failed}");
+        download().await.assert_status(500);
+    }
+    for (what, changed) in [
+        ("its third chunk", flipped(39 + 2 * 65_552 + 7)),
+        ("its last byte", flipped(sealed.len() - 1)),
+        ("a byte short", sealed[..sealed.len() - 1].to_vec()),
+        (
+            "its last chunk left out",
+            sealed[..39 + (chunks - 1) * 65_552].to_vec(),
+        ),
+    ] {
+        local.put(&zip.path, changed).await.unwrap();
+        let downloaded = download().await;
+        downloaded.assert_ok().assert_body_failed();
+        assert!(downloaded.bytes().len() < plain.len(), "{what}");
+    }
+}
+
+/// An encrypted export decrypts only as its organization's, at the path it was written to: kept
+/// as another organization's, copied to another's directory or to another path, it fails, and in
+/// a request of another organization's, it isn't sent.
+#[laravel::test(app = common::create)]
+async fn an_encrypted_export_downloads_only_as_its_organizations(app: Application) {
+    let local = storage::fake("local").unwrap();
+    let World {
+        taylor,
+        acme,
+        globex,
+    } = world().await;
+    let zip = acme.export().with_files().encrypted().await.unwrap();
+    let stored = local.get(&zip.path).await.unwrap();
+
+    downloaded(&app, &taylor, "globex", &zip)
+        .await
+        .assert_forbidden();
+
+    let globexs = zip
+        .path
+        .replacen(&acme.storage().path(""), &globex.storage().path(""), 1);
+    let elsewhere = acme.storage().path("exports/elsewhere.zip");
+    for (path, organization) in [
+        (globexs, globex.id),
+        (zip.path.clone(), globex.id),
+        (elsewhere.clone(), acme.id),
+        (format!("backups/{}", zip.path), acme.id),
+    ] {
+        local.put(&path, stored.clone()).await.unwrap();
+        let mut file = serde_json::to_value(&zip).unwrap();
+        file["path"] = json!(path);
+        file["organization"] = json!(organization);
+        let file: ExportFile = serde_json::from_value(file).unwrap();
+        let failed = file.download().await.map(drop).unwrap_err().to_string();
+        assert!(
+            failed.contains("doesn't decrypt"),
+            "{path} {organization}: {failed}"
+        );
+    }
+    let failed = acme
+        .storage()
+        .encrypted()
+        .get("exports/elsewhere.zip")
+        .await
+        .unwrap_err();
+    assert!(failed.to_string().contains("doesn't decrypt"), "{failed}");
+    // ...and one written outside the organization's files decrypts only there.
+    let json = acme.export().encrypted().store("acme.json").await.unwrap();
+    let copy = acme.storage().path("acme.json");
+    local
+        .put(&copy, local.get(&json.path).await.unwrap())
+        .await
+        .unwrap();
+    let failed = acme
+        .storage()
+        .encrypted()
+        .get("acme.json")
+        .await
+        .unwrap_err();
+    assert!(failed.to_string().contains("doesn't decrypt"), "{failed}");
+    assert!(json.download().await.is_ok());
+}
+
+/// A large encrypted export is written and downloaded a chunk at a time: the download's body comes
+/// in chunks of 64 KiB at most, each decrypted as it's sent, and adds up to the whole zip.
+#[laravel::test(app = common::create)]
+async fn a_large_encrypted_export_downloads_a_chunk_at_a_time() {
+    use laravel::http::IntoResponse;
+    use laravel::stream::StreamExt;
+
+    let local = storage::fake("local").unwrap();
+    let World { acme, .. } = world().await;
+    let video: Vec<u8> = (0..20_000_000_u32).map(|i| (i % 251) as u8).collect();
+    acme.storage()
+        .encrypted()
+        .put("video.mp4", video.clone())
+        .await
+        .unwrap();
+
+    let zip = acme.export().with_files().encrypted().await.unwrap();
+
+    let response = zip.download().await.unwrap().into_response();
+    assert_eq!(response.status(), 200);
+    let mut body = response.into_http().into_body().into_data_stream();
+    let (mut chunks, mut downloaded) = (0, Vec::new());
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.unwrap();
+        assert!(chunk.len() <= 64 * 1024, "a chunk of {}", chunk.len());
+        chunks += 1;
+        downloaded.extend_from_slice(&chunk);
+    }
+    assert_eq!(chunks, downloaded.len().div_ceil(64 * 1024));
+    let stored = usize::try_from(local.size(&zip.path).await.unwrap()).unwrap();
+    assert_eq!(stored, downloaded.len() + 39 + 16 * chunks);
+    let entries = unzipped(&downloaded);
+    assert_eq!(
+        hex::decode(entries["files/video.mp4"].as_str().unwrap()).unwrap(),
+        video
     );
 }
 

@@ -1,16 +1,22 @@
 use std::marker::PhantomData;
 
 use futures_util::future::BoxFuture;
+use futures_util::stream;
 use laravel::config::features::Store;
 use laravel::db::col;
 use laravel::feature::HasFeatures;
+use laravel::http::Download;
 use laravel::model::{Column, Model, update};
+use laravel::storage::{ByteStream, Bytes};
 use laravel::time::Timestamp;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::http::current;
 use crate::models::membership::Membership;
 use crate::scoping::organization_tables::OrganizationTable;
 use crate::scoping::scope::{Level, ScopedTable, own_databases};
+use crate::tenancy::encryption::encrypter_of;
 use crate::tenancy::{sealed, storage, zip};
 use crate::{
     Audit, Domain, Invitation, Organization, OrganizationConfig, OrganizationExported,
@@ -162,6 +168,7 @@ impl Organization {
             path: None,
             disk: None,
             files: false,
+            encrypted: false,
             decrypting: Vec::new(),
             output: PhantomData,
         }
@@ -261,8 +268,8 @@ async fn export_organization_tables(export: &mut Map<String, Value>) -> laravel:
 }
 
 /// An organization's export, which [`Organization::export`] starts. Await it for the JSON; once
-/// [`store`](Self::store), [`disk`](Self::disk) or [`with_files`](Self::with_files) writes it to a
-/// file, await it for the [`ExportFile`].
+/// [`store`](Self::store), [`disk`](Self::disk), [`with_files`](Self::with_files) or
+/// [`encrypted`](Self::encrypted) writes it to a file, await it for the [`ExportFile`].
 ///
 /// ```no_run
 /// use laravel::time::ToSpan;
@@ -278,6 +285,7 @@ pub struct Export<Output = Value> {
     path: Option<String>,
     disk: Option<String>,
     files: bool,
+    encrypted: bool,
     /// The columns to decrypt, as `(table, column)`.
     decrypting: Vec<(&'static str, &'static str)>,
     output: PhantomData<fn() -> Output>,
@@ -341,6 +349,28 @@ impl<Output> Export<Output> {
         export
     }
 
+    /// Encrypts the file the export writes, its JSON or its zip, with the organization's
+    /// [key](Organization::encrypter), as
+    /// [`storage().encrypted()`](crate::OrganizationStorage::encrypted) does a file, a chunk at a
+    /// time as it's written, so its plaintext is never on the disk. Await it for the
+    /// [`ExportFile`], whose [`download`](ExportFile::download) decrypts it as it's sent:
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let zip = acme.export().with_files().encrypted().disk("s3").await?;
+    /// let download = zip.download().await?; // the response, in the request that downloads it
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// It decrypts only at the path it was written to, for its organization, as an encrypted file
+    /// does, and fails changed by a byte or cut short; among the organization's files,
+    /// `storage().encrypted().get(..)` reads it too.
+    pub fn encrypted(self) -> Export<ExportFile> {
+        let mut export = self.into_file();
+        export.encrypted = true;
+        export
+    }
+
     /// Decrypts `column`, which the application encrypted with the organization's
     /// [`encrypter`](Organization::encrypter), in the export, the zip's `export.json` too, so its
     /// owner can read it; call it once for each such column.
@@ -368,6 +398,7 @@ impl<Output> Export<Output> {
             path: self.path,
             disk: self.disk,
             files: self.files,
+            encrypted: self.encrypted,
             decrypting: self.decrypting,
             output: PhantomData,
         }
@@ -395,6 +426,7 @@ impl Export<ExportFile> {
             path,
             disk,
             files,
+            encrypted,
             decrypting,
             ..
         } = self;
@@ -402,7 +434,7 @@ impl Export<ExportFile> {
         let path = path.unwrap_or_else(|| new_export_path(&organization, extension));
         let target = storage::disk(disk.as_deref())?;
         let json = serde_json::to_vec_pretty(&rows(&organization, &decrypting).await?)?;
-        if files {
+        let mut contents: ByteStream = if files {
             let own = organization.storage();
             let source = storage::disk(None)?;
             // Files `storage().encrypted()` sealed go in decrypted, so the zip is its owner's...
@@ -422,10 +454,16 @@ impl Export<ExportFile> {
                 };
                 entries.push((name, zip::Source::File(Box::pin(open))));
             }
-            target.write_stream(&path, zip::stream(entries)).await?;
+            Box::pin(zip::stream(entries))
         } else {
-            target.put(&path, json).await?;
+            Box::pin(stream::once(async { Ok(Bytes::from(json)) }))
+        };
+        if encrypted {
+            let encrypter = organization.encrypter().await?;
+            let bound = sealed::bound_on_disk(organization.id, &path);
+            contents = Box::pin(sealed::seal(&encrypter, organization.id, &bound, contents)?);
         }
+        target.write_stream(&path, contents).await?;
         OrganizationExported {
             organization: organization.clone(),
             disk: disk.clone(),
@@ -437,6 +475,8 @@ impl Export<ExportFile> {
             disk,
             path,
             name: format!("{}.{extension}", organization.slug),
+            organization: organization.id,
+            encrypted,
         })
     }
 }
@@ -459,7 +499,9 @@ impl IntoFuture for Export<ExportFile> {
     }
 }
 
-/// The file an export wrote, its JSON or its zip: where it is, and a signed download of it.
+/// The file an export wrote, its JSON or its zip: where it is, and a download of it, signed or
+/// sent by the application. Keep it, as JSON, to download the file in a later request, but never
+/// take one from a request, whose path could name any file on the disk.
 ///
 /// ```no_run
 /// use laravel::time::ToSpan;
@@ -469,13 +511,15 @@ impl IntoFuture for Export<ExportFile> {
 /// let url = zip.temporary_url(24.hours()).await?;
 /// # Ok(()) }
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ExportFile {
     /// The disk it's on, or `None` for the default disk.
     pub disk: Option<String>,
     /// Its path on the disk, as `organizations/42/exports/{random}.zip`.
     pub path: String,
     name: String,
+    organization: i64,
+    encrypted: bool,
 }
 
 impl ExportFile {
@@ -493,11 +537,19 @@ impl ExportFile {
     ///
     /// # Errors
     ///
-    /// The disk's, as a local disk without a mount, which has no URLs.
+    /// For an [encrypted](Export::encrypted) export, whose URL would download what its owner
+    /// can't open: send it with [`download`](Self::download). And the disk's, as a local disk
+    /// without a mount, which has no URLs.
     pub async fn temporary_url(
         &self,
         expiration: impl Into<laravel::time::Moment>,
     ) -> laravel::Result<String> {
+        if self.encrypted {
+            return Err(laravel::abort_with(
+                500,
+                "This export is encrypted, so a URL would download what its owner can't open: answer the request with `file.download().await`, which decrypts it as it's sent.",
+            ));
+        }
         let content_type = if self.name.ends_with(".zip") {
             "application/zip"
         } else {
@@ -509,6 +561,47 @@ impl ExportFile {
             .content_type(content_type)
             .temporary_url(expiration)
             .await
+    }
+
+    /// The file as a download, named `acme.zip` or `acme.json`, read from the disk and sent a
+    /// chunk at a time, and decrypted as it's sent when the export is
+    /// [encrypted](Export::encrypted): neither the file nor its plaintext is ever whole in memory,
+    /// which holds a few chunks of 64 KiB for each download, nor is the plaintext written
+    /// anywhere, so a zip up to its 4 GiB downloads as a small one does.
+    ///
+    /// ```no_run
+    /// use laravel::http::Download;
+    ///
+    /// async fn download(file: laravel_organization::ExportFile) -> laravel::Result<Download> {
+    ///     file.download().await
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// A `403` while another organization is current, as in its request, so a route that found
+    /// another organization's export doesn't send it. The disk's, as a missing file. For an
+    /// encrypted export, [`Organization::encrypter`]'s, and a file that doesn't decrypt for its
+    /// organization at its path, as one changed since, its first chunk checked before the response
+    /// starts; a chunk further on that doesn't decrypt ends the response early, which the browser
+    /// marks as a failed download.
+    pub async fn download(&self) -> laravel::Result<Download> {
+        if current::organization().is_some_and(|current| current.id != self.organization) {
+            return Err(laravel::abort_with(
+                403,
+                "This export is another organization's, so it can't be downloaded here.",
+            ));
+        }
+        let mut file = storage::disk(self.disk.as_deref())?
+            .read_stream(&self.path)
+            .await?
+            .stream;
+        if self.encrypted {
+            let encrypter = encrypter_of(self.organization).await?;
+            let bound = sealed::bound_on_disk(self.organization, &self.path);
+            file = sealed::decrypted(file, &encrypter, self.organization, &bound).await?;
+        }
+        Ok(Download::try_stream(self.name.as_str(), file))
     }
 }
 

@@ -314,6 +314,7 @@ A guest signs up, or logs in, from the page and comes back to accept, with the a
 - **Lifetime and URL:** `ORGANIZATION_INVITATION_LIFETIME` (7 days) and `ORGANIZATION_INVITATION_URL` with the token (`/invitations/{token}`).
 - **Accepting** checks that the invitation is open and unexpired, that an email invitation is for the user's `email`, that they aren't a member already, and the [plan's seats](#plans). The database closes an email invitation or a code in the join's own transaction, so it's used once on any number of servers, and a link revoked meanwhile lets no one in. Joins to one organization take turns under a cache lock too, so two people can't both take its last seat, and someone accepting a link twice at once joins once; across servers that needs a shared cache store, such as `database` or `redis`.
 - **Managing:** `decline()` turns down an email invitation or a code, `revoke()` withdraws any kind, and `acme.invitations().filter(Invitation::is_pending())` lists the open ones; neither closes an invitation the database has closed already, as one accepted since the copy was read. Inviting a member, or an address with a pending invitation, is refused.
+- **Lapsed:** `Invitation::is_lapsed()` filters those that expired while open, never accepted, declined or revoked, as a code no one used, and `Invitation::lapsed_since(timestamp)` those that lapsed after `timestamp`, as a daily job that follows them up asks: `acme.invitations().filter(Invitation::is_lapsed() & Invitation::kind.eq(InvitationKind::Code))`.
 
 **Codes.** A code is for an app's "join with a code" screen, as a school's letter to parents: whoever types it joins once, with no address to match, and `metadata` carries what the app needs back, as the pupil it's for. Route a lookup and an accept as for a link, with the code in place of the token, and the request, whose user and address the lookups are counted by:
 
@@ -847,6 +848,8 @@ let file = acme.export().disk("s3").await?;          // or to another, among Acm
 let zip = acme.export().with_files().await?;         // a zip of the JSON and its files, at zip.path
 let url = zip.temporary_url(24.hours()).await?;      // a signed download, for its owner's email
 let zip = acme.export().decrypting(Note::body).with_files().await?;   // notes its key encrypted, readable
+let zip = acme.export().with_files().encrypted().disk("s3").await?;   // encrypted with Acme's key
+let download = zip.download().await?;                // a response, decrypted as it's sent
 
 acme.trash().await?;        // the daily organization:purge purges it after ORGANIZATION_PURGE_AFTER_DAYS (30)
 acme.restore().await?;      // before then
@@ -859,7 +862,23 @@ acme.purge().await?;        // now
 - **Exported:** the organization, its `memberships` and `invitations`, each scoped model's table and, with [a database for each](#a-database-for-each-organization), each [`#[in_organization_database]`](#tables-only-in-each-organizations-database) model's table there, every row serialized through its model, so `#[serde(skip)]` columns, such as an invitation's token hash, stay out.
 - **Written to a disk:** `.store(path)` and `.disk(name)` write it to a file, and await to an `ExportFile`, its `disk` and `path`. `.disk(name)` without `.store(path)` writes it among the organization's files, at `organizations/{id}/exports/{random}.json`, so a purge deletes it with them, and no other export is ever written there, so a URL signed for one never serves another, as a path from the slug would after a rename. `OrganizationExported` carries the path too.
 - **Exported with files:** `with_files()` writes a zip of `export.json` and each of the organization's files on the default disk under `files/`, as `files/invoices/1001.pdf`, but for its earlier exports under `exports/`, to `organizations/{id}/exports/{random}.zip` there, as the JSON's, or `.store(path)` and `.disk(name)`. It streams each file into the zip a chunk at a time, stored as it is, since PDFs and images are compressed already, so an organization's files needn't fit in memory; a zip past 4 GiB or 65,535 files fails, as it has no ZIP64.
-- **Downloaded:** an `ExportFile`'s `temporary_url(expiration)` is its download until then, named `{slug}.zip` or `{slug}.json`: S3's presigned URL, or an app-signed one on a local disk with a URL.
+- **Downloaded:** an `ExportFile`'s `temporary_url(expiration)` is its download until then, named `{slug}.zip` or `{slug}.json`: S3's presigned URL, or an app-signed one on a local disk with a URL. `download()` is the response that sends it, from a handler, read from the disk a chunk at a time.
+- **Encrypted:** `.encrypted()` writes the JSON or the zip encrypted with the organization's [key](#beyond-the-database), as `storage().encrypted()` writes a file, a chunk at a time as the zip is made, so the export is never on the disk, or a bucket, in the clear. It decrypts only at its path, for its organization, so one changed, cut short or copied elsewhere fails. It has no `temporary_url`, which would download it encrypted: a handler answers with `file.download().await`, which decrypts it a chunk at a time as it's sent, so neither the zip nor its plaintext is ever whole in memory, a few 64 KiB chunks for each download, nor written anywhere, and a zip up to its 4 GiB downloads as a small one does. A change in its first chunk fails the request, a `500`; one further on ends the response early, so the browser marks the download as failed rather than save part of it. An `ExportFile` is `Serialize` and `Deserialize`, so the application keeps it, in a row or a job, until it's downloaded; `download()` refuses, with a `403`, while another organization is current, so a route that found another organization's export doesn't send it. Never build one from a request, whose path could name any file on the disk:
+
+  ```rust
+  #[belongs_to_organization]
+  #[model]
+  pub struct FamilyExport { pub id: i64, pub organization_id: i64, pub file: Json<ExportFile> }
+
+  // In the job: write it, and keep where it is
+  let zip = family.export().with_files().encrypted().disk("s3").await?;
+  family.execute(|| create!(FamilyExport { file: Json(zip) })).await?;
+
+  // In a route behind `IdentifyOrganization`, for the family's members
+  pub async fn download(Scoped(export): Scoped<FamilyExport>) -> laravel::Result<Download> {
+      export.file.download().await
+  }
+  ```
 - **Decrypted:** what the application encrypted with the organization's [key](#beyond-the-database) is exported as it's stored, which its owner can't read, as the key never leaves. `.decrypting(Note::body)` decrypts that column in the export, the zip's `export.json` too, once for each such column; a value the key didn't encrypt fails the export, naming the column. Files go in as they're stored, encrypted ones too.
 
 **A trashed project** is out of `Project::scoped()` and resolves to no `{project}` route, so a route that restores it names it by its key, from `Project::only_trashed()`:
@@ -939,7 +958,7 @@ laravel_organization::storage()?.disk("s3").encrypted().put("photos/7.jpg", phot
 - Each file has a key of its own, from the organization's and a random salt, and is AES-256-GCM in chunks of 64 KiB, so it grows by 39 bytes and 16 for each 64 KiB: a 20 MB PDF by 5 KB. `put` and `get` hold the whole file in memory, as `storage().put` does; the format has no limit of its own.
 - A file decrypts only as it was written, at its path, for its organization: one changed by a byte, cut short, or copied to another path or another organization's directory fails, saying so. To move one, `get` it and `put` it again. A file `put` didn't encrypt fails too: read it with `storage().get`.
 - The organization's key isn't rotated: rotating `APP_KEY` with the old one in `APP_PREVIOUS_KEYS` changes only what the key is kept under, so the files decrypt as before, and without it they fail as `encrypter()` does. A purge deletes the key with the files on the default disk, so a copy of one elsewhere can't be read again, but from a database backup that still holds the key.
-- `export().with_files()` puts them in the zip decrypted, so its owner can read them, and fails on one that doesn't decrypt. The zip stays among the organization's files, in the clear, until a purge: delete it once it's downloaded.
+- `export().with_files()` puts them in the zip decrypted, so its owner can read them, and fails on one that doesn't decrypt. The zip stays among the organization's files, in the clear, until a purge: delete it once it's downloaded, or write it [encrypted](#lifecycle), with `.encrypted()`, and send it with `download()`.
 
 **Broadcasting.** Channels are under `organizations.{slug}`. `channel.organizations()` in `routes/channels.rs` lets the organization's members, and only them, subscribe to `organizations.{slug}` and `organizations.{slug}.{name}`; a trashed or suspended organization's channels refuse everyone:
 
@@ -1003,6 +1022,7 @@ for entry in acme.audit().order_by(Audit::id).get().await? {
 ```
 
 - The actor is the user `IdentifyOrganization` signed in, or the impersonator for an impersonation. An action taken while impersonating names the admin in `details.impersonated_by`.
+- The IP is the address of the request the action was taken in. A queued job doesn't carry it, so `jobs` and `failed_jobs` never keep a user's address: an action a job takes is recorded with the user who dispatched it as the actor and no IP.
 - The audit log is in the central database, beside the organizations, and the export and the purge take its rows.
 
 ## Policies

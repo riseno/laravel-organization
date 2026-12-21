@@ -69,11 +69,12 @@ impl EncryptedStorage {
     /// invalid path.
     pub async fn put(&self, path: &str, contents: impl Contents) -> laravel::Result<()> {
         let encrypter = encrypter_of(self.storage.organization).await?;
+        let contents = contents.into_bytes();
         let sealed = seal(
             &encrypter,
             self.storage.organization,
             &bound(path),
-            contents.into_bytes(),
+            stream::once(async { Ok(contents) }),
         )?;
         self.storage
             .resolve()?
@@ -173,35 +174,97 @@ fn bound(path: &str) -> String {
         .join("/")
 }
 
-/// `contents`, sealed: the header, then each chunk, encrypted as the disk asks for it.
-fn seal(
+/// What the associated data binds of `path`, a path on the disk rather than in the organization's
+/// directory, as an export's: relative to the directory, as [`EncryptedStorage`] binds it, when
+/// it's there, else the whole path after a `/`, which no path in the directory starts with.
+pub(crate) fn bound_on_disk(organization: i64, path: &str) -> String {
+    let path = bound(path);
+    match path.strip_prefix(&format!("organizations/{organization}/")) {
+        Some(relative) => relative.to_owned(),
+        None => format!("/{path}"),
+    }
+}
+
+/// The plaintext of the sealed `file`, for `organization` at `path`, as [`bound_on_disk`] gives
+/// it, a chunk at a time: its first is checked here, so a file that isn't the organization's at
+/// the path, or whose header changed, fails before a response sends any of it.
+pub(crate) async fn decrypted(
+    file: ByteStream,
     encrypter: &Encrypter,
     organization: i64,
     path: &str,
-    contents: Bytes,
+) -> laravel::Result<ByteStream> {
+    let (head, rest) = head(file).await?;
+    let mut opened = Box::pin(open(encrypter, organization, path, head, rest)?);
+    let first = opened.next().await.transpose()?;
+    Ok(Box::pin(stream::iter(first.map(Ok)).chain(opened)))
+}
+
+/// `contents`, sealed for `organization` at `path`, as [`bound`] gives it: the header, then each
+/// chunk, encrypted as the disk asks for it, so `contents` are read a chunk at a time.
+pub(crate) fn seal(
+    encrypter: &Encrypter,
+    organization: i64,
+    path: &str,
+    contents: impl Stream<Item = laravel::Result<Bytes>> + Send + 'static,
 ) -> laravel::Result<impl Stream<Item = laravel::Result<Bytes>> + Send + 'static> {
     let mut header = [0; HEADER];
     header[..MAGIC.len()].copy_from_slice(MAGIC);
     header[MAGIC.len()] = VERSION;
     getrandom::fill(&mut header[MAGIC.len() + 1..])?;
-    let cipher = file_cipher(encrypter, &header);
-    let aad = associated(&header, organization, path);
-    // An empty file is one empty chunk, whose tag says it's all there is...
-    let chunks = contents.len().div_ceil(CHUNK).max(1);
-    let body = (0..chunks).map(move |index| {
-        let chunk = &contents[index * CHUNK..contents.len().min((index + 1) * CHUNK)];
+    let sealing = Sealing {
+        cipher: file_cipher(encrypter, &header),
+        aad: associated(&header, organization, path),
+        rest: Box::pin(contents),
+        pending: Bytes::new(),
+        index: 0,
+        done: false,
+    };
+    let body = stream::try_unfold(sealing, |mut sealing| async move {
+        if sealing.done {
+            return Ok(None);
+        }
+        let mut chunk = Vec::with_capacity(CHUNK);
+        // A chunk is the last when nothing follows it, so read a byte past it first...
+        loop {
+            if sealing.pending.is_empty() {
+                match sealing.rest.next().await {
+                    Some(piece) => sealing.pending = piece?,
+                    None => break,
+                }
+            } else if chunk.len() == CHUNK {
+                break;
+            } else {
+                let take = sealing.pending.len().min(CHUNK - chunk.len());
+                chunk.extend_from_slice(&sealing.pending.split_to(take));
+            }
+        }
+        // ...so an empty file is one empty chunk, whose tag says it's all there is.
+        let last = sealing.pending.is_empty();
         let payload = Payload {
-            msg: chunk,
-            aad: &aad,
+            msg: &chunk,
+            aad: &sealing.aad,
         };
-        let sealed = cipher
-            .encrypt(&nonce(index as u64, index + 1 == chunks), payload)
+        let sealed = sealing
+            .cipher
+            .encrypt(&nonce(sealing.index, last), payload)
             .expect("GCM encrypts up to 64 GiB at once");
-        Ok(Bytes::from(sealed))
+        sealing.index += 1;
+        sealing.done = last;
+        Ok(Some((Bytes::from(sealed), sealing)))
     });
-    Ok(stream::iter(
-        std::iter::once(Ok(Bytes::copy_from_slice(&header))).chain(body),
-    ))
+    Ok(stream::once(async move { Ok(Bytes::copy_from_slice(&header)) }).chain(body))
+}
+
+/// A file being sealed.
+struct Sealing {
+    cipher: Aes256Gcm,
+    aad: Vec<u8>,
+    rest: ByteStream,
+    /// What's been read of the file and not yet sealed.
+    pending: Bytes,
+    index: u64,
+    done: bool,
 }
 
 /// The plaintext of a sealed file whose first bytes, its header and maybe more, are `head`, and
@@ -328,7 +391,12 @@ mod tests {
 
     /// `contents` sealed for organization 42 at `letters/1.pdf`, as the disk keeps them.
     async fn sealed(contents: &[u8]) -> Vec<u8> {
-        let contents = Bytes::copy_from_slice(contents);
+        sealed_in(contents, contents.len().max(1)).await
+    }
+
+    /// `contents` sealed as [`sealed`] does, given to `seal` `piece` bytes at a time.
+    async fn sealed_in(contents: &[u8], piece: usize) -> Vec<u8> {
+        let contents = in_pieces(contents, piece);
         let mut chunks =
             std::pin::pin!(seal(&encrypter(KEY), 42, "letters/1.pdf", contents).unwrap());
         let mut sealed = Vec::new();
@@ -336,6 +404,16 @@ mod tests {
             sealed.extend_from_slice(&chunk.unwrap());
         }
         sealed
+    }
+
+    /// `file` as a stream of `piece` bytes at a time, as a disk reads one, and an empty one
+    /// before each, which a stream may give.
+    fn in_pieces(file: &[u8], piece: usize) -> ByteStream {
+        let pieces: Vec<laravel::Result<Bytes>> = file
+            .chunks(piece)
+            .flat_map(|piece| [Ok(Bytes::new()), Ok(Bytes::copy_from_slice(piece))])
+            .collect();
+        Box::pin(stream::iter(pieces))
     }
 
     /// `file` opened for `organization` at `path`, read from the disk `piece` bytes at a time.
@@ -346,11 +424,7 @@ mod tests {
         path: &str,
         piece: usize,
     ) -> laravel::Result<Vec<u8>> {
-        let pieces: Vec<laravel::Result<Bytes>> = file
-            .chunks(piece)
-            .map(|piece| Ok(Bytes::copy_from_slice(piece)))
-            .collect();
-        let (head, rest) = head(Box::pin(stream::iter(pieces))).await?;
+        let (head, rest) = head(in_pieces(file, piece)).await?;
         let mut chunks = std::pin::pin!(open(&encrypter(key), organization, path, head, rest)?);
         let mut contents = Vec::new();
         while let Some(chunk) = chunks.next().await {
@@ -368,13 +442,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_file_comes_back_whole_at_any_size_read_in_any_pieces() {
+    async fn a_file_comes_back_whole_at_any_size_sealed_and_read_in_any_pieces() {
         for length in [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 2 * CHUNK, 3 * CHUNK + 5] {
             let contents = contents(length);
-            let sealed = sealed(&contents).await;
             let chunks = length.div_ceil(CHUNK).max(1);
-            assert_eq!(sealed.len(), HEADER + length + TAG * chunks, "{length}");
-            for piece in [7, 4096, CHUNK + TAG, 1 << 20] {
+            for piece in [7, 4096, CHUNK, CHUNK + TAG, 1 << 20] {
+                let sealed = sealed_in(&contents, piece).await;
+                assert_eq!(
+                    sealed.len(),
+                    HEADER + length + TAG * chunks,
+                    "{length} {piece}"
+                );
                 let opened = opened(KEY, &sealed, 42, "letters/1.pdf", piece).await;
                 assert!(
                     opened.is_ok_and(|opened| opened == contents),
@@ -382,6 +460,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Sealing and opening read the file a chunk ahead at most, so neither holds it whole.
+    #[tokio::test]
+    async fn a_file_is_sealed_and_opened_a_chunk_at_a_time() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // `file` in pieces of 4 KiB, counting what's been read of it...
+        let counted = |file: Vec<u8>| {
+            let read = Arc::new(AtomicUsize::new(0));
+            let counter = read.clone();
+            let pieces = in_pieces(&file, 4096).inspect(move |piece| {
+                counter.fetch_add(piece.as_ref().map_or(0, Bytes::len), Ordering::SeqCst);
+            });
+            (pieces, read)
+        };
+        let contents = contents(10 * CHUNK);
+        let (pieces, read) = counted(contents.clone());
+        let mut sealing =
+            std::pin::pin!(seal(&encrypter(KEY), 42, "letters/1.pdf", pieces).unwrap());
+        let mut sealed = sealing.next().await.unwrap().unwrap().to_vec();
+        sealed.extend_from_slice(&sealing.next().await.unwrap().unwrap());
+        assert!(read.load(Ordering::SeqCst) <= CHUNK + 4096, "{read:?}");
+        while let Some(chunk) = sealing.next().await {
+            sealed.extend_from_slice(&chunk.unwrap());
+        }
+
+        let (pieces, read) = counted(sealed);
+        let mut opening = decrypted(Box::pin(pieces), &encrypter(KEY), 42, "letters/1.pdf")
+            .await
+            .unwrap();
+        assert_eq!(opening.next().await.unwrap().unwrap(), contents[..CHUNK]);
+        assert!(
+            read.load(Ordering::SeqCst) <= HEADER + CHUNK + TAG + 4096,
+            "{read:?}"
+        );
+        let mut opened = contents[..CHUNK].to_vec();
+        while let Some(chunk) = opening.next().await {
+            opened.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(opened, contents);
     }
 
     #[tokio::test]
@@ -461,6 +581,16 @@ mod tests {
             assert!(opened.is_err(), "{organization} {path}");
         }
         assert_eq!(bound("./letters//1.pdf"), "letters/1.pdf");
+        // An export's path is bound as the directory's when it's there, else apart from them all...
+        assert_eq!(
+            bound_on_disk(42, "organizations/42/exports/a.zip"),
+            "exports/a.zip"
+        );
+        assert_eq!(bound_on_disk(42, "exports/a.zip"), "/exports/a.zip");
+        assert_eq!(
+            bound_on_disk(42, "organizations/420/a.zip"),
+            "/organizations/420/a.zip"
+        );
     }
 
     /// A file sealed by the first version, which every later one still opens.

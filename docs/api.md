@@ -37,8 +37,11 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | | `.export() -> Export` | Await for every row as JSON, keyed by table: its own, its members', invitations', domains' and audit log's, each scoped model's, and in a database of its own every row of each `#[in_organization_database]` model's table |
 | `Export` | `.store(path) -> Export<ExportFile>`, `.disk(name) -> Export<ExportFile>` | Write it to a file instead, and await for the `ExportFile`: the default disk, or among the organization's files on `name`, at `organizations/{id}/exports/{random}.json` |
 | | `.with_files() -> Export<ExportFile>` | A zip instead, of `export.json` and the organization's files on the default disk under `files/`, those `storage().encrypted()` wrote decrypted (one that doesn't decrypt fails the export), its entries stored, but for the organization's earlier exports, streamed to `organizations/{id}/exports/{random}.zip` on the default disk, among its files, which a purge deletes, or the path and disk given; past 4 GiB or 65,535 files it fails, as it has no ZIP64 |
+| | `.encrypted() -> Export<ExportFile>` | Write the JSON or the zip encrypted with the organization's key, as `storage().encrypted()` does a file, a chunk at a time, so its plaintext is never on the disk; it decrypts only at its path, for its organization |
 | | `.decrypting(M::column)` | Decrypt the column, which the application encrypted with `encrypter()`, in the JSON and the zip's; a value the key didn't encrypt fails the export |
-| `ExportFile` | `disk, path`; `.temporary_url(expiration) -> String` | The JSON or zip written; a signed download of it, named `{slug}.json` or `{slug}.zip`, until `expiration` |
+| `ExportFile` | `disk, path`; `Serialize`, `Deserialize` | The JSON or zip written; keep it to download it later, but never take one from a request |
+| | `.temporary_url(expiration) -> String` | A signed download of it, named `{slug}.json` or `{slug}.zip`, until `expiration`; refused for an encrypted export, which it would download encrypted |
+| | `.download().await -> Result<Download>` | The response that downloads it, named as `temporary_url`'s, read from the disk and sent a chunk at a time, decrypted as it's sent when encrypted, so neither it nor its plaintext is whole in memory (a few 64 KiB chunks a download), up to the zip's 4 GiB. `403` while another organization is current; an encrypted file that doesn't decrypt fails before the response starts when its header or first chunk is wrong, and ends the response early, a failed download, at a later chunk |
 | | `.encrypter() -> Encrypter` | The framework's `Encrypter` with the organization's own AES-256-GCM key, made with the organization, which isn't created without it (on first use, or by `organization:keys`, for one from before 0.4), the same on every server, kept in `organization_keys` encrypted with `APP_KEY` (and `APP_PREVIOUS_KEYS`), and deleted with the organization; a backup taken before keeps it. Fails saying so for a purged organization, and naming `APP_PREVIOUS_KEYS` for a key it can't decrypt |
 | | `.transfer_ownership(&user)` | Make a member the owner; the old owner becomes the highest role below owner |
 | | `.invite(email) -> PendingInvitation` | Start an email invitation |
@@ -100,6 +103,7 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | | `Invitation::find_by_code_or_fail(&request, code) -> Invitation` | Or `CodeNotFound`, a `404` |
 | `InvitationKind` | `Email`, `Link`, `Code` | An invitation's `kind`, stored as `email`, `link` and `code` |
 | | `Invitation::is_pending() -> Condition` | Open and unexpired, for `.filter(..)` |
+| | `Invitation::is_lapsed() -> Condition`, `Invitation::lapsed_since(timestamp) -> Condition` | Expired while open, never accepted, declined or revoked, as an unused code; and of those, the ones whose expiry came after `timestamp` |
 | | `.accept(&user) -> Member` | Join with its role; checks expiry, recipient, suspension, membership, seats; closes an email invitation or a code in the join's transaction, only while the database has it open, so it's used once on any servers. The page's `POST`, behind `Authenticate`: a guest signs up or logs in first |
 | | `.decline()`, `.revoke()` | Close it, only while the database has it open; a link can't be declined |
 | | `.is_link() -> bool` | A link, which many may accept |
@@ -210,7 +214,7 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | `ProtectFromImpersonation` | middleware | A `403` while impersonating, for the member's account routes, as their password |
 | `Impersonation` | `impersonator_id, user_id, user, organization_id, organization` | Views get it as `impersonation`; Inertia pages behind `IdentifyOrganization` get `impersonator_id`, `user_id` and `organization` |
 | `organization::impersonation` | view | The banner, with a form that leaves |
-| `Audit` | `#[model]`, central: `id, organization_id, action, actor_id, target_id, details, ip, created_at` | The `organization_audit` table; `organization.audit()` queries it |
+| `Audit` | `#[model]`, central: `id, organization_id, action, actor_id, target_id, details, ip, created_at` | The `organization_audit` table; `organization.audit()` queries it; `ip` is the request's, `None` for an action a queued job took |
 
 ## Policies
 
@@ -238,7 +242,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `OrganizationSwitched` | `organization, user_id` | `switch_to()` |
 | `OrganizationSuspended`, `OrganizationUnsuspended` | `organization` | `suspend()` and `unsuspend()` |
 | `OrganizationPurged` | `organization` | `purge()`, by hand or by `organization:purge` |
-| `OrganizationExported` | `organization, disk, path` | `export()`, `store(..)`, `disk(..)` and `with_files()`, with the `disk` and `path` it was written to |
+| `OrganizationExported` | `organization, disk, path` | `export()`, `store(..)`, `disk(..)`, `with_files()` and `encrypted()`, with the `disk` and `path` it was written to |
 | `ImpersonationStarted`, `ImpersonationStopped` | `organization, impersonator_id, user_id` | `auth.impersonate()` and `auth.leave_impersonation()` |
 | `DomainVerified`, `DomainUnverified` | `organization, domain` | A custom domain's TXT record is found, or is gone |
 

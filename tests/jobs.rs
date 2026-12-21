@@ -367,6 +367,33 @@ async fn jobs_dispatched_by_executes_at_once_run_in_their_own(app: Application) 
     assert_eq!(theirs, ["G-1"]);
 }
 
+/// A job dispatched in a request carries the organization's key but not the request's IP address,
+/// so neither `jobs` nor `failed_jobs` keeps it; the audit log has it for what the request did.
+#[laravel::test(app = database_queue)]
+async fn a_job_dispatched_in_a_request_carries_no_ip_address(app: Application) {
+    let taylor = user("Taylor").await;
+    organization("Acme", &taylor).await;
+
+    app.post("/jobs/dispatch")
+        .header("x-organization", "acme")
+        .acting_as(&taylor)
+        .await
+        .assert_ok();
+
+    let payloads = laravel::db::table("jobs")
+        .pluck::<String>("payload")
+        .await
+        .unwrap();
+    assert_eq!(payloads.len(), 1);
+    assert!(
+        payloads[0].contains("laravel_organization.organization")
+            && !payloads[0].contains("127.0.0.1")
+            && !payloads[0].contains("laravel_organization.ip"),
+        "{}",
+        payloads[0]
+    );
+}
+
 /// The payload carries the organization's and project's keys alone, not their rows, and the job
 /// reads them again when it runs, so it sees a rename made after it was dispatched.
 #[laravel::test(app = database_queue)]

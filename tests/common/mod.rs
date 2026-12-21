@@ -7,15 +7,16 @@ use laravel::auth::{Auth, Authenticatable, Authenticate, Authenticated, Remember
 use laravel::config::database::Source;
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
-use laravel::http::{Request, StatusCode};
+use laravel::http::{Download, Request, StatusCode};
 use laravel::model::{self, HasMany, create, model, update};
+use laravel::queue::{Queueable, job};
 use laravel::routing::{Params, Router};
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel::validation::{Rule, Rules, Valid, ValidatesRequest};
 use laravel_organization::prelude::*;
 use laravel_organization::{
-    DatabasePerOrganization, FakeDns, OrganizationServiceProvider, leave_impersonation,
+    DatabasePerOrganization, ExportFile, FakeDns, OrganizationServiceProvider, leave_impersonation,
 };
 use serde_json::{Value, json};
 
@@ -492,6 +493,8 @@ fn routes(route: &mut Router) {
             route.post("/rls/failing-write", failing_write);
             route.post("/rls/answered-write", answered_write);
             route.get("/rls/codes/{code}", show_code);
+            route.get("/exports/download", download_export);
+            route.post("/jobs/dispatch", dispatch_job);
             route.post("/impersonate/{member}", impersonate);
             route.post("/members/{member}/remove", remove_member);
             #[cfg(feature = "inertia")]
@@ -664,6 +667,27 @@ pub async fn failing_write() -> laravel::Result<String> {
 pub async fn answered_write() -> laravel::Result<(StatusCode, &'static str)> {
     create!(Invoice { number: "A-2" }).await?;
     Ok((StatusCode::TOO_MANY_REQUESTS, "Too many attempts."))
+}
+
+/// A job, which `/jobs/dispatch` queues as a request would.
+#[derive(Queueable)]
+pub struct Queued;
+
+#[job]
+impl Queued {
+    async fn handle(self) {}
+}
+
+/// Queues a job in the request.
+pub async fn dispatch_job() -> laravel::Result<&'static str> {
+    Queued.dispatch().await?;
+    Ok("Queued.")
+}
+
+/// The download of the export the cache keeps, as an application gives one it kept.
+pub async fn download_export() -> laravel::Result<Download> {
+    let file: Option<ExportFile> = laravel::cache::get("export").await?;
+    file.expect("an export in the cache").download().await
 }
 
 /// The current organization's notes.

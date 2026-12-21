@@ -194,6 +194,40 @@ impl Invitation {
         Self::not_closed() & (Self::expires_at.is_null() | Self::expires_at.is_future())
     }
 
+    /// The invitations that lapsed: expired while open, never accepted, declined or revoked, as a
+    /// code no one used before its `expires_in` was up. It reads the clock when it's called.
+    ///
+    /// ```no_run
+    /// use laravel_organization::{Invitation, InvitationKind};
+    ///
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let lapsed = Invitation::is_lapsed() & Invitation::kind.eq(InvitationKind::Code);
+    /// let codes = acme.invitations().filter(lapsed).get().await?;
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn is_lapsed() -> Condition {
+        Self::not_closed() & Self::expires_at.le(laravel::now().timestamp())
+    }
+
+    /// The invitations that [lapsed](Self::is_lapsed) after `since`, up to now, as a scheduled job
+    /// finds those that lapsed since it last ran: one that lapsed at `since` itself was the last
+    /// run's.
+    ///
+    /// ```no_run
+    /// use laravel::time::ToSpan;
+    /// use laravel_organization::Invitation;
+    ///
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let yesterday = (laravel::now() - 1.days()).timestamp();
+    /// let lapsed = acme.invitations().filter(Invitation::lapsed_since(yesterday)).get().await?;
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn lapsed_since(since: Timestamp) -> Condition {
+        Self::is_lapsed() & Self::expires_at.gt(since)
+    }
+
     /// The invitations not accepted, declined or revoked.
     fn not_closed() -> Condition {
         Self::accepted_at.is_null() & Self::declined_at.is_null() & Self::revoked_at.is_null()

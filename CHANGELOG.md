@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+No migrations, and the plaintext export works as before.
+
+- `export().encrypted()` writes the export, its JSON or, with `with_files()`, its zip, encrypted with the organization's key, as `storage().encrypted()` writes a file: AES-256-GCM in chunks of 64 KiB under a key of its own, with the organization and the path bound in, sealed a chunk at a time as the zip is made, so the export is never on the disk, or a bucket, in the clear. It decrypts only at its path, for its organization; among the organization's files, `storage().encrypted().get(..)` reads it too.
+- `ExportFile::download()` is the response that downloads an export, `acme.zip` or `acme.json`, read from the disk a chunk at a time and, when it's encrypted, decrypted as it's sent: neither the zip nor its plaintext is whole in memory, a few 64 KiB chunks for each download, nor written anywhere, so a zip up to its 4 GiB downloads as a small one does. An encrypted export whose header or first chunk was changed fails the request; a chunk further on ends the response early, which the browser marks as a failed download. It refuses, with a `403`, while another organization is current. A plain export downloads as it's stored.
+- `ExportFile` is `Serialize` and `Deserialize`, so an application keeps it, in a row or a job, until it's downloaded.
+- `ExportFile::temporary_url` refuses an encrypted export, whose URL would download it encrypted, saying to answer with `download()`.
+- `Invitation::is_lapsed()` is the condition for invitations that expired while open, never accepted, declined or revoked, as a code no one used, and `Invitation::lapsed_since(timestamp)` for those that lapsed after `timestamp`, as a daily job asks: `acme.invitations().filter(Invitation::is_lapsed() & Invitation::kind.eq(InvitationKind::Code))`.
+
+### Fixes
+
+- Privacy: every job queued in a request carried the user's IP address in its hidden context, for the audit log, so the `jobs` and `failed_jobs` tables kept users' addresses. The address stays in the request now, and the audit log records it for the actions taken there; an action a queued job takes is recorded with the user who dispatched it as the actor, as before, and no IP, where 0.4.2 recorded the request's.
+
+### Upgrading
+
+Jobs queued before the upgrade, and the rows already in `failed_jobs`, still hold the address until they run or are deleted: `laravel queue:forget {id}` deletes a failed job, and `laravel queue:flush` all of them.
+
 ## 0.4.2
 
 Released on 2026-12-21, for `laravel-rust` 0.4.0.

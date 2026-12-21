@@ -567,6 +567,48 @@ async fn a_code_may_be_revoked_or_expire(app: Application) {
         );
 }
 
+/// An invitation lapses when it expires open, not once it's accepted, declined or revoked;
+/// `lapsed_since` finds those that lapsed after a time, as a daily job would.
+#[laravel::test(app = common::create)]
+async fn an_invitation_lapses_when_it_expires_unused(app: Application) {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+    let code = |organization: &Organization, days: i64| {
+        let pending = organization.invite_code().expires_in(days.days());
+        async move { pending.create().await.unwrap() }
+    };
+    let (unused, later) = (code(&acme, 1).await, code(&acme, 3).await);
+    let used = code(&acme, 1).await;
+    used.accept(&user("Dana").await).await.unwrap();
+    let mut revoked = code(&acme, 1).await;
+    revoked.revoke().await.unwrap();
+    let link = acme.invite_link().create().await.unwrap();
+    code(&globex, 1).await;
+    let lapsed = |condition| {
+        let query = acme
+            .invitations()
+            .filter(condition)
+            .order_by(Invitation::id);
+        async move {
+            let rows = query.get().await.unwrap();
+            rows.iter()
+                .map(|invitation| invitation.id)
+                .collect::<Vec<_>>()
+        }
+    };
+
+    assert!(lapsed(Invitation::is_lapsed()).await.is_empty());
+    app.travel(2.days());
+    let since = laravel::now().timestamp();
+    assert_eq!(lapsed(Invitation::is_lapsed()).await, [unused.id]);
+    app.travel(2.days());
+    assert_eq!(lapsed(Invitation::is_lapsed()).await, [unused.id, later.id]);
+    assert_eq!(lapsed(Invitation::lapsed_since(since)).await, [later.id]);
+    let pending = lapsed(Invitation::is_pending()).await;
+    assert_eq!(pending, [link.id], "the link's 7 days aren't up");
+}
+
 /// Each lookup counts against the user and against the IP address, found or not, so codes
 /// can't be guessed by many users from one address nor by one user from many.
 #[laravel::test(app = few_code_lookups)]
