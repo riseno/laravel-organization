@@ -1,0 +1,69 @@
+use laravel::crypt::{Cipher, Encrypter};
+use laravel::db::{self, col, values};
+
+use crate::{Organization, central};
+
+/// The table of each organization's data key, encrypted with `APP_KEY`.
+const KEYS: &str = "organization_keys";
+
+impl Organization {
+    /// An encrypter with the organization's own key, for what only it should read: a column the
+    /// application encrypts with it holds text the database can't read without the key, and a
+    /// [purge](Self::purge) deletes the key, so what it encrypted can't be read again, though the
+    /// rows are in backups.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let encrypter = acme.encrypter().await?;
+    /// let letter = encrypter.encrypt_string("Dear parents, ..")?; // keep it in a text column
+    /// assert_eq!(encrypter.decrypt_string(&letter)?, "Dear parents, ..");
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// It's the framework's [`Encrypter`], with `encrypt_string`, `decrypt_string`, `encrypt` and
+    /// `decrypt`, over an AES-256-GCM key of the organization's: made the first time it's asked
+    /// for, the same on every server, and kept in the central `organization_keys` table encrypted
+    /// with `APP_KEY`. So rotate `APP_KEY` with the old key in `APP_PREVIOUS_KEYS`, which decrypts
+    /// the organizations' keys, and keep it there: without it, every organization's key is lost.
+    /// A backup taken before a purge still holds the purged organization's key, encrypted with
+    /// `APP_KEY`, until the backup expires.
+    ///
+    /// # Errors
+    ///
+    /// Fails without an `APP_KEY`, or when the stored key doesn't decrypt with it or a previous
+    /// one, and with the database's errors.
+    pub async fn encrypter(&self) -> laravel::Result<Encrypter> {
+        let stored = match self.stored_key(false).await? {
+            Some(stored) => stored,
+            None => {
+                let key = Encrypter::generate_key(Cipher::Aes256Gcm);
+                // An integer, a text column of any length and a timestamp, none of them NULL, so
+                // `insert_or_ignore` skips only another server's key on every driver...
+                let row = values! {
+                    organization_id: self.id,
+                    key: laravel::crypt::encrypt_string(&key)?,
+                    created_at: laravel::now(),
+                };
+                central(|| db::table(KEYS).insert_or_ignore(row)).await?;
+                // ...and whichever key was stored first is everyone's, read with a lock so MySQL's
+                // transaction sees one stored after its first read.
+                self.stored_key(true).await?.ok_or_else(|| {
+                    laravel::abort_with(500, "The organization's key wasn't stored.")
+                })?
+            }
+        };
+        let key = laravel::crypt::decrypt_string(&stored)?;
+        Ok(Encrypter::new(key, Cipher::Aes256Gcm)?)
+    }
+
+    async fn stored_key(&self, locked: bool) -> laravel::Result<Option<String>> {
+        let id = self.id;
+        central(|| {
+            db::table(KEYS)
+                .filter(col("organization_id").eq(id))
+                .when(locked, db::Builder::shared_lock)
+                .value("key")
+        })
+        .await
+    }
+}

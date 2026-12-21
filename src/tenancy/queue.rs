@@ -2,7 +2,7 @@ use laravel::queue::{Attempt, Middleware, Next};
 use laravel::time::ZonedDateTimeArithmetic;
 use tracing::Instrument;
 
-use crate::{Error, Organization, Project, central, http::current, service_provider};
+use crate::{Error, Organization, Project, central, http::current};
 
 /// Runs a queued job in the organization and project it was dispatched in, as they are when the
 /// job runs. Return it from the job's `middleware`:
@@ -146,10 +146,7 @@ impl Middleware for InOrganization {
         current::set_project(project.as_ref());
         let span = current::span(&organization, project.as_ref());
         let work = crate::scoping::isolation::within(&organization, next.run()).instrument(span);
-        if service_provider::tenancy().await?.rls {
-            return crate::rls::within(organization.id, work).await;
-        }
-        work.await
+        crate::rls::within(organization.id, work).await
     }
 }
 

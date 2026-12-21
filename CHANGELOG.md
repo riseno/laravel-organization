@@ -1,5 +1,47 @@
 # Changelog
 
+## Unreleased
+
+For `laravel-rust` 0.4.0: short invitation codes, strict row-level security, a key for each organization, exports with files, and bearer-token APIs in the README. Row-level security changed for applications that turned it on, on PostgreSQL: read Upgrading, below, before you update. Two migrations.
+
+- `acme.invite_code().as_role(..).metadata(json).expires_in(..).create()` makes a short code, as `PARK-4821`, that whoever types it may accept once, with no address to match: four letters without `I` and `O`, a dash and four digits. `Invitation::find_by_code(&request, code)` and `find_by_code_or_fail` find it in any case, with or without the dash or spaces. Like a token, it's kept as a SHA-256 and shown once, as `plain_text_token`, `revoke()` withdraws it, and `find_by_token` never finds one, so the token lookup can't be used to guess codes.
+- Every code lookup counts against the request's user's limit and its address's, 10 and 50 an hour, and past either one is the framework's `429` `TooManyAttempts`, on every server with a shared cache store. The provider's `.invitation_code_limits(per_user, per_ip)` changes them.
+- Every kind of invitation takes `.metadata(json)`, kept in the new `invitations.metadata` column, and the new `invitations.kind` column, `InvitationKind::Email`, `Link` or `Code`, tells them apart.
+- Row-level security is strict: `rls::enable`'s policy shows no row, and lets none in, when no organization is set, where it let every row through. `rls::bypass(|| work)` runs code across organizations, as a scheduled command, a job without `InOrganization`, a seeder or a data migration, past the policies and the guard, in a transaction, or a savepoint of the one it's in, that sets `laravel_organization.bypass`; an `execute` inside it is held to its organization again. On MySQL and SQLite it's `without_organization_scope`.
+- The purge and the export set the organization they're for, so with row-level security they reach its rows, and no one else's, with nothing set around them, as the daily `organization:purge` runs.
+- `organization.encrypter()` is the framework's `Encrypter` with a key of the organization's own, AES-256-GCM, made the first time it's asked for and the same on every server at once, kept in the new central `organization_keys` table encrypted with `APP_KEY`, and deleted with the organization, so a purge leaves what it encrypted unreadable. A backup taken before the purge still holds the key: the README says how long that lasts.
+- `acme.export().with_files()` writes a zip of `export.json` and the organization's files on the default disk, under `files/`, to `exports/{slug}.zip`, or `.store(path)` on `.disk(name)`, streaming each file into it a chunk at a time, and returns an `ExportArchive`, whose `temporary_url(expiration)` is a signed download of it. `OrganizationExported` carries the zip's disk and path.
+- The README's Current organization section shows an API behind a bearer-token `RequestGuard`, with the `X-Organization` header naming the organization, and a test pins it down: the guard's user must be a member, and a request with no header and no session is a `404`.
+
+### Upgrading
+
+For every application:
+
+- **Run `laravel migrate`.** It adds `kind` and `metadata` to `invitations`, marking each existing invitation with an address `email` and the rest `link`, and creates `organization_keys`.
+- **`is_link()` is true for links alone.** It was true for any invitation without an address, which a code is too. Code that told links from email invitations by `email.is_none()` reads `kind` instead.
+- **`MemberInvited` is dispatched for codes too**, with no `email`, as for a link: a listener that emails `invitation.email` skips `None`.
+- **Keep `APP_KEY`.** Once an organization has a key, rotate `APP_KEY` with the old one in `APP_PREVIOUS_KEYS`, and keep it there: it decrypts the organizations' keys, and without it what they encrypted is lost.
+
+With `row_level_security()`, on PostgreSQL:
+
+- **Re-run `rls::enable` for each table you protect**, in a new migration, which replaces the policy with the strict one. `grep -rn "rls::enable" database/migrations` lists the tables; one call each:
+
+  ```rust
+  // database/migrations/2026_12_22_000000_strict_row_level_security.rs
+  pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+      laravel_organization::rls::enable(tx, "invoices").await?;
+      laravel_organization::rls::enable(tx, "tasks").await
+  }
+  ```
+
+  Until it runs, the old policy stays, and lets every row through with no organization set, as before. Requests behind `IdentifyOrganization`, jobs with `InOrganization`, `execute`, the purge and the export are unchanged either way.
+- **Wrap code across organizations in `rls::bypass`**, or it reads no row of a protected table and can't write one. It's code that runs outside a request, a job with `InOrganization` and `execute`, and reaches a protected table:
+  - `grep -rn "without_organization_scope" src database` finds most of it: each one in a command, a scheduled task, a job without `InOrganization`, a seeder or a migration becomes `rls::bypass(|| ..)`, which turns the guard off too. One inside a request stays, as the request's organization is set.
+  - A command, a scheduled task or a job without `InOrganization` that compares `organization_id` itself, as `Invoice::query().filter(Invoice::organization_id.eq(id))` or raw SQL through `db::query!`, which the guard lets through, runs inside `organization.execute(..)` for one organization, or `rls::bypass` for several.
+  - A seeder that makes several organizations' rows, and a migration that changes a protected table's rows, run them inside `rls::bypass`. A migration's DDL needs nothing.
+  - Then run the commands, the scheduler's tasks and the tests on PostgreSQL as the application's role, not a superuser: a read that comes back empty, or a write refused with "new row violates row-level security policy", is one left.
+- Superusers and roles with `BYPASSRLS` still see every row, so a role that migrates or backs up the database as one needs no change.
+
 ## 0.3.0
 
 Released on 2026-12-20, for `laravel-rust` 0.4.0.

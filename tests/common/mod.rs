@@ -524,6 +524,11 @@ fn routes(route: &mut Router) {
             route.put("/user/password", me);
         });
     route.post("/role-form", role_form);
+    // A code's page, open to guests, and its accept, as an app's "join with a code" has them...
+    route.get("/codes/{code}", show_code);
+    route
+        .post("/codes/{code}/accept", accept_code)
+        .middleware(Authenticate);
     route
         .get("/{organization}/unidentified", whoami)
         .middleware((Authenticate, RequireRole(Role::Admin)));
@@ -536,6 +541,32 @@ fn routes(route: &mut Router) {
         route.get("/banner", banner);
         route.post("/impersonation/leave", leave_impersonation::<User>);
     });
+}
+
+/// What a code invites to, as the page before joining shows it.
+pub async fn show_code(
+    Params(code): Params<String>,
+    request: Request,
+) -> laravel::Result<Json<Value>> {
+    let invitation = Invitation::find_by_code_or_fail(&request, &code).await?;
+    Ok(Json(json!({
+        "organization_id": invitation.organization_id,
+        "role": invitation.role,
+        "metadata": invitation.metadata,
+    })))
+}
+
+/// Joins with a code.
+pub async fn accept_code(
+    user: Authenticated<User>,
+    Params(code): Params<String>,
+    request: Request,
+) -> laravel::Result<&'static str> {
+    Invitation::find_by_code_or_fail(&request, &code)
+        .await?
+        .accept(&*user)
+        .await?;
+    Ok("joined")
 }
 
 /// Signs a member of the organization's own database in, as an application's login does: by

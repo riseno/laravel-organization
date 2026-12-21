@@ -8,8 +8,11 @@ use std::time::Duration;
 
 use common::{Invoice, error, organization, refused, user};
 use futures_util::{FutureExt, poll};
+use laravel::crypt::{Cipher, Encrypter};
+use laravel::db::Driver;
 use laravel::event;
 use laravel::model::{Draft, Hooks, create, model, update};
+use laravel::rate_limit::Limit;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel_organization::prelude::*;
@@ -683,4 +686,140 @@ async fn servers_adding_the_same_domain_at_once_both_get_it() {
     .await;
 
     assert_eq!(ours.unwrap().id, theirs.unwrap().id);
+}
+
+/// Two servers whose cache store is the shared database, for the code lookups' counts and the
+/// joins' lock.
+async fn servers_sharing_their_cache() -> common::Servers {
+    common::servers_on(
+        2,
+        || {
+            OrganizationServiceProvider::new()
+                .invitation_code_limits(Limit::per_hour(5), Limit::per_hour(1000))
+        },
+        &[("CACHE_STORE", "database")],
+    )
+    .await
+}
+
+/// Lookups of codes on two servers at once count as one: of twenty by one user, the five the limit
+/// allows get through, the others are a `429`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_looking_up_codes_at_once_keep_to_the_limit() {
+    let servers = servers_sharing_their_cache().await;
+    let dana = servers.on(0, async || user("Dana").await).await;
+
+    let lookups: Vec<_> = (0..20)
+        .map(|i| {
+            let (app, dana) = (servers.apps[i % 2].clone(), dana.clone());
+            tokio::spawn(async move {
+                app.get("/codes/ABCD-1234")
+                    .acting_as(&dana)
+                    .await
+                    .status()
+                    .as_u16()
+            })
+        })
+        .collect();
+    let mut statuses = Vec::new();
+    for lookup in lookups {
+        statuses.push(lookup.await.unwrap());
+    }
+
+    statuses.sort_unstable();
+    assert_eq!(statuses, [[404; 5].as_slice(), &[429; 15]].concat());
+}
+
+/// Two people accepting one code at once on two servers: the first joins, and the code is used up
+/// for the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_accepting_one_code_at_once_join_once() {
+    let servers = servers_sharing_their_cache().await;
+    let (acme, code, people) = servers
+        .on(0, async || {
+            let acme = organization("Acme", &user("Taylor").await).await;
+            let code = acme.invite_code().create().await.unwrap();
+            (
+                acme,
+                code.plain_text_token,
+                [user("Dana").await, user("Erin").await],
+            )
+        })
+        .await;
+
+    let accepts: Vec<_> = people
+        .into_iter()
+        .enumerate()
+        .map(|(i, person)| {
+            let (app, code) = (servers.apps[i].clone(), code.clone());
+            tokio::spawn(async move {
+                let accepted = app
+                    .post(format!("/codes/{code}/accept"))
+                    .acting_as(&person)
+                    .await;
+                accepted.status().as_u16()
+            })
+        })
+        .collect();
+    let mut statuses = Vec::new();
+    for accept in accepts {
+        statuses.push(accept.await.unwrap());
+    }
+
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 410]);
+    let members = servers.on(1, async || acme.members().await.unwrap()).await;
+    assert_eq!(members.len(), 2, "the owner and one of them");
+}
+
+/// Two servers asking for a new organization's key at once, one storing its key between the
+/// other's read and its insert, get the same key: the stored one. Again with the later server in a
+/// transaction that read first, as a request with row-level security runs in, whose snapshot on
+/// MySQL wouldn't see the other's key but for the lock; not on SQLite, whose transaction holds
+/// the database's write lock from its start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_asking_for_an_organizations_key_at_once_get_the_same_one() {
+    // Servers share their key, which a test app makes its own of otherwise...
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let servers = common::servers_on(
+        2,
+        OrganizationServiceProvider::new,
+        &[("APP_KEY", key.as_str())],
+    )
+    .await;
+    let (acme, globex, sqlite) = servers
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            let sqlite = laravel::db::default_connection().unwrap().driver() == Driver::Sqlite;
+            (
+                organization("Acme", &taylor).await,
+                organization("Globex", &taylor).await,
+                sqlite,
+            )
+        })
+        .await;
+    let inserts_a_key = |sql: &str| sql.starts_with("insert") && sql.contains("organization_keys");
+
+    for (organization, in_a_transaction) in [(acme, false), (globex, !sqlite)] {
+        let theirs = {
+            let organization = organization.clone();
+            async move { organization.encrypter().await.unwrap() }
+        };
+        let (theirs, ours) = between(&servers, inserts_a_key, theirs, async || {
+            if in_a_transaction {
+                laravel::db::transaction(async |_| {
+                    Organization::find_or_fail(organization.id).await?;
+                    organization.encrypter().await
+                })
+                .await
+            } else {
+                organization.encrypter().await
+            }
+        })
+        .await;
+
+        let ours = ours.unwrap();
+        let letter = ours.encrypt_string("Dear parents").unwrap();
+        assert_eq!(theirs.decrypt_string(&letter).unwrap(), "Dear parents");
+    }
 }

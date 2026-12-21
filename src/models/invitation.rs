@@ -1,8 +1,10 @@
 use std::ops::{Deref, DerefMut};
 
 use laravel::db::Condition;
+use laravel::http::Request;
 use laravel::mail::{self, Mailable};
 use laravel::model::{BelongsTo, create, model, update};
+use laravel::rate_limit;
 use laravel::time::{Span, Timestamp};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -13,11 +15,12 @@ use crate::{
     Organization, OrganizationConfig, Role, central, service_provider,
 };
 
-/// An invitation to an organization: by email for one address, or a link for whoever holds it.
+/// An invitation to an organization: by email for one address, a link for whoever holds it, or a
+/// short code, as `PARK-4821`, for whoever types it.
 ///
-/// [`Organization::invite`] and [`Organization::invite_link`] make one, and return it as a
-/// [`NewInvitation`] with its token: the database keeps only the token's hash. The page at its
-/// [`url`](NewInvitation::url) finds it by token and accepts it:
+/// [`Organization::invite`], [`Organization::invite_link`] and [`Organization::invite_code`] make
+/// one, and return it as a [`NewInvitation`] with its token or code: the database keeps only its
+/// hash. The page at its [`url`](NewInvitation::url) finds it by token and accepts it:
 ///
 /// ```no_run
 /// use laravel::auth::Authenticated;
@@ -42,13 +45,18 @@ pub struct Invitation {
     pub id: i64,
     /// The organization it's to.
     pub organization_id: i64,
-    /// The invited address, or `None` for a link.
+    /// What it is: an email invitation, a link or a code.
+    pub kind: InvitationKind,
+    /// The invited address, or `None` for a link or a code.
     pub email: Option<String>,
     /// The role the invitation gives.
     pub role: Role,
-    /// The SHA-256 of the token in the invitation's URL.
+    /// The SHA-256 of the token in the invitation's URL, or of its code.
     #[serde(skip)]
     pub(crate) token_hash: String,
+    /// The application's own data, as the person a code is for, from
+    /// [`metadata`](PendingInviteCode::metadata).
+    pub metadata: Option<serde_json::Value>,
     /// Who sent it, when [`invited_by`](PendingInvitation::invited_by) named them.
     pub invited_by: Option<i64>,
     /// How many people joined through it. A link may be used again and again.
@@ -81,11 +89,8 @@ impl Invitation {
     /// # Ok(()) }
     /// ```
     pub async fn find_by_token(token: &str) -> laravel::Result<Option<Self>> {
-        let hash = hash(token);
-        let found = central(|| Self::first_where(Self::token_hash.eq(&hash))).await?;
-        Ok(found.filter(|invitation| {
-            bool::from(invitation.token_hash.as_bytes().ct_eq(hash.as_bytes()))
-        }))
+        // A code is looked up by `find_by_code` alone, which counts the guesses...
+        Self::find_by_hash(hash(token), Self::kind.ne(InvitationKind::Code)).await
     }
 
     /// The invitation with this token.
@@ -101,6 +106,61 @@ impl Invitation {
     /// [`InvitationNotFound`](Error::InvitationNotFound), a `404`.
     pub async fn find_by_token_or_fail(token: &str) -> laravel::Result<Self> {
         Ok(Self::find_by_token(token)
+            .await?
+            .ok_or(Error::InvitationNotFound)?)
+    }
+
+    /// The code invitation with this code, in any letter case, with or without its dash, or
+    /// `None`. Each lookup counts against the request's user and IP address, 10 an hour for a user
+    /// and 50 for an address by default, on every server that shares the cache store, so codes
+    /// can't be guessed: past that, the lookup fails with the framework's `429`, and the user waits.
+    /// The provider's [`invitation_code_limits`](crate::OrganizationServiceProvider::invitation_code_limits)
+    /// changes them.
+    ///
+    /// ```no_run
+    /// use laravel::http::{Json, Request};
+    /// use laravel::routing::Params;
+    /// use laravel_organization::Invitation;
+    ///
+    /// // GET /invites/{code}: what the code invites to
+    /// pub async fn show(Params(code): Params<String>, request: Request) -> laravel::Result<Json<Invitation>> {
+    ///     Ok(Json(Invitation::find_by_code_or_fail(&request, &code).await?))
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The framework's `TooManyAttempts`, a `429`, past the limits.
+    pub async fn find_by_code(request: &Request, code: &str) -> laravel::Result<Option<Self>> {
+        count_code_lookup(request).await?;
+        let hash = hash(&normalized_code(code));
+        Self::find_by_hash(hash, Self::kind.eq(InvitationKind::Code)).await
+    }
+
+    /// The invitation of a kind `kinds` takes whose token or code hashes to `hash`.
+    async fn find_by_hash(hash: String, kinds: Condition) -> laravel::Result<Option<Self>> {
+        let found = central(|| Self::first_where(Self::token_hash.eq(&hash) & kinds)).await?;
+        Ok(found.filter(|invitation| {
+            bool::from(invitation.token_hash.as_bytes().ct_eq(hash.as_bytes()))
+        }))
+    }
+
+    /// The code invitation with this code, as [`find_by_code`](Self::find_by_code) finds it.
+    ///
+    /// ```no_run
+    /// # use laravel_organization::{HasOrganizations, Invitation};
+    /// # async fn example<U: HasOrganizations>(request: laravel::http::Request, nana: U) -> laravel::Result<()> {
+    /// // POST /invites/{code}/accept
+    /// Invitation::find_by_code_or_fail(&request, "park-4821").await?.accept(&nana).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`InvitationNotFound`](Error::InvitationNotFound), a `404`, and the framework's
+    /// `TooManyAttempts`, a `429`, past the limits.
+    pub async fn find_by_code_or_fail(request: &Request, code: &str) -> laravel::Result<Self> {
+        Ok(Self::find_by_code(request, code)
             .await?
             .ok_or(Error::InvitationNotFound)?)
     }
@@ -122,7 +182,7 @@ impl Invitation {
             & (Self::expires_at.is_null() | Self::expires_at.is_future())
     }
 
-    /// Whether it's a link rather than an email invitation.
+    /// Whether it's a link, which anyone holding it may use until it expires.
     ///
     /// ```no_run
     /// # fn example(invitation: laravel_organization::Invitation) {
@@ -131,11 +191,11 @@ impl Invitation {
     /// ```
     #[must_use]
     pub fn is_link(&self) -> bool {
-        self.email.is_none()
+        self.kind == InvitationKind::Link
     }
 
     /// Makes `user` a member with the invitation's role. An email invitation must be for the
-    /// user's address, and is used up; a link stays open for others.
+    /// user's address; it and a code are used up, and a link stays open for others.
     ///
     /// ```no_run
     /// # use laravel_organization::{HasOrganizations, Invitation};
@@ -191,6 +251,7 @@ impl Invitation {
                         update!(invitation { uses += 1 }).await?;
                     } else {
                         update!(invitation {
+                            uses += 1,
                             accepted_at: laravel::now()
                         })
                         .await?;
@@ -219,7 +280,7 @@ impl Invitation {
         })
     }
 
-    /// Turns down an email invitation.
+    /// Turns down an email invitation or a code.
     ///
     /// ```no_run
     /// # async fn example(mut invitation: laravel_organization::Invitation) -> laravel::Result<()> {
@@ -305,12 +366,13 @@ impl Invitation {
     }
 }
 
-/// What both kinds of invitation are made with.
+/// What each kind of invitation is made with.
 struct Options {
     organization: Organization,
     role: Role,
     expires_in: Option<Span>,
     invited_by: Option<i64>,
+    metadata: Option<serde_json::Value>,
 }
 
 impl Options {
@@ -320,10 +382,15 @@ impl Options {
             role: Role::Member,
             expires_in: None,
             invited_by: None,
+            metadata: None,
         }
     }
 
-    async fn create(self, email: Option<String>) -> laravel::Result<NewInvitation> {
+    async fn create(
+        self,
+        kind: InvitationKind,
+        email: Option<String>,
+    ) -> laravel::Result<NewInvitation> {
         let role = Role::from_name(self.role.name())?;
         if role == Role::Owner {
             return Err(Error::OwnerIsTransferred.into());
@@ -337,18 +404,38 @@ impl Options {
                     .invitation_lifetime,
             )?,
         };
-        let plain_text_token = laravel::str::random(40);
-        let invitation = central(|| {
-            create!(Invitation {
-                organization_id: self.organization.id,
-                email,
-                role,
-                token_hash: hash(&plain_text_token),
-                invited_by: self.invited_by,
-                expires_at: expires_at.timestamp(),
+        let mut taken = 0;
+        let (invitation, plain_text_token) = loop {
+            let token = match kind {
+                InvitationKind::Code => new_code(),
+                _ => laravel::str::random(40),
+            };
+            let token_hash = match kind {
+                InvitationKind::Code => hash(&normalized_code(&token)),
+                _ => hash(&token),
+            };
+            // In a savepoint, so a code another invitation has doesn't end an outer transaction...
+            let stored = central(|| {
+                laravel::db::transaction(async |_| {
+                    create!(Invitation {
+                        organization_id: self.organization.id,
+                        kind,
+                        email: email.clone(),
+                        role,
+                        token_hash,
+                        metadata: self.metadata.clone(),
+                        invited_by: self.invited_by,
+                        expires_at: expires_at.timestamp(),
+                    })
+                    .await
+                })
             })
-        })
-        .await?;
+            .await;
+            match stored {
+                Err(error) if taken < 5 && laravel::db::is_unique_violation(&error) => taken += 1,
+                stored => break (stored?, token),
+            }
+        };
         MemberInvited {
             organization: self.organization,
             invitation: invitation.clone(),
@@ -367,9 +454,50 @@ fn hash(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
+/// A code's letters, which leave out `I` and `O`, read as `1` and `0`.
+const CODE_LETTERS: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+/// A new code, four letters and four digits, as `PARK-4821`: 24⁴ × 10⁴, about 3.3 billion.
+fn new_code() -> String {
+    let (mut letters, mut digits) = (String::new(), String::new());
+    while letters.len() < 4 || digits.len() < 4 {
+        // `random`'s characters are uniform, so those of each set it gives are too...
+        for character in laravel::str::random(64).chars() {
+            if CODE_LETTERS.contains(character) && letters.len() < 4 {
+                letters.push(character);
+            } else if character.is_ascii_digit() && digits.len() < 4 {
+                digits.push(character);
+            }
+        }
+    }
+    format!("{letters}-{digits}")
+}
+
+/// A code as it's hashed, whatever its case, dashes and spaces: `park 4821` is `PARK4821`.
+fn normalized_code(code: &str) -> String {
+    code.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_uppercase())
+        .collect()
+}
+
+/// Counts a code lookup against the request's user, then its IP address, refusing one past either
+/// limit: a user past theirs uses none of what the address leaves the others behind it.
+async fn count_code_lookup(request: &Request) -> laravel::Result<()> {
+    let tenancy = service_provider::tenancy().await?;
+    let (per_user, per_ip) = tenancy.code_limits;
+    if let Some(user) = (tenancy.users.current)(request).await? {
+        let user = format!("laravel_organization:codes:user:{user}");
+        rate_limit::attempt(&user, per_user).await??;
+    }
+    let ip = format!("laravel_organization:codes:ip:{}", request.ip());
+    rate_limit::attempt(&ip, per_ip).await??;
+    Ok(())
+}
+
 /// An invitation just made, with its token in plain text, as Sanctum's `NewAccessToken` has: the
 /// database keeps only the token's hash, so this is the one time the token and its
-/// [`url`](Self::url) can be had. It dereferences to the [`Invitation`].
+/// [`url`](Self::url) can be had, or a code's code. It dereferences to the [`Invitation`].
 ///
 /// ```no_run
 /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
@@ -382,12 +510,13 @@ fn hash(token: &str) -> String {
 pub struct NewInvitation {
     /// The stored invitation.
     pub invitation: Invitation,
-    /// The token in the invitation's URL.
+    /// The token in the invitation's URL, or a code invitation's code, as `PARK-4821`.
     pub plain_text_token: String,
 }
 
 impl NewInvitation {
-    /// The page that accepts it, from `ORGANIZATION_INVITATION_URL`.
+    /// The page that accepts it, from `ORGANIZATION_INVITATION_URL`, for an email invitation or a
+    /// link.
     ///
     /// ```no_run
     /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
@@ -454,6 +583,53 @@ pub struct PendingInviteLink {
     options: Options,
 }
 
+/// A code invitation that [`Organization::invite_code`] started: a short code, as `PARK-4821`,
+/// that whoever types it may accept once, without an address to match, until it expires or is
+/// revoked. It gives `Role::Member` and lasts `ORGANIZATION_INVITATION_LIFETIME` unless you say
+/// otherwise:
+///
+/// ```no_run
+/// use laravel::time::ToSpan;
+/// use laravel_organization::Role;
+///
+/// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+/// let invitation = acme
+///     .invite_code()
+///     .as_role(Role::Member)
+///     .metadata(serde_json::json!({ "person_id": 7 }))
+///     .expires_in(7.days())
+///     .create()
+///     .await?;
+/// let code = &invitation.plain_text_token; // "PARK-4821"
+/// # Ok(()) }
+/// ```
+#[must_use = "a code does nothing until you `create` it"]
+pub struct PendingInviteCode {
+    options: Options,
+}
+
+/// What an [`Invitation`] is.
+///
+/// ```no_run
+/// use laravel_organization::{Invitation, InvitationKind};
+///
+/// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+/// let codes = acme.invitations().filter(Invitation::kind.eq(InvitationKind::Code)).get().await?;
+/// # Ok(()) }
+/// ```
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, laravel::Enum,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum InvitationKind {
+    /// For one address, used once: [`Organization::invite`].
+    Email,
+    /// For whoever holds it, until it expires or is revoked: [`Organization::invite_link`].
+    Link,
+    /// A short code for whoever types it, used once: [`Organization::invite_code`].
+    Code,
+}
+
 macro_rules! options {
     ($type:ty, $start:literal) => {
         impl $type {
@@ -494,12 +670,26 @@ macro_rules! options {
                 self.options.invited_by = Some(user.user_id());
                 self
             }
+
+            /// Data of the application's own, which the invitation keeps as `metadata`, as the
+            /// person it's for.
+            ///
+            /// ```no_run
+            /// # async fn example(acme: laravel_organization::Organization) {
+            #[doc = concat!("let pending = acme.", $start, r#".metadata(serde_json::json!({ "person_id": 7 }));"#)]
+            /// # }
+            /// ```
+            pub fn metadata(mut self, metadata: serde_json::Value) -> Self {
+                self.options.metadata = Some(metadata);
+                self
+            }
         }
     };
 }
 
 options!(PendingInvitation, r#"invite("dana@example.com")"#);
 options!(PendingInviteLink, "invite_link()");
+options!(PendingInviteCode, "invite_code()");
 
 impl PendingInvitation {
     pub(crate) fn new(organization: Organization, email: String) -> Self {
@@ -565,7 +755,9 @@ impl PendingInvitation {
         }
         let pending = central(|| pending().count()).await?;
         service_provider::check_seats(organization, pending + 1).await?;
-        self.options.create(Some(self.email)).await
+        self.options
+            .create(InvitationKind::Email, Some(self.email))
+            .await
     }
 }
 
@@ -589,7 +781,32 @@ impl PendingInviteLink {
     ///
     /// Fails when the invitation can't be stored.
     pub async fn create(self) -> laravel::Result<NewInvitation> {
-        self.options.create(None).await
+        self.options.create(InvitationKind::Link, None).await
+    }
+}
+
+impl PendingInviteCode {
+    pub(crate) fn new(organization: Organization) -> Self {
+        Self {
+            options: Options::new(organization),
+        }
+    }
+
+    /// Stores the code. Share its [`plain_text_token`](NewInvitation::plain_text_token), as
+    /// `PARK-4821`: it's shown this once.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let invitation = acme.invite_code().create().await?;
+    /// println!("Join Acme with the code {}", invitation.plain_text_token);
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails when the code can't be stored.
+    pub async fn create(self) -> laravel::Result<NewInvitation> {
+        self.options.create(InvitationKind::Code, None).await
     }
 }
 

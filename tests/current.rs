@@ -953,3 +953,89 @@ async fn a_member_of_the_organizations_database_is_signed_in_there_alone(app: Ap
         .assert_unauthorized()
         .assert_dont_see("sam@globex.test");
 }
+
+/// The README's API guard: the user an `Authorization: Bearer` token names, here a key encrypted
+/// with `APP_KEY`, where an application looks its tokens up.
+pub struct ApiTokens;
+
+impl RequestGuard for ApiTokens {
+    type User = User;
+
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<User>> {
+        let id = request
+            .bearer_token()
+            .and_then(|token| laravel::crypt::decrypt_string(token).ok())
+            .and_then(|id| id.parse::<i64>().ok());
+        match id {
+            Some(id) => User::find(id).await,
+            None => Ok(None),
+        }
+    }
+}
+
+fn with_api_tokens() -> Application {
+    common::configure()
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route
+                    .middleware((Authenticate::via::<ApiTokens>(), IdentifyOrganization))
+                    .group(|route| {
+                        route.get("/invoices", common::invoices);
+                    });
+            });
+        })
+        .with_services(|app| {
+            app.instance(ApiTokens);
+        })
+        .create()
+}
+
+/// Behind a bearer-token guard, with no session, the `X-Organization` header names the
+/// organization and the token's user must be a member: their invoices, and no one else's.
+#[laravel::test(app = with_api_tokens)]
+async fn a_bearer_token_reaches_the_organization_its_header_names(app: Application) {
+    let World {
+        taylor,
+        acme,
+        globex,
+    } = world().await;
+    let dana = user("Dana").await;
+    globex.add_member(&dana, Role::Member).await.unwrap();
+    for (organization, number) in [(&acme, "A-1"), (&globex, "G-1")] {
+        organization
+            .execute(|| create!(Invoice { number: number }))
+            .await
+            .unwrap();
+    }
+    let token = |user: &User| laravel::crypt::encrypt_string(&user.id.to_string()).unwrap();
+    let api = |token: Option<String>, slug: Option<&str>| {
+        let mut request = app
+            .get("/api/invoices")
+            .header("accept", "application/json");
+        if let Some(token) = token {
+            request = request.token(token);
+        }
+        if let Some(slug) = slug {
+            request = request.header("x-organization", slug);
+        }
+        request
+    };
+
+    api(Some(token(&taylor)), Some("acme"))
+        .await
+        .assert_ok()
+        .assert_json(json!(["A-1"]));
+    api(Some(token(&dana)), Some("globex"))
+        .await
+        .assert_ok()
+        .assert_json(json!(["G-1"]));
+    api(Some(token(&dana)), Some("acme"))
+        .await
+        .assert_forbidden();
+    api(None, Some("acme")).await.assert_unauthorized();
+    api(Some("forged".to_owned()), Some("acme"))
+        .await
+        .assert_unauthorized();
+    // No header and no session to fall back on names no organization...
+    api(Some(token(&taylor)), None).await.assert_not_found();
+}

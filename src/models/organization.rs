@@ -4,7 +4,7 @@ use laravel::str::Str;
 use laravel::time::Timestamp;
 use serde::Deserialize;
 
-use crate::models::invitation::{PendingInvitation, PendingInviteLink};
+use crate::models::invitation::{PendingInvitation, PendingInviteCode, PendingInviteLink};
 use crate::models::membership::Membership;
 use crate::{
     Audit, Error, HasOrganizations, Invitation, OrganizationRestored, OrganizationTrashed,
@@ -356,6 +356,30 @@ impl Organization {
     /// ```
     pub fn invite_link(&self) -> PendingInviteLink {
         PendingInviteLink::new(self.clone())
+    }
+
+    /// Starts a short code, as `PARK-4821`, that whoever types it may accept once, without an
+    /// address to match, until it expires or is revoked: for an app's "join with a code".
+    /// [`create`](PendingInviteCode::create) stores it, and
+    /// [`Invitation::find_by_code`] finds it, in any letter case:
+    ///
+    /// ```no_run
+    /// use laravel::time::ToSpan;
+    /// use laravel_organization::Role;
+    ///
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let invitation = acme
+    ///     .invite_code()
+    ///     .as_role(Role::Member)
+    ///     .metadata(serde_json::json!({ "person_id": 7 }))
+    ///     .expires_in(7.days())
+    ///     .create()
+    ///     .await?;
+    /// let code = &invitation.plain_text_token; // "PARK-4821", shown this once
+    /// # Ok(()) }
+    /// ```
+    pub fn invite_code(&self) -> PendingInviteCode {
+        PendingInviteCode::new(self.clone())
     }
 }
 

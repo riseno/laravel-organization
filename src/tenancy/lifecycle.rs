@@ -3,12 +3,14 @@ use laravel::config::features::Store;
 use laravel::db::col;
 use laravel::feature::HasFeatures;
 use laravel::model::update;
+use laravel::storage::Disk;
 use laravel::time::Timestamp;
 use serde_json::{Map, Value};
 
 use crate::models::membership::Membership;
 use crate::scoping::organization_tables::OrganizationTable;
 use crate::scoping::scope::{Level, ScopedTable, own_databases};
+use crate::tenancy::zip;
 use crate::{
     Audit, Domain, Invitation, Organization, OrganizationConfig, OrganizationExported,
     OrganizationPurged, OrganizationSuspended, OrganizationUnsuspended, Project, central,
@@ -72,10 +74,11 @@ impl Organization {
         self.suspended_at.is_some()
     }
 
-    /// Deletes the organization for good, with its members, invitations, projects and every
-    /// scoped model's rows, its files on the default disk and, with the `database` feature store,
-    /// its and its projects' feature flag values, as the daily `organization:purge` does once a
-    /// [trashed](Self::trash) organization's grace period is over.
+    /// Deletes the organization for good, with its [key](Self::encrypter), members, invitations,
+    /// projects and every scoped model's rows, its files on the default disk and, with the
+    /// `database` feature store, its and its projects' feature flag values, as the daily
+    /// `organization:purge` does once a [trashed](Self::trash) organization's grace period is
+    /// over.
     ///
     /// ```no_run
     /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
@@ -103,7 +106,8 @@ impl Organization {
             central(|| self.clone().delete()).await?;
             return OrganizationPurged { organization: self }.dispatch().await;
         }
-        without_organization_scope(async {
+        // As the organization, so row-level security shows its rows and no one else's...
+        let purged = without_organization_scope(async {
             let mut tables = scoped_tables().await?;
             // Rows of a project model point at projects, which are an organization model's...
             tables.sort_by_key(|table| table.level == Level::Organization);
@@ -128,8 +132,8 @@ impl Organization {
                 tables = held;
             }
             self.clone().delete().await
-        })
-        .await?;
+        });
+        crate::rls::within(self.id, purged).await?;
         OrganizationPurged { organization: self }.dispatch().await
     }
 
@@ -277,61 +281,35 @@ impl Export {
         self
     }
 
-    // ponytail: the whole export is built in memory; write a table at a time if organizations
-    // grow past that.
+    /// A zip of the export's JSON, as `export.json`, and the organization's files on the default
+    /// disk, under `files/`, written to `exports/{slug}.zip` on the export's disk, the default
+    /// one unless [`disk`](Self::disk) names another, or at the path [`store`](Self::store)
+    /// names. Await it for the [`ExportArchive`], whose
+    /// [`temporary_url`](ExportArchive::temporary_url) downloads it:
+    ///
+    /// ```no_run
+    /// use laravel::time::ToSpan;
+    ///
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// let archive = acme.export().with_files().disk("s3").await?;
+    /// let url = archive.temporary_url(24.hours()).await?; // a signed download, for a day
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// The files go in as they're stored, a chunk at a time, so one the application encrypted,
+    /// as with the organization's [`encrypter`](Organization::encrypter), is encrypted in the
+    /// zip too.
+    pub fn with_files(self) -> ExportWithFiles {
+        ExportWithFiles { export: self }
+    }
+
     async fn run(self) -> laravel::Result<Value> {
         let Self {
             organization,
             path,
             disk,
         } = self;
-        let id = organization.id;
-        let mut export = Map::new();
-        export.insert("organization".into(), serde_json::to_value(&organization)?);
-        central(|| async {
-            let memberships = Membership::query()
-                .filter(Membership::organization_id.eq(id))
-                .order_by(Membership::id)
-                .get()
-                .await?;
-            export.insert("memberships".into(), serde_json::to_value(memberships)?);
-            let invitations = Invitation::query()
-                .filter(Invitation::organization_id.eq(id))
-                .order_by(Invitation::id)
-                .get()
-                .await?;
-            export.insert("invitations".into(), serde_json::to_value(invitations)?);
-            let domains = Domain::query()
-                .filter(Domain::organization_id.eq(id))
-                .order_by(Domain::id)
-                .get()
-                .await?;
-            export.insert(
-                "organization_domains".into(),
-                serde_json::to_value(domains)?,
-            );
-            let audit = Audit::query()
-                .filter(Audit::organization_id.eq(id))
-                .order_by(Audit::id)
-                .get()
-                .await?;
-            export.insert("organization_audit".into(), serde_json::to_value(audit)?);
-            Ok::<_, laravel::Error>(())
-        })
-        .await?;
-        // The projects are central, and the application's scoped models are on the organization's
-        // own database, when it has one...
-        central(|| export_scoped(id, &mut export)).await?;
-        isolation::within(&organization, async {
-            export_scoped(id, &mut export).await?;
-            if own_databases() {
-                export_organization_tables(&mut export).await?;
-            }
-            Ok::<_, laravel::Error>(())
-        })
-        .await?;
-        let export = Value::Object(export);
-
+        let export = rows(&organization).await?;
         let path = match (path, &disk) {
             (Some(path), _) => Some(path),
             (None, Some(_)) => Some(format!("exports/{}.json", organization.slug)),
@@ -339,10 +317,7 @@ impl Export {
         };
         if let Some(path) = &path {
             let contents = serde_json::to_vec_pretty(&export)?;
-            match &disk {
-                Some(disk) => laravel::storage::disk(disk)?.put(path, contents).await?,
-                None => laravel::storage::put(path, contents).await?,
-            }
+            disk_named(disk.as_deref())?.put(path, contents).await?;
         }
         OrganizationExported {
             organization,
@@ -352,6 +327,199 @@ impl Export {
         .dispatch()
         .await?;
         Ok(export)
+    }
+}
+
+/// The disk `name`, or the default one.
+fn disk_named(name: Option<&str>) -> laravel::Result<Disk> {
+    match name {
+        Some(name) => laravel::storage::disk(name),
+        None => laravel::storage::default_disk(),
+    }
+}
+
+/// Every row of the organization as JSON, keyed by table.
+// ponytail: the whole export is built in memory; write a table at a time if organizations grow
+// past that.
+async fn rows(organization: &Organization) -> laravel::Result<Value> {
+    let id = organization.id;
+    let mut export = Map::new();
+    export.insert("organization".into(), serde_json::to_value(organization)?);
+    central(|| async {
+        let memberships = Membership::query()
+            .filter(Membership::organization_id.eq(id))
+            .order_by(Membership::id)
+            .get()
+            .await?;
+        export.insert("memberships".into(), serde_json::to_value(memberships)?);
+        let invitations = Invitation::query()
+            .filter(Invitation::organization_id.eq(id))
+            .order_by(Invitation::id)
+            .get()
+            .await?;
+        export.insert("invitations".into(), serde_json::to_value(invitations)?);
+        let domains = Domain::query()
+            .filter(Domain::organization_id.eq(id))
+            .order_by(Domain::id)
+            .get()
+            .await?;
+        export.insert(
+            "organization_domains".into(),
+            serde_json::to_value(domains)?,
+        );
+        let audit = Audit::query()
+            .filter(Audit::organization_id.eq(id))
+            .order_by(Audit::id)
+            .get()
+            .await?;
+        export.insert("organization_audit".into(), serde_json::to_value(audit)?);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    // The projects are central, and the application's scoped models are on the organization's
+    // own database, when it has one, read there as the organization for row-level security...
+    central(|| export_scoped(id, &mut export)).await?;
+    isolation::within(organization, async {
+        crate::rls::within(id, export_scoped(id, &mut export)).await?;
+        if own_databases() {
+            export_organization_tables(&mut export).await?;
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    Ok(Value::Object(export))
+}
+
+/// An export with the organization's files, as a zip, which [`Export::with_files`] starts. Await
+/// it for the [`ExportArchive`].
+///
+/// ```no_run
+/// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+/// let archive = acme.export().with_files().store("exports/acme-2026-12-21.zip").await?;
+/// # Ok(()) }
+/// ```
+#[must_use = "an export does nothing until you await it"]
+pub struct ExportWithFiles {
+    export: Export,
+}
+
+impl ExportWithFiles {
+    /// Writes the zip to `path`, on the default disk unless [`disk`](Self::disk) names another.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// acme.export().with_files().store("exports/acme.zip").await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn store(mut self, path: impl Into<String>) -> Self {
+        self.export.path = Some(path.into());
+        self
+    }
+
+    /// Writes the zip to this disk, at `exports/{slug}.zip` unless [`store`](Self::store) names
+    /// the path.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+    /// acme.export().with_files().disk("s3").await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn disk(mut self, disk: impl Into<String>) -> Self {
+        self.export.disk = Some(disk.into());
+        self
+    }
+
+    async fn run(self) -> laravel::Result<ExportArchive> {
+        let Export {
+            organization,
+            path,
+            disk,
+        } = self.export;
+        let path = path.unwrap_or_else(|| format!("exports/{}.zip", organization.slug));
+        let json = serde_json::to_vec_pretty(&rows(&organization).await?)?;
+        let files = organization.storage();
+        let mut entries = vec![("export.json".to_owned(), zip::Source::Bytes(json))];
+        for file in files.all_files("").await? {
+            let stored = files.path(&file);
+            // An earlier zip kept among the organization's files doesn't go in this one...
+            if disk.is_none() && stored == path {
+                continue;
+            }
+            entries.push((format!("files/{file}"), zip::Source::File(stored)));
+        }
+        let archive = zip::stream(laravel::storage::default_disk()?, entries);
+        disk_named(disk.as_deref())?
+            .write_stream(&path, archive)
+            .await?;
+        OrganizationExported {
+            organization: organization.clone(),
+            disk: disk.clone(),
+            path: Some(path.clone()),
+        }
+        .dispatch()
+        .await?;
+        Ok(ExportArchive {
+            disk,
+            path,
+            name: format!("{}.zip", organization.slug),
+        })
+    }
+}
+
+impl IntoFuture for ExportWithFiles {
+    type Output = laravel::Result<ExportArchive>;
+    type IntoFuture = BoxFuture<'static, laravel::Result<ExportArchive>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.run())
+    }
+}
+
+/// The zip an [`ExportWithFiles`] wrote: where it is, and a signed download of it.
+///
+/// ```no_run
+/// use laravel::time::ToSpan;
+///
+/// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+/// let archive = acme.export().with_files().await?;
+/// let url = archive.temporary_url(24.hours()).await?;
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Debug)]
+pub struct ExportArchive {
+    /// The disk it's on, or `None` for the default disk.
+    pub disk: Option<String>,
+    /// Its path on the disk, as `exports/acme.zip`.
+    pub path: String,
+    name: String,
+}
+
+impl ExportArchive {
+    /// A URL that downloads the zip, as `acme.zip`, until `expiration`, a time or a span from
+    /// now, as `24.hours()`: the disk's own signed URL, a presigned one on S3 or R2, or on a local
+    /// disk with a mount the application signs and serves.
+    ///
+    /// ```no_run
+    /// use laravel::time::ToSpan;
+    ///
+    /// # async fn example(archive: laravel_organization::ExportArchive) -> laravel::Result<()> {
+    /// let url = archive.temporary_url(24.hours()).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The disk's, as a local disk without a mount, which has no URLs.
+    pub async fn temporary_url(
+        &self,
+        expiration: impl Into<laravel::time::Moment>,
+    ) -> laravel::Result<String> {
+        disk_named(self.disk.as_deref())?
+            .download(&self.path)?
+            .name(self.name.as_str())
+            .content_type("application/zip")
+            .temporary_url(expiration)
+            .await
     }
 }
 

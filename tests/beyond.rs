@@ -1,11 +1,12 @@
-//! Scoping beyond the database: the cache, storage, broadcast channels, and the organization
-//! and project in the log context.
+//! Scoping beyond the database: each organization's data key, the cache, storage, broadcast
+//! channels, and the organization and project in the log context.
 
 mod common;
 
 use common::{error, organization, user};
 use laravel::broadcast;
 use laravel::context;
+use laravel::db::{self, col};
 use laravel::event::Event;
 use laravel::model::create;
 use laravel::storage;
@@ -13,6 +14,59 @@ use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use laravel_organization::Error;
 use laravel_organization::prelude::*;
+
+/// The organization's key as the database keeps it, encrypted with `APP_KEY`.
+async fn stored_key(organization: &Organization) -> Option<String> {
+    db::table("organization_keys")
+        .filter(col("organization_id").eq(organization.id))
+        .value("key")
+        .await
+        .unwrap()
+}
+
+/// Each organization encrypts with a key of its own, the same every time, kept encrypted with
+/// `APP_KEY`, and a purge deletes it.
+#[laravel::test(app = common::create)]
+async fn each_organization_encrypts_with_its_own_key_until_its_purge() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+
+    let letter = acme
+        .encrypter()
+        .await
+        .unwrap()
+        .encrypt_string("Dear parents")
+        .unwrap();
+    assert_eq!(
+        acme.encrypter()
+            .await
+            .unwrap()
+            .decrypt_string(&letter)
+            .unwrap(),
+        "Dear parents"
+    );
+    assert!(
+        globex
+            .encrypter()
+            .await
+            .unwrap()
+            .decrypt_string(&letter)
+            .is_err()
+    );
+    assert!(
+        laravel::crypt::decrypt_string(&letter).is_err(),
+        "not with APP_KEY"
+    );
+
+    let stored = stored_key(&acme).await.unwrap();
+    let key = laravel::crypt::decrypt_string(&stored).unwrap();
+    assert!(key.starts_with("base64:") && !stored.contains(&key["base64:".len()..]));
+
+    acme.clone().purge().await.unwrap();
+    assert_eq!(stored_key(&acme).await, None);
+    assert!(stored_key(&globex).await.is_some());
+}
 
 #[laravel::test(app = common::create)]
 async fn each_organization_has_its_own_cache_keys() {

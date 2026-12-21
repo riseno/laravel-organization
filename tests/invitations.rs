@@ -9,13 +9,15 @@ use laravel::db;
 use laravel::event;
 use laravel::mail;
 use laravel::model::create;
+use laravel::rate_limit::Limit;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use laravel_organization::prelude::*;
 use laravel_organization::{
-    Error, InvitationDeclined, InvitationMail, InvitationRevoked, MemberInvited, MemberJoined,
-    OrganizationServiceProvider, Plan,
+    Error, InvitationDeclined, InvitationKind, InvitationMail, InvitationRevoked, MemberInvited,
+    MemberJoined, OrganizationServiceProvider, Plan,
 };
+use serde_json::json;
 
 #[laravel::test(app = common::create)]
 async fn an_email_invitation_is_sent_and_accepted() {
@@ -455,4 +457,145 @@ async fn the_plain_token_is_nowhere_in_the_database() {
             .unwrap()
             .is_none()
     );
+}
+
+/// Codes looked up at most three times an hour by a user and five by an IP address, so a test
+/// reaches both limits.
+fn few_code_lookups() -> Application {
+    common::configure_with(
+        OrganizationServiceProvider::new()
+            .invitation_code_limits(Limit::per_hour(3), Limit::per_hour(5)),
+    )
+    .create()
+}
+
+#[laravel::test(app = common::create)]
+async fn a_code_is_found_in_any_case_and_joins_once_without_an_address(app: Application) {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let code = acme
+        .invite_code()
+        .as_role(Role::Admin)
+        .metadata(json!({ "person_id": 7 }))
+        .expires_in(2.days())
+        .create()
+        .await
+        .unwrap();
+    let shown = code.plain_text_token.clone();
+    let (letters, digits) = shown.split_once('-').unwrap();
+    assert!(
+        letters.len() == 4
+            && letters
+                .chars()
+                .all(|c| c.is_ascii_uppercase() && c != 'I' && c != 'O')
+            && digits.len() == 4
+            && digits.chars().all(|c| c.is_ascii_digit()),
+        "{shown}"
+    );
+    assert_eq!((code.kind, code.is_link()), (InvitationKind::Code, false));
+
+    // Whatever the case, dash and spaces it's typed with, by a guest too...
+    let typed = format!(" {} {} ", letters.to_lowercase(), digits);
+    app.get(format!("/codes/{}", typed.replace(' ', "%20")))
+        .await
+        .assert_ok()
+        .assert_json(json!({
+            "organization_id": acme.id,
+            "role": "admin",
+            "metadata": { "person_id": 7 },
+        }));
+
+    // Nana's address is no one's in particular, and the code is used up...
+    let nana = user("Nana").await;
+    app.post(format!("/codes/{}/accept", shown.to_lowercase()))
+        .acting_as(&nana)
+        .await
+        .assert_ok();
+    assert_eq!(nana.role_in(&acme).await.unwrap(), Some(Role::Admin));
+    let sam = user("Sam").await;
+    let used = app
+        .post(format!("/codes/{shown}/accept"))
+        .acting_as(&sam)
+        .await;
+    used.assert_status(410);
+    assert!(!sam.is_member_of(&acme).await.unwrap());
+    let stored = Invitation::find(code.id).await.unwrap().unwrap();
+    assert!(stored.accepted_at.is_some() && stored.uses == 1);
+
+    // ...and it isn't a token: the token lookup, which counts no guesses, doesn't find it.
+    for token in [shown.clone(), shown.replace('-', "")] {
+        assert!(Invitation::find_by_token(&token).await.unwrap().is_none());
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_code_may_be_revoked_or_expire(app: Application) {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let dana = user("Dana").await;
+
+    let mut revoked = acme.invite_code().create().await.unwrap();
+    revoked.revoke().await.unwrap();
+    assert_eq!(
+        error(&revoked.accept(&dana).await.unwrap_err()),
+        Error::InvitationClosed("revoked")
+    );
+
+    let expiring = acme
+        .invite_code()
+        .expires_in(1.days())
+        .create()
+        .await
+        .unwrap();
+    app.travel(2.days());
+    app.post(format!("/codes/{}/accept", expiring.plain_text_token))
+        .acting_as(&dana)
+        .await
+        .assert_status(410);
+    app.get("/codes/ZZZZ-0000").await.assert_not_found();
+}
+
+/// Each lookup counts against the user and against the IP address, found or not, so codes
+/// can't be guessed by many users from one address nor by one user from many.
+#[laravel::test(app = few_code_lookups)]
+async fn code_lookups_are_limited_for_each_user_and_address(app: Application) {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let code = acme.invite_code().create().await.unwrap();
+    let (dana, erin) = (user("Dana").await, user("Erin").await);
+    let home = [192, 0, 2, 1];
+    let guess = |who: &User, ip: [u8; 4]| {
+        app.get("/codes/ABCD-1234")
+            .acting_as(who)
+            .with_ip(std::net::IpAddr::from(ip))
+    };
+
+    for _ in 0..3 {
+        guess(&dana, home).await.assert_not_found();
+    }
+    guess(&dana, home).await.assert_status(429);
+    // Erin, from the same address, has the two her refused fourth left of its five...
+    guess(&erin, home).await.assert_not_found();
+    guess(&erin, home).await.assert_not_found();
+    guess(&erin, home).await.assert_status(429);
+
+    // Another address has its own, and a lookup that finds the code counts too...
+    let elsewhere = [198, 51, 100, 7];
+    let frank = user("Frank").await;
+    for _ in 0..3 {
+        app.get(format!("/codes/{}", code.plain_text_token))
+            .acting_as(&frank)
+            .with_ip(std::net::IpAddr::from(elsewhere))
+            .await
+            .assert_ok();
+    }
+    guess(&frank, elsewhere).await.assert_status(429);
+    // ...and a guest counts against its address alone.
+    let guest = || {
+        app.get("/codes/ABCD-1234")
+            .with_ip(std::net::IpAddr::from(elsewhere))
+    };
+    guest().await.assert_not_found();
+    guest().await.assert_not_found();
+    guest().await.assert_status(429);
 }

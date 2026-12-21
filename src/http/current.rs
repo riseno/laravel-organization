@@ -320,15 +320,8 @@ pub(crate) async fn execute<T>(
     project: Option<&Project>,
     work: impl Future<Output = laravel::Result<T>>,
 ) -> laravel::Result<T> {
-    let rls = crate::service_provider::tenancy().await?.rls;
     let work = crate::scoping::isolation::within(organization, work);
-    let work = async {
-        if rls {
-            crate::rls::within(organization.id, work).await
-        } else {
-            work.await
-        }
-    };
+    let work = crate::rls::within(organization.id, work);
     executing(organization, project, work)
         .instrument(span(organization, project))
         .await

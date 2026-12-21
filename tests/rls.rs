@@ -1,16 +1,17 @@
 //! PostgreSQL row-level security, behind the guard: the policies `rls::enable` creates keep a
-//! request, a job and `execute` to their organization's rows even with the guard off, and a
-//! pooled connection goes back without the tenant. On MySQL and SQLite, it changes nothing.
+//! request, a job and `execute` to their organization's rows even with the guard off, show no rows
+//! with no organization set but inside `rls::bypass`, and a pooled connection goes back without
+//! the tenant. On MySQL and SQLite, it changes nothing.
 
 mod common;
 
-use common::{Invoice, Task, User, organization, user};
+use common::{Invoice, InvoiceLine, Task, User, organization, user};
 use laravel::db;
 use laravel::model::create;
 use laravel::queue::{Queueable, job};
 use laravel::testing::prelude::*;
-use laravel_organization::OrganizationServiceProvider;
 use laravel_organization::prelude::*;
+use laravel_organization::{OrganizationServiceProvider, rls};
 
 fn postgres() -> bool {
     common::database_url().starts_with("postgres")
@@ -113,20 +114,139 @@ async fn the_policy_keeps_a_request_to_its_organization_with_the_guard_off(app: 
         .assert_json(json!(["G-1"]));
 }
 
+/// What the role row-level security applies to reads of the invoices, with the guard off.
+async fn invoices_as_the_role() -> laravel::Result<Vec<String>> {
+    without_organization_scope(
+        Invoice::query()
+            .order_by(Invoice::id)
+            .pluck(Invoice::number),
+    )
+    .await
+}
+
+/// The rest of the test's transaction runs as a role row-level security applies to, as an
+/// application's own role, which isn't a superuser, does.
+async fn as_the_role() {
+    db::query!("set local role laravel_organization_rls")
+        .statement()
+        .await
+        .unwrap();
+}
+
 #[laravel::test(app = common::create)]
-async fn without_the_request_setting_it_the_policy_lets_every_row_through(app: Application) {
+async fn with_no_organization_set_the_policy_shows_no_rows(app: Application) {
     if !postgres() {
         return;
     }
     rls_role().await;
-    let (taylor, _, _) = world().await;
+    let (taylor, _, globex) = world().await;
 
-    // An app that hasn't turned it on, a command, a job or a migration...
+    // An app that hasn't turned it on for requests sets no organization, so it sees nothing...
     app.get("/rls/invoices")
         .header("x-organization", "acme")
         .acting_as(&taylor)
         .await
-        .assert_json(json!(["A-1", "G-1"]));
+        .assert_json(json!([]));
+    // ...nor does a command or a job without one, and it can't write any organization's rows.
+    as_the_role().await;
+    assert!(invoices_as_the_role().await.unwrap().is_empty());
+    let id = globex.id;
+    let written = db::transaction(async |tx| {
+        db::query!(
+            tx,
+            "insert into invoices (organization_id, number, paid) values ({id}, 'G-2', false)"
+        )
+        .insert()
+        .await
+    })
+    .await;
+    assert!(written.is_err(), "{written:?}");
+}
+
+/// Reads and writes across organizations run inside `rls::bypass`, which also turns the guard
+/// off; an `execute` inside it is held to its organization again.
+#[laravel::test(app = with_rls)]
+async fn the_bypass_reaches_every_organizations_rows() {
+    if !postgres() {
+        return;
+    }
+    rls_role().await;
+    let (_, acme, globex) = world().await;
+    as_the_role().await;
+
+    let every = rls::bypass(|| {
+        Invoice::query()
+            .order_by(Invoice::id)
+            .pluck(Invoice::number)
+    })
+    .await
+    .unwrap();
+    assert_eq!(every, ["A-1", "G-1"]);
+    let id = globex.id;
+    rls::bypass(|| async {
+        db::query!(
+            "insert into invoices (organization_id, number, paid) values ({id}, 'G-2', false)"
+        )
+        .insert()
+        .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let inside = rls::bypass(|| acme.execute(invoices_as_the_role))
+        .await
+        .unwrap();
+    assert_eq!(inside, ["A-1"]);
+    // ...and once it's over, nothing again.
+    assert!(invoices_as_the_role().await.unwrap().is_empty());
+}
+
+/// The purge and the export set the organization they're for, so the role gets its rows, and no
+/// one else's, with nothing set around them.
+#[laravel::test(app = with_rls)]
+async fn the_purge_and_the_export_reach_their_organizations_rows() {
+    if !postgres() {
+        return;
+    }
+    rls_role().await;
+    let (_, acme, globex) = world().await;
+    // A line, whose foreign keys don't cascade, as the invoices' does past the policy...
+    db::transaction(async |tx| rls::enable(tx, "invoice_lines").await)
+        .await
+        .unwrap();
+    acme.execute(|| async {
+        let invoice = Invoice::scoped().first().await?.expect("Acme's invoice");
+        create!(InvoiceLine {
+            invoice_id: invoice.id,
+            description: "Hours"
+        })
+        .await
+    })
+    .await
+    .unwrap();
+    as_the_role().await;
+
+    let export = acme.export().await.unwrap();
+    let numbers: Vec<_> = export["invoices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|invoice| invoice["number"].clone())
+        .collect();
+    assert_eq!(numbers, [json!("A-1")]);
+    assert_eq!(export["invoice_lines"].as_array().unwrap().len(), 1);
+
+    acme.purge().await.unwrap();
+    let left = rls::bypass(|| {
+        Invoice::query()
+            .order_by(Invoice::id)
+            .pluck(Invoice::number)
+    })
+    .await
+    .unwrap();
+    assert_eq!(left, ["G-1"], "Acme's invoice is gone, Globex's stays");
+    assert!(Organization::find(globex.id).await.unwrap().is_some());
 }
 
 #[laravel::test(app = with_rls)]

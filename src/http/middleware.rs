@@ -166,10 +166,7 @@ impl Middleware for IdentifyOrganization {
         let span = current::span(&organization, project.as_ref());
         let work =
             crate::scoping::isolation::within(&organization, next.run(request)).instrument(span);
-        if tenancy.rls {
-            return crate::rls::within(organization.id, async { Ok(work.await) }).await;
-        }
-        Ok(work.await)
+        crate::rls::within(organization.id, async { Ok(work.await) }).await
     }
 }
 

@@ -100,7 +100,8 @@ pub use http::middleware::{IdentifyOrganization, RequirePermission, RequireRole,
 pub use models::audit::Audit;
 pub use models::domains::{Dns, Domain, Domains, FakeDns, SystemDns, TxtRecord};
 pub use models::invitation::{
-    Invitation, InvitationMail, NewInvitation, PendingInvitation, PendingInviteLink,
+    Invitation, InvitationKind, InvitationMail, NewInvitation, PendingInvitation,
+    PendingInviteCode, PendingInviteLink,
 };
 pub use models::membership::{Member, MemberWithUser, Members};
 pub use models::organization::Organization;
@@ -118,7 +119,7 @@ pub use tenancy::cache::{OrganizationCache, cache};
 pub use tenancy::impersonation::{
     Impersonate, Impersonation, ProtectFromImpersonation, impersonation, leave_impersonation,
 };
-pub use tenancy::lifecycle::Export;
+pub use tenancy::lifecycle::{Export, ExportArchive, ExportWithFiles};
 pub use tenancy::plan::{Plan, PlanProvider, Unlimited};
 pub use tenancy::queue::InOrganization;
 pub use tenancy::settings::{HasSettings, Settings, SettingsMut};

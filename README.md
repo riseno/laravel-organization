@@ -35,6 +35,7 @@ dana.has_permission_in(&website, "tasks:create").await?; // by her role's permis
 // Invitations
 acme.invite("dana@example.com").as_role(Role::Admin).send().await?;
 let link = acme.invite_link().expires_in(7.days()).create().await?;   // link.url()
+let code = acme.invite_code().expires_in(7.days()).create().await?;   // "PARK-4821", typed to join
 Invitation::find_by_token_or_fail(&token).await?.accept(&dana).await?;
 
 // The current organization
@@ -66,6 +67,10 @@ route.middleware(IdentifyOrganization::guests()).group(|route| { // login, SSO: 
 #[in_organization_database]
 #[model]
 pub struct Category { pub id: i64, pub name: String }   // in each organization's database alone
+
+// Its data
+let sealed = acme.encrypter().await?.encrypt_string("..")?; // its own key, destroyed at its purge
+let zip = acme.export().with_files().await?;                // rows and files; zip.temporary_url(..)
 ```
 
 [`docs/api.md`](docs/api.md) lists every public type, method, event and error.
@@ -100,12 +105,12 @@ impl laravel_organization::HasOrganizations for User {}
 laravel migrate
 ```
 
-- The provider adds the package's tables (`organizations`, `projects`, `project_plan_slots`, `memberships`, `invitations`, `organization_domains`, `organization_audit`), the `organization:*` commands, its views (the invitation email and the impersonation banner), and the guard that fails unscoped queries.
+- The provider adds the package's tables (`organizations`, `projects`, `project_plan_slots`, `memberships`, `invitations`, `organization_domains`, `organization_audit`, `organization_keys`), the `organization:*` commands, its views (the invitation email and the impersonation banner), and the guard that fails unscoped queries.
 - `User`'s key may be the `u64` that `laravel new` generates, or an `i64`. The package keeps user keys as `i64`, so `user.user_id()` is the one to compare with a `Member`'s `user_id` or to give an organization's `owner_id`.
 - The package's migrations are named `0001_01_02_*`, so they run after the framework's `0001_01_01_*` ones and before the application's own, whatever their dates: a migration of yours can reference `organizations` or `projects` in a foreign key.
 - `use laravel_organization::prelude::*;` brings the traits and types into scope.
 - The default `database` feature is the whole package, through the application's driver, such as `laravel-rust`'s `database-postgres`. The `inertia` feature shares the current organization and project with Inertia pages.
-- The provider's builder turns on the rest, each in its section: [`roles`](#members-and-roles), [`permissions`](#permissions), [`plans`](#plans), [`isolation`](#a-database-for-each-organization), [`row_level_security`](#row-level-security) and [`dns`](#custom-domains).
+- The provider's builder turns on the rest, each in its section: [`roles`](#members-and-roles), [`permissions`](#permissions), [`plans`](#plans), [`isolation`](#a-database-for-each-organization), [`row_level_security`](#row-level-security), [`dns`](#custom-domains) and [`invitation_code_limits`](#invitations).
 
 ## Organizations and projects
 
@@ -275,12 +280,14 @@ route.middleware((Authenticate, IdentifyOrganization)).group(|route| {
 
 ## Invitations
 
-An email invitation is for one address and used once; a link is for whoever holds it, until it expires or is revoked.
+An email invitation is for one address and used once; a link is for whoever holds it, until it expires or is revoked; a code, as `PARK-4821`, is for whoever types it, once.
 
 ```rust
 acme.invite("dana@example.com").as_role(Role::Admin).invited_by(&user).send().await?;
 let link = acme.invite_link().as_role(Role::Member).expires_in(7.days()).create().await?;
 let url = link.url();
+let code = acme.invite_code().metadata(json!({ "person_id": 7 })).expires_in(7.days()).create().await?;
+let typed = &code.plain_text_token;   // "PARK-4821": show it, or print it on a letter
 ```
 
 The link opens a page, so route a `GET` that shows the invitation, open to guests, beside the `POST` that accepts it:
@@ -306,7 +313,28 @@ A guest signs up, or logs in, from the page and comes back to accept, with the a
 - **The email:** `send` emails the link with the `organization::mail.invitation` view, on `laravel::mail`; put your own at `resources/views/vendor/organization/mail/invitation.html`.
 - **Lifetime and URL:** `ORGANIZATION_INVITATION_LIFETIME` (7 days) and `ORGANIZATION_INVITATION_URL` with the token (`/invitations/{token}`).
 - **Accepting** checks that the invitation is open and unexpired, that an email invitation is for the user's `email`, that they aren't a member already, and the [plan's seats](#plans). Joins to one organization take turns under a cache lock, so two people can't both take its last seat and a link accepted twice at once joins once; across servers that needs a shared cache store, such as `database` or `redis`.
-- **Managing:** `decline()` turns down an email invitation, `revoke()` withdraws either kind, and `acme.invitations().filter(Invitation::is_pending())` lists the open ones. Inviting a member, or an address with a pending invitation, is refused.
+- **Managing:** `decline()` turns down an email invitation or a code, `revoke()` withdraws any kind, and `acme.invitations().filter(Invitation::is_pending())` lists the open ones. Inviting a member, or an address with a pending invitation, is refused.
+
+**Codes.** A code is for an app's "join with a code" screen, as a school's letter to parents: whoever types it joins once, with no address to match, and `metadata` carries what the app needs back, as the pupil it's for. Route a lookup and an accept as for a link, with the code in place of the token, and the request, whose user and address the lookups are counted by:
+
+```rust
+// GET /codes/{code}, outside Authenticate: what the code joins
+pub async fn show(Params(code): Params<String>, request: Request) -> laravel::Result<Json<Value>> {
+    let invitation = Invitation::find_by_code_or_fail(&request, &code).await?;  // "park 4821" finds it too
+    Ok(Json(json!({ "organization_id": invitation.organization_id, "metadata": invitation.metadata })))
+}
+
+// POST /codes/{code}/accept, behind Authenticate
+pub async fn accept(user: Authenticated<User>, Params(code): Params<String>, request: Request) -> laravel::Result<Redirect> {
+    Invitation::find_by_code_or_fail(&request, &code).await?.accept(&*user).await?;
+    Ok(Redirect::to("/dashboard"))
+}
+```
+
+- **Typing:** four letters and four digits, without `I` and `O`, matched in any case and with or without the dash or spaces. Like a token, it's kept as a SHA-256 and shown once, as `plain_text_token`, and `find_by_token` never finds one.
+- **Once:** accepting closes it, as an email invitation, and two people accepting one code at once, on any servers, join once. `revoke()` withdraws it before then, and `ORGANIZATION_INVITATION_LIFETIME` or `expires_in` ends it.
+- **Guessing:** a code is short, so every lookup counts against the signed-in user's limit, 10 an hour, and the address's, 50 an hour, and past either one is a `429`, on every server with a shared cache store. Change them with the provider's `.invitation_code_limits(Limit::per_hour(5), Limit::per_hour(100))`.
+- **Listing:** `invitation.kind` is `InvitationKind::Email`, `Link` or `Code`, so `acme.invitations().filter(Invitation::kind.eq(InvitationKind::Code))` lists the codes.
 
 **Joining by email domain.** An organization may let anyone with a verified address at one of its [verified custom domains](#custom-domains) join, without an invitation:
 
@@ -388,6 +416,30 @@ let active = Organization::deleted_at.is_null() & Organization::suspended_at.is_
 for organization in Organization::query().filter(active).get().await? {
     organization.execute(expire_stale_requests).await?;
 }
+```
+
+- **API clients** authenticate with a bearer token through the framework's `RequestGuard` and name the organization with the `X-Organization` header. `IdentifyOrganization` checks the guard's user as it does the session's, so put it after `Authenticate::via::<ApiTokens>()`; without a session, a request that names no organization is a `404`:
+
+```rust
+// src/auth.rs: the user a token names, from the application's own tokens
+#[singleton]
+pub struct ApiTokens;
+
+impl RequestGuard for ApiTokens {
+    type User = User;
+
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<User>> {
+        match request.bearer_token() {
+            Some(token) => User::find_by_api_token(token).await,
+            None => Ok(None),
+        }
+    }
+}
+
+// routes/api.rs: curl -H "Authorization: Bearer $TOKEN" -H "X-Organization: acme" localhost:8000/api/invoices
+route.middleware((Authenticate::via::<ApiTokens>(), IdentifyOrganization)).group(|route| {
+    route.get("/invoices", invoices::index);
+});
 ```
 
 - A task spawned with `laravel::task::spawn` shares the request's context, so it runs in the request's organization. One spawned inside `execute` doesn't run in `execute`'s: call `execute` inside the task. `without_organization_scope` doesn't carry into spawned tasks, nor into futures running beside it.
@@ -501,10 +553,20 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 providers.add(OrganizationServiceProvider::<User>::new().row_level_security());
 ```
 
-- `rls::enable` adds a policy that keeps the rows of the organization the setting `laravel_organization.organization_id` names; a project model's are its organization's projects'.
-- With `row_level_security()`, each request behind `IdentifyOrganization` runs in a transaction that sets it first, so even a query inside `without_organization_scope` gets only the request's organization's rows, and a write of another's is refused. Each attempt of a job with `InOrganization`, and `execute`'s work, run in one too, and roll back when they fail.
-- `rls::disable` turns it off again. Both do nothing on MySQL and SQLite, so one migration serves every database.
-- It guards requests, jobs with `InOrganization` and `execute`; other commands and jobs, superusers and `BYPASSRLS` roles still see every row. The rest of its limits: [`docs/scoping.md`](docs/scoping.md#row-level-security).
+- `rls::enable` adds a policy that keeps the rows of the organization the setting `laravel_organization.organization_id` names, and no row when it names none; a project model's are its organization's projects'.
+- With `row_level_security()`, each request behind `IdentifyOrganization` runs in a transaction that sets it first, so even a query inside `without_organization_scope` gets only the request's organization's rows, and a write of another's is refused. Each attempt of a job with `InOrganization`, `execute`'s work, a purge and an export run in one too, and roll back when they fail.
+- Code that reads or writes across organizations, as a scheduled command, a job without `InOrganization`, a seeder or a data migration, runs inside `rls::bypass`, which turns the policy and the guard off for its work; without it, it sees no row and can't write one. An `execute` inside it is held to its organization again:
+
+```rust
+// A scheduled command: which organizations have reminders due, then each one's, in it
+let due = rls::bypass(|| Reminder::query().filter(Reminder::due_at.is_past()).pluck(Reminder::organization_id)).await?;
+for organization in Organization::query().filter(Organization::id.is_in(due)).get().await? {
+    organization.execute(send_reminders).await?;
+}
+```
+
+- `rls::disable` turns it off again. Both do nothing on MySQL and SQLite, so one migration serves every database, where `rls::bypass` is `without_organization_scope`.
+- Superusers and `BYPASSRLS` roles still see every row, so the application's role is neither; a role that migrates or backs up the database may be. The package's own tables, `projects` among them, take no policy, as the middleware reads them before it sets the organization. The rest of its limits: [`docs/scoping.md`](docs/scoping.md#row-level-security).
 
 ## A database for each organization
 
@@ -773,6 +835,8 @@ acme.suspended();           // bool
 let export = acme.export().await?;                   // JSON: every row of Acme, keyed by table
 acme.export().store("exports/acme.json").await?;     // written to the default disk too
 acme.export().disk("s3").await?;                     // or to another, at exports/acme.json
+let zip = acme.export().with_files().await?;         // a zip of the JSON and its files, at exports/acme.zip
+let url = zip.temporary_url(24.hours()).await?;      // a signed download, for its owner's email
 
 acme.trash().await?;        // the daily organization:purge purges it after ORGANIZATION_PURGE_AFTER_DAYS (30)
 acme.restore().await?;      // before then
@@ -781,8 +845,9 @@ acme.purge().await?;        // now
 
 - **Suspended:** `IdentifyOrganization` refuses its members with the framework's `403` page, which shows the error's message, so it reads the same with MiniJinja and Inertia; `resources/views/errors/403.html` restyles it. Someone who isn't a member gets `NotAMember`, as before, and doesn't learn that it's suspended.
 - **Trashed:** soft deleted, so it resolves to no request and lists in no user's organizations. `delete()` instead removes the row and, through foreign keys, everything that belongs to it.
-- **Purged:** deleted with its memberships, invitations, projects and every scoped model's rows, project models' first, its files on the default disk, and, with the `database` feature store, its and its projects' feature flag values. A scoped table doesn't need `cascade_on_delete`: a table whose rows another table's foreign key holds up is purged again after that one. The provider schedules `organization:purge` daily, on one runner.
+- **Purged:** deleted with its [key](#beyond-the-database), memberships, invitations, projects and every scoped model's rows, project models' first, its files on the default disk, and, with the `database` feature store, its and its projects' feature flag values. A scoped table doesn't need `cascade_on_delete`: a table whose rows another table's foreign key holds up is purged again after that one. The provider schedules `organization:purge` daily, on one runner.
 - **Exported:** the organization, its `memberships` and `invitations`, each scoped model's table and, with [a database for each](#a-database-for-each-organization), each [`#[in_organization_database]`](#tables-only-in-each-organizations-database) model's table there, every row serialized through its model, so `#[serde(skip)]` columns, such as an invitation's token hash, stay out.
+- **Exported with files:** `with_files()` writes a zip of `export.json` and each of the organization's files on the default disk under `files/`, as `files/invoices/1001.pdf`, to `exports/{slug}.zip` there, or `.store(path)` and `.disk(name)` as the JSON's. It streams each file into the zip a chunk at a time, stored as it is, since PDFs and images are compressed already, so an organization's files needn't fit in memory; a zip past 4 GiB or 65,535 files fails, as it has no ZIP64. `temporary_url(expiration)` is the zip's download until then, named `{slug}.zip`: S3's presigned URL, or an app-signed one on a local disk with a URL. `OrganizationExported` carries its disk and path.
 
 **A trashed project** is out of `Project::scoped()` and resolves to no `{project}` route, so a route that restores it names it by its key, from `Project::only_trashed()`:
 
@@ -834,6 +899,18 @@ acme.storage().disk("s3").files("invoices").await?;                             
 - Paths go in and come out relative to the organization, and can't leave its directory, since the disk refuses `..`.
 - Neither wraps every method of the framework's: `acme.cache().key("stats")` and `acme.storage().path("logo.png")` give the key and path for the rest.
 - A purge deletes the organization's files on the default disk. Delete those on other disks in an `OrganizationPurged` listener, with `event.organization.storage().disk("s3").delete_directory("")`, and let cache entries expire.
+
+**Its own key.** `encrypter()` is the framework's `Encrypter` with a key of the organization's, for what only it should read, as a column of letters or of medical notes. The key is made the first time it's asked for, the same on every server, and a purge destroys it, so what it encrypted can't be read again, even from a copy of the rows:
+
+```rust
+let encrypter = acme.encrypter().await?;
+let sealed = encrypter.encrypt_string("Dear parents, ..")?;   // keep it in a text column
+let letter = encrypter.decrypt_string(&sealed)?;
+```
+
+- The keys are kept in the central `organization_keys` table, each encrypted with `APP_KEY`. Rotate `APP_KEY` with the old one in `APP_PREVIOUS_KEYS`, which decrypts the keys, and keep it there: without it, every organization's key, and what it encrypted, is lost.
+- **Backups:** a backup taken before a purge still holds the purged organization's key, encrypted with `APP_KEY`, beside its rows. Its data is gone for good only once those backups have expired, so keep backups for no longer than you promise to keep a purged organization's data, and keep `APP_KEY` out of them.
+- It's AES-256-GCM, and it encrypts what the application gives it: the package's own tables, and the files on its disks, aren't encrypted with it.
 
 **Broadcasting.** Channels are under `organizations.{slug}`. `channel.organizations()` in `routes/channels.rs` lets the organization's members, and only them, subscribe to `organizations.{slug}` and `organizations.{slug}.{name}`; a trashed or suspended organization's channels refuse everyone:
 
@@ -1051,7 +1128,7 @@ What a package can't do on Laravel Rust 0.4.0, in short. Each one, the tests tha
 - **A queued job runs in its organization only with `InOrganization`** in its `middleware`, since a package can't act when a job starts; and it can't carry a scoped model, which the worker reloads by key alone: carry its key and read it with `scoped()`.
 - **Hook-less inserts are refused** inside a tenant: use `create!([..])`, or `without_organization_scope`.
 - **Raw SQL** must compare the tenant column, unqualified or qualified with the table's name; an alias, as `i.organization_id`, isn't recognized, and the query fails closed.
-- **Row-level security** is set per request, job and `execute`, in a transaction, not per query.
+- **Row-level security** is set per request, job and `execute`, in a transaction, not per query, and code across organizations runs in `rls::bypass`.
 - **With a database for each organization**, code in an organization's request reaches the central tables with `central(|| ..)`, and an organization's table can't share its name with a central table the application queries, since the guard knows a query's table, not its model.
 - **Files** are prefixed paths on the existing disks, not a custom disk.
 

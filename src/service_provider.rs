@@ -12,6 +12,7 @@ use laravel::event::Event;
 use laravel::foundation::{Host, ServiceProvider};
 use laravel::http::Request;
 use laravel::model::{Created, Deleted, Updated, create, update};
+use laravel::rate_limit::Limit;
 use laravel::time::ToSpan;
 use serde_json::json;
 
@@ -58,6 +59,7 @@ pub struct OrganizationServiceProvider<U> {
     databases: Option<DatabasePerOrganization>,
     dns: Arc<dyn Dns>,
     rls: bool,
+    code_limits: (Limit, Limit),
     users: PhantomData<fn() -> U>,
 }
 
@@ -80,6 +82,7 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
             databases: None,
             dns: Arc::new(SystemDns),
             rls: false,
+            code_limits: (Limit::per_hour(10), Limit::per_hour(50)),
             users: PhantomData,
         }
     }
@@ -223,6 +226,27 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
         self.rls = true;
         self
     }
+
+    /// How many code lookups, [`Invitation::find_by_code`](crate::Invitation::find_by_code), a
+    /// signed-in user and an IP address may each make: 10 an hour for a user and 50 for an
+    /// address, as several people share one behind a mobile carrier's NAT, by default.
+    ///
+    /// ```no_run
+    /// use laravel::rate_limit::Limit;
+    /// # use laravel::model::model;
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # impl laravel_organization::HasOrganizations for User {}
+    /// let provider = laravel_organization::OrganizationServiceProvider::<User>::new()
+    ///     .invitation_code_limits(Limit::per_hour(5), Limit::per_hour(100));
+    /// ```
+    ///
+    /// The counts live in the default cache store, so servers share them when it's shared, as
+    /// `database` or `redis` is.
+    #[must_use]
+    pub fn invitation_code_limits(mut self, per_user: Limit, per_ip: Limit) -> Self {
+        self.code_limits = (per_user, per_ip);
+        self
+    }
 }
 
 impl<U: HasOrganizations + Authenticatable> Default for OrganizationServiceProvider<U> {
@@ -257,6 +281,7 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
             dns: Arc::clone(&self.dns),
             fake_dns: Mutex::default(),
             rls: self.rls,
+            code_limits: self.code_limits,
             test_copy: OnceLock::new(),
         });
         // A refusal's message is the end user's; what the developer can do goes to the log...
@@ -487,6 +512,8 @@ pub(crate) struct Tenancy {
     pub(crate) fake_dns: Mutex<Option<FakeDns>>,
     /// Whether requests set the organization for row-level security.
     pub(crate) rls: bool,
+    /// How many code lookups a user, then an IP address, may make.
+    pub(crate) code_limits: (Limit, Limit),
     /// The name of the copy of the central database that `refresh_database` gave the test, once
     /// it's read, which organizations' databases are named after.
     pub(crate) test_copy: OnceLock<Option<String>>,

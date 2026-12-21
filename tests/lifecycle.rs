@@ -328,6 +328,86 @@ async fn an_export_may_be_written_to_a_disk() {
     });
 }
 
+/// Each entry of the zip, as Python's `zipfile` reads it after checking every entry's CRC: an
+/// implementation of its own, not this package's.
+fn unzipped(zip: &[u8]) -> serde_json::Map<String, serde_json::Value> {
+    let file = std::env::temp_dir().join(format!(
+        "laravel-organization-{}.zip",
+        laravel::str::random(8)
+    ));
+    std::fs::write(&file, zip).unwrap();
+    let read = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import json, sys, zipfile\n\
+             archive = zipfile.ZipFile(sys.argv[1])\n\
+             assert archive.testzip() is None\n\
+             print(json.dumps({entry.filename: archive.read(entry).hex() for entry in archive.infolist()}))",
+        )
+        .arg(&file)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&file);
+    assert!(
+        read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    serde_json::from_slice(&read.stdout).unwrap()
+}
+
+/// An export with files is a zip of the export's JSON and every file of the organization's, a
+/// large one too, and none of another's, with a signed download.
+#[laravel::test(app = common::create)]
+async fn an_export_with_files_is_a_zip_of_the_rows_and_the_files() {
+    let local = storage::fake("local").unwrap();
+    let events = event::fake().only::<OrganizationExported>();
+    let World { acme, globex, .. } = world().await;
+    let photo: Vec<u8> = (0..3_000_000_u32).map(|i| (i % 251) as u8).collect();
+    acme.storage()
+        .put("letters/1.pdf", "%PDF-1.7")
+        .await
+        .unwrap();
+    acme.storage()
+        .put("photo.jpg", photo.clone())
+        .await
+        .unwrap();
+    globex
+        .storage()
+        .put("theirs.txt", "Globex's")
+        .await
+        .unwrap();
+
+    let archive = acme.export().with_files().await.unwrap();
+
+    assert_eq!(
+        (archive.disk.as_deref(), archive.path.as_str()),
+        (None, "exports/acme.zip")
+    );
+    let entries = unzipped(&local.get("exports/acme.zip").await.unwrap());
+    let mut names: Vec<_> = entries.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["export.json", "files/letters/1.pdf", "files/photo.jpg"]
+    );
+    let entry = |name: &str| hex::decode(entries[name].as_str().unwrap()).unwrap();
+    assert_eq!(entry("files/photo.jpg"), photo);
+    assert_eq!(entry("files/letters/1.pdf"), b"%PDF-1.7");
+    let json: serde_json::Value = serde_json::from_slice(&entry("export.json")).unwrap();
+    assert_eq!(json["organization"]["id"], acme.id);
+    assert_eq!(json["invoices"].as_array().unwrap().len(), 1);
+    events.assert_dispatched_where::<OrganizationExported>(|event| {
+        event.path.as_deref() == Some("exports/acme.zip") && event.disk.is_none()
+    });
+
+    let url = archive.temporary_url(24.hours()).await.unwrap();
+    assert!(
+        url.contains("exports/acme.zip") && url.contains("expires="),
+        "{url}"
+    );
+}
+
 #[flag]
 pub fn new_billing(_organization: &Organization) -> bool {
     false

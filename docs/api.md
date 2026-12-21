@@ -15,6 +15,7 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | | `.isolation(impl Isolation)` | How tenants are kept apart: `SharedDatabase` by default, or `DatabasePerOrganization` |
 | | `.dns(impl Dns)` | Where custom domains' TXT records are looked up; `SystemDns` by default |
 | | `.row_level_security()` | Run requests, jobs with `InOrganization` and `execute` in a transaction that sets the organization for PostgreSQL's row-level security; refused at boot with `DatabasePerOrganization` |
+| | `.invitation_code_limits(per_user, per_ip)` | How many code lookups a user, and an address, may make: `Limit::per_hour(10)` and `Limit::per_hour(50)` by default |
 | `HasOrganizations` | `impl HasOrganizations for User {}` | The user as a member; its key is a `UserKey`: the `u64` that `laravel new` generates, or an `i64` |
 | `UserKey` | `u64`, `i64`; `.to_i64()`, `from_i64(key)` | A user model's key, which the package keeps as an `i64` |
 | `OrganizationConfig` | section | `resolvers`, `header`, `project_header`, `domain`, `projects`, `personal`, `invitation_lifetime`, `invitation_url`, `purge_after_days`, `roles` |
@@ -34,9 +35,14 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | | `.purge()` | Delete it with its memberships, invitations, projects, every scoped model's rows, its files on the default disk, with the `database` feature store its and its projects' flag values, and with `DatabasePerOrganization` its database |
 | | `.export() -> Export` | Await for every row as JSON, keyed by table: its own, its members', invitations', domains' and audit log's, each scoped model's, and in a database of its own every row of each `#[in_organization_database]` model's table |
 | `Export` | `.store(path)`, `.disk(name)` | Write it to a file too: the default disk, `exports/{slug}.json` |
+| | `.with_files() -> ExportWithFiles` | A zip instead, of `export.json` and the organization's files on the default disk under `files/` |
+| `ExportWithFiles` | `.store(path)`, `.disk(name)`; await for `ExportArchive` | Stream the zip, its entries stored, to `exports/{slug}.zip` on the default disk, or the path and disk given; past 4 GiB or 65,535 files it fails, as it has no ZIP64 |
+| `ExportArchive` | `disk, path`; `.temporary_url(expiration) -> String` | The zip written; a signed download of it, named `{slug}.zip`, until `expiration` |
+| | `.encrypter() -> Encrypter` | The framework's `Encrypter` with the organization's own AES-256-GCM key, made on first use, the same on every server, kept in `organization_keys` encrypted with `APP_KEY` (and `APP_PREVIOUS_KEYS`), and deleted with the organization; a backup taken before keeps it |
 | | `.transfer_ownership(&user)` | Make a member the owner; the old owner becomes the highest role below owner |
 | | `.invite(email) -> PendingInvitation` | Start an email invitation |
 | | `.invite_link() -> PendingInviteLink` | Start an invitation link |
+| | `.invite_code() -> PendingInviteCode` | Start a short code, as `PARK-4821` |
 | `Project` | `#[model]`, `#[belongs_to_organization]`: `id, organization_id, owner_id, name, slug, settings, plan_slot, deleted_at, created_at, updated_at` | Created with `create!(org.projects() { name })`; slug unique in the organization, lowercase letters, digits and dashes; owner defaults to the organization's; `plan_slot` is its place in the plan's `projects`, claimed in `project_plan_slots` before the write and unique in the organization (`None` while trashed or without a limit) |
 | | `Project::scoped() -> Builder<Project>` | The current organization's projects that aren't trashed, as soft deletes |
 | | `Project::with_trashed()`, `Project::only_trashed()` | Trashed ones too, or those alone, as Laravel's `withTrashed()` and `onlyTrashed()`: `Project::only_trashed().find_or_fail(id)` for a restore route |
@@ -78,19 +84,24 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 
 | Item | Signature | Does |
 | --- | --- | --- |
-| `PendingInvitation` | `.as_role(role)`, `.expires_in(span)`, `.invited_by(&user)` | Options; `Role::Member` and `ORGANIZATION_INVITATION_LIFETIME` by default |
+| `PendingInvitation` | `.as_role(role)`, `.expires_in(span)`, `.invited_by(&user)`, `.metadata(json)` | Options; `Role::Member` and `ORGANIZATION_INVITATION_LIFETIME` by default |
 | | `.send() -> NewInvitation` | Store and email it; refuses members, pending duplicates and a full plan |
-| `PendingInviteLink` | `.as_role(role)`, `.expires_in(span)`, `.invited_by(&user)` | Options |
+| `PendingInviteLink` | `.as_role(role)`, `.expires_in(span)`, `.invited_by(&user)`, `.metadata(json)` | Options |
 | | `.create() -> NewInvitation` | Store the link |
-| `NewInvitation` | `invitation, plain_text_token`; derefs to `Invitation` | The invitation just made, with its token, which only it has |
-| | `.url() -> String` | The accept page, from `ORGANIZATION_INVITATION_URL` |
-| `Invitation` | `#[model]`: `id, organization_id, email, role, invited_by, uses, expires_at, accepted_at, declined_at, revoked_at, created_at, updated_at` | `email` is `None` for a link; the table keeps the token's SHA-256 |
-| | `Invitation::find_by_token(token) -> Option<Invitation>` | Hash the token and look it up |
+| `PendingInviteCode` | `.as_role(role)`, `.expires_in(span)`, `.invited_by(&user)`, `.metadata(json)` | Options |
+| | `.create() -> NewInvitation` | Store a new code: four letters, no `I` or `O`, a dash and four digits |
+| `NewInvitation` | `invitation, plain_text_token`; derefs to `Invitation` | The invitation just made, with its token or code, which only it has |
+| | `.url() -> String` | The accept page, from `ORGANIZATION_INVITATION_URL`, for an email invitation or a link |
+| `Invitation` | `#[model]`: `id, organization_id, kind, email, role, metadata, invited_by, uses, expires_at, accepted_at, declined_at, revoked_at, created_at, updated_at` | `email` is `None` for a link or a code; the table keeps the token's or the code's SHA-256 |
+| | `Invitation::find_by_token(token) -> Option<Invitation>` | Hash the token and look it up; never a code |
 | | `Invitation::find_by_token_or_fail(token) -> Invitation` | Or a `404`; the link's `GET` page, open to guests, shows it from here |
+| | `Invitation::find_by_code(&request, code) -> Option<Invitation>` | Look up a code in any case, with or without its dash; counts against the request's user's and address's limits, `TooManyAttempts` (`429`) past either |
+| | `Invitation::find_by_code_or_fail(&request, code) -> Invitation` | Or a `404` |
+| `InvitationKind` | `Email`, `Link`, `Code` | An invitation's `kind`, stored as `email`, `link` and `code` |
 | | `Invitation::is_pending() -> Condition` | Open and unexpired, for `.filter(..)` |
-| | `.accept(&user) -> Member` | Join with its role; checks expiry, recipient, suspension, membership, seats. The page's `POST`, behind `Authenticate`: a guest signs up or logs in first |
-| | `.decline()`, `.revoke()` | Close it |
-| | `.is_link() -> bool` | Link or email |
+| | `.accept(&user) -> Member` | Join with its role; checks expiry, recipient, suspension, membership, seats; closes an email invitation or a code. The page's `POST`, behind `Authenticate`: a guest signs up or logs in first |
+| | `.decline()`, `.revoke()` | Close it; a link can't be declined |
+| | `.is_link() -> bool` | A link, which many may accept |
 | `InvitationMail` | `#[derive(Mailable)]`: `organization, email, role, url, expires_on` | The email; view `organization::mail.invitation`. `expires_on` is in UTC, as `2026-12-16 14:30 UTC` |
 | `Organization` | `.auto_join(domain) -> AutoJoin` | Let verified addresses at a verified domain join; await to save |
 | | `.stop_auto_join(domain)` | Stop it |
@@ -164,7 +175,8 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | | `.pool(\|pool\| pool.max_connections(n))` | Each organization's pool, from 1 connection closed after 60 seconds unused; a server warns when it starts if its central pool and every organization's could pass the database's `max_connections` |
 | | `.seeder(tenant)` | A `#[seeder]` fn, run as the organization in a transaction on its database: after a new organization's migrations, and with `organization:migrate --seed` |
 | `central(\|\| work)` | `async fn -> output` | Run `work` on the central database, from inside an organization with its own |
-| `rls::enable(tx, table)`, `rls::disable(tx, table)` | migration helpers | Row-level security on a scoped model's table, by `laravel_organization.organization_id`; nothing on MySQL and SQLite |
+| `rls::enable(tx, table)`, `rls::disable(tx, table)` | migration helpers | Row-level security on a scoped model's table, by `laravel_organization.organization_id`, and no row when it's unset; nothing on MySQL and SQLite |
+| `rls::bypass(\|\| work).await -> Result<T>` | fn | Run `work` past the policies and the guard, for code across organizations: a command, a job without `InOrganization`, a seeder, a data migration; an `execute` inside it is held to its organization again; `without_organization_scope` on MySQL and SQLite |
 
 ## Beyond the database
 
@@ -213,7 +225,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `ProjectCreated` | `project` | After every create of the model |
 | `OrganizationTrashed`, `OrganizationRestored` | `organization` | `trash()` and `restore()`; deleting a user, with `user.delete()` or `User::destroy(..)` but not a query delete, trashes the organizations they own |
 | `ProjectTrashed`, `ProjectRestored` | `project` | `trash()` and `restore()` |
-| `MemberInvited` | `organization, invitation` | An email invitation is sent or a link created |
+| `MemberInvited` | `organization, invitation` | An email invitation is sent, or a link or a code created |
 | `InvitationDeclined`, `InvitationRevoked` | `invitation` | `decline()` and `revoke()` |
 | `MemberJoined` | `organization, user_id, role, invitation: Option<Invitation>` | `accept()`, `join()` or `add_member()` in an organization, with the invitation if any |
 | `MemberRemoved` | `organization, user_id` | `remove_member()` in an organization |
@@ -222,7 +234,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `OrganizationSwitched` | `organization, user_id` | `switch_to()` |
 | `OrganizationSuspended`, `OrganizationUnsuspended` | `organization` | `suspend()` and `unsuspend()` |
 | `OrganizationPurged` | `organization` | `purge()`, by hand or by `organization:purge` |
-| `OrganizationExported` | `organization, disk, path` | `export()`, with the `disk` and `path` it was written to |
+| `OrganizationExported` | `organization, disk, path` | `export()` and `with_files()`, with the `disk` and `path` it was written to |
 | `ImpersonationStarted`, `ImpersonationStopped` | `organization, impersonator_id, user_id` | `auth.impersonate()` and `auth.leave_impersonation()` |
 | `DomainVerified`, `DomainUnverified` | `organization, domain` | A custom domain's TXT record is found, or is gone |
 
@@ -264,7 +276,7 @@ plain words. What the developer can do instead, as raising a plan's limit, is in
 | `InvitationExpired`, `InvitationClosed(how)` | 410 | Expired, or accepted, declined or revoked |
 | `WrongRecipient { email }` | 403 | An email invitation for another address |
 | `LinkCannotBeDeclined` | 409 | `decline()` on a link |
-| `InvitationNotFound` | 404 | No invitation has the token |
+| `InvitationNotFound` | 404 | No invitation has the token or the code |
 | `OwnerCannotChange { organization }` | 409 | Removing, demoting or overriding the owner |
 | `OwnerIsTransferred` | 422 | Giving `Role::Owner` as a role |
 | `OwnershipChanged { organization }` | 409 | `transfer_ownership` from a copy whose owner no longer owns the organization; reload it with `Organization::find_or_fail(id)` |

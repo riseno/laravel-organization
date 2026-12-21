@@ -121,16 +121,25 @@ Each attempt of a job with `InOrganization`, and `execute`'s work, run in such a
 which rolls back when they fail; an `execute` inside a request or another `execute` is a savepoint
 that puts the outer organization back when it ends.
 
-- The policy lets every row through when no organization is set, so other commands and jobs,
-  migrations and the purge work as before: it guards requests, jobs with `InOrganization` and
-  `execute`, and the guard stays the first line everywhere.
+- The policy lets no row through when no organization is set, and none in: a command, a job
+  without `InOrganization`, a seeder or a data migration that reads or writes a protected table
+  runs inside `rls::bypass`, or as one organization inside `execute`. The purge and the export set
+  their organization themselves. `rls::bypass` runs its work in a transaction, or a savepoint of
+  the one it's in, as a migration's, that turns `laravel_organization.bypass` on, which the policy
+  lets every row through for, and turns the guard off as `without_organization_scope` does; an
+  `execute` inside it turns it off again for its own work. Migrations' DDL isn't held by the
+  policy, so `migrate` itself needs no bypass.
+- The guard stays the first line everywhere: the policy is behind it, for a query the guard lets
+  through, as one inside `without_organization_scope`.
 - A request, job or `execute` holds its connection until it's done, a task it spawns with
   `laravel::task::spawn` can't query, as in any transaction, and a statement that fails ends the
   transaction for the rest of it. Inside a request, run `execute`s one at a time: two at once, as
   `join!` runs them, are two savepoints of one transaction, and fail.
 - Forcing the policy applies it to the table's owner, usually the application's role, but
-  superusers and roles with `BYPASSRLS` still see every row.
-- Leave it off `organization_domains`: verifying a domain checks every organization's.
+  superusers and roles with `BYPASSRLS` still see every row, so the application's role is neither.
+- The package's own tables take no policy: the middleware reads `projects` and
+  `organization_domains` before it sets the organization, and verifying a domain checks every
+  organization's.
 
 ## Upstream hooks
 

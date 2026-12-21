@@ -1,5 +1,6 @@
-//! PostgreSQL row-level security, an opt-in second line of defense behind the guard: inside a
-//! request, PostgreSQL itself refuses rows of other organizations than the request's.
+//! PostgreSQL row-level security, an opt-in second line of defense behind the guard: the database
+//! itself returns a table's rows to the organization a request, job or `execute` sets, and none
+//! when none is set.
 //!
 //! Turn it on for a scoped model's table in a migration, and for requests in `src/app.rs`:
 //!
@@ -24,8 +25,9 @@
 //! `set_config(.., true)`, which lasts until the transaction ends, as `SET LOCAL` does, so a
 //! pooled connection goes back to the pool without a tenant. Jobs with
 //! [`InOrganization`](struct@crate::InOrganization), and [`execute`](crate::Organization::execute)'s
-//! work, run in one too. The policy lets every row through when no tenant is set, so other
-//! commands and jobs, migrations and the purge work as before.
+//! work, run in one too, and the package's purge and export set the organization they're for.
+//! Code that reads or writes every organization's rows, as a scheduled command's read across
+//! organizations or a data migration, runs inside [`bypass`].
 
 use laravel::db::{AssertSqlSafe, Driver, Transaction};
 
@@ -35,12 +37,15 @@ use crate::scoping::scope::{Level, ScopedTable};
 /// The setting that holds the request's organization.
 pub(crate) const SETTING: &str = "laravel_organization.organization_id";
 
+/// The setting that [`bypass`] turns on.
+const BYPASS: &str = "laravel_organization.bypass";
+
 /// Enables and forces row-level security on a scoped model's table, with a policy that keeps the
-/// rows of the organization `laravel_organization.organization_id` names, and every row when it
-/// names none. A project model's rows are its organization's projects'. Forcing it applies the
-/// policy to the table's owner too, which is usually the application's role; superusers and roles
-/// with `BYPASSRLS` still see everything. It does nothing on MySQL and SQLite, so one migration
-/// serves every database.
+/// rows of the organization `laravel_organization.organization_id` names, and no row when it names
+/// none, but inside [`bypass`]. A project model's rows are its organization's projects'. Forcing
+/// it applies the policy to the table's owner too, which is usually the application's role;
+/// superusers and roles with `BYPASSRLS` still see everything. It does nothing on MySQL and
+/// SQLite, so one migration serves every database.
 ///
 /// ```no_run
 /// # async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
@@ -66,7 +71,7 @@ pub async fn enable(tx: &mut Transaction<'_>, table: &str) -> laravel::Result<()
             quote(scoped.column)
         ),
     };
-    let check = format!("({current} is null or {rows})");
+    let check = format!("(current_setting('{BYPASS}', true) = 'on' or {rows})");
     // Looked up rather than `drop policy if exists`, which logs a notice on every first run...
     let exists = !laravel::db::query!(
         tx,
@@ -118,45 +123,107 @@ pub async fn disable(tx: &mut Transaction<'_>, table: &str) -> laravel::Result<(
     Ok(())
 }
 
-/// Runs `work`, a request's, a job's or `execute`'s, in a transaction that sets the organization
-/// for the policies, on PostgreSQL; elsewhere, it just runs it. An error from `work` rolls the
-/// transaction back.
+/// Runs `work` with every organization's rows in reach: past the policies [`enable`] gives tables,
+/// in a transaction on PostgreSQL that tells them so, and past the package's guard, as
+/// [`without_organization_scope`](crate::without_organization_scope) is. For code that reads or
+/// writes across organizations, as a scheduled command's read of what's due in every one, or a
+/// data migration:
+///
+/// ```no_run
+/// use laravel_organization::rls;
+/// # use laravel::model::model;
+/// # #[laravel_organization::belongs_to_organization]
+/// # #[model]
+/// # pub struct Reminder { pub id: i64, pub organization_id: i64, pub due_at: laravel::time::Timestamp }
+///
+/// # async fn example() -> laravel::Result<()> {
+/// let due = rls::bypass(|| {
+///     Reminder::query()
+///         .filter(Reminder::due_at.is_past())
+///         .pluck(Reminder::organization_id)
+/// })
+/// .await?;
+/// # Ok(()) }
+/// ```
+///
+/// An [`execute`](crate::Organization::execute) inside it is held to its organization again. An
+/// error from `work` rolls the transaction back. On MySQL and SQLite it runs `work` inside
+/// `without_organization_scope` alone.
+///
+/// # Errors
+///
+/// `work`'s errors, and the database's.
+pub async fn bypass<T, F>(work: impl FnOnce() -> F) -> laravel::Result<T>
+where
+    F: IntoFuture<Output = laravel::Result<T>>,
+{
+    let work = crate::without_organization_scope(async { work().await });
+    if laravel::db::default_connection()?.driver() != Driver::Postgres {
+        return work.await;
+    }
+    with_settings(None, true, work).await
+}
+
+/// Runs `work`, a request's, a job's, `execute`'s, a purge's or an export's, in a transaction that
+/// sets the organization for the policies and turns [`bypass`] off for it, when the application
+/// turned row-level security on, on PostgreSQL; else it just runs it. An error from `work` rolls
+/// the transaction back.
 pub(crate) async fn within<T>(
     organization_id: i64,
     work: impl Future<Output = laravel::Result<T>>,
 ) -> laravel::Result<T> {
-    if laravel::db::default_connection()?.driver() != Driver::Postgres {
+    if !crate::service_provider::tenancy().await?.rls
+        || laravel::db::default_connection()?.driver() != Driver::Postgres
+    {
         return work.await;
     }
+    with_settings(Some(organization_id), false, work).await
+}
+
+/// Runs `work` in a transaction with the organization and the bypass set as given, then puts back
+/// what an outer transaction had.
+async fn with_settings<T>(
+    organization_id: Option<i64>,
+    bypass: bool,
+    work: impl Future<Output = laravel::Result<T>>,
+) -> laravel::Result<T> {
+    // Boxed, as `execute`'s is, since a command's or a purge's work can be a large future...
+    let work = Box::pin(work);
     laravel::db::transaction(async |tx| {
         // An outer transaction's, as a request's around an `execute`, comes back after...
         let rows = laravel::db::query!(
             tx,
-            "select current_setting('laravel_organization.organization_id', true) as setting"
+            "select current_setting('laravel_organization.organization_id', true) as organization, current_setting('laravel_organization.bypass', true) as bypass"
         )
         .select()
         .await?;
-        let outer: Option<String> = rows[0].try_get("setting")?;
-        let id = organization_id.to_string();
-        laravel::db::query!(
-            tx,
-            "select set_config('laravel_organization.organization_id', {id}, true)"
-        )
-        .select()
-        .await?;
+        let outer: (Option<String>, Option<String>) =
+            (rows[0].try_get("organization")?, rows[0].try_get("bypass")?);
+        let organization = organization_id.map(|id| id.to_string()).unwrap_or_default();
+        let bypass = if bypass { "on" } else { "" };
+        set(tx, &organization, bypass).await?;
         let output = work.await?;
-        // The transaction's end clears it, unless it's a savepoint of an outer one, which this
-        // puts the outer's back for; a rollback puts it back itself...
-        let outer = outer.unwrap_or_default();
-        laravel::db::query!(
+        // The transaction's end clears them, unless it's a savepoint of an outer one, which this
+        // puts the outer's back for; a rollback puts them back itself...
+        set(
             tx,
-            "select set_config('laravel_organization.organization_id', {outer}, true)"
+            &outer.0.unwrap_or_default(),
+            &outer.1.unwrap_or_default(),
         )
-        .select()
         .await?;
         Ok(output)
     })
     .await
+}
+
+async fn set(tx: &mut Transaction<'_>, organization: &str, bypass: &str) -> laravel::Result<()> {
+    laravel::db::query!(
+        tx,
+        "select set_config('laravel_organization.organization_id', {organization}, true), set_config('laravel_organization.bypass', {bypass}, true)"
+    )
+    .select()
+    .await?;
+    Ok(())
 }
 
 fn scoped(table: &str) -> Result<&'static ScopedTable, Error> {
