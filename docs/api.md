@@ -14,8 +14,8 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | | `.plans(impl PlanProvider)` | Seats and limits: a list, `[Plan, ..]`, or a provider of your own; `Unlimited` by default |
 | | `.isolation(impl Isolation)` | How tenants are kept apart: `SharedDatabase` by default, or `DatabasePerOrganization` |
 | | `.dns(impl Dns)` | Where custom domains' TXT records are looked up; `SystemDns` by default |
-| | `.row_level_security()` | Run requests, jobs with `InOrganization` and `execute` in a transaction that sets the organization for PostgreSQL's row-level security; refused at boot with `DatabasePerOrganization` |
-| | `.invitation_code_limits(per_user, per_ip)` | How many code lookups a user, and an address, may make: `Limit::per_hour(10)` and `Limit::per_hour(50)` by default |
+| | `.row_level_security()` | Run requests, jobs with `InOrganization` and `execute` in a transaction that sets the organization for PostgreSQL's row-level security; refused at boot with `DatabasePerOrganization`; a server warns when it starts as a superuser or `BYPASSRLS` role, or with a table's policy from before 0.4 |
+| | `.invitation_code_limits(per_user, per_ip)` | How many code lookups a user, and an address, an IPv6 one by its /64, may make: `Limit::per_hour(10)` and `Limit::per_hour(50)` by default |
 | `HasOrganizations` | `impl HasOrganizations for User {}` | The user as a member; its key is a `UserKey`: the `u64` that `laravel new` generates, or an `i64` |
 | `UserKey` | `u64`, `i64`; `.to_i64()`, `from_i64(key)` | A user model's key, which the package keeps as an `i64` |
 | `OrganizationConfig` | section | `resolvers`, `header`, `project_header`, `domain`, `projects`, `personal`, `invitation_lifetime`, `invitation_url`, `purge_after_days`, `roles` |
@@ -34,11 +34,11 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | | `.suspend()`, `.unsuspend()`, `.suspended() -> bool` | `IdentifyOrganization` refuses a suspended organization with a `403` page |
 | | `.purge()` | Delete it with its memberships, invitations, projects, every scoped model's rows, its files on the default disk, with the `database` feature store its and its projects' flag values, and with `DatabasePerOrganization` its database |
 | | `.export() -> Export` | Await for every row as JSON, keyed by table: its own, its members', invitations', domains' and audit log's, each scoped model's, and in a database of its own every row of each `#[in_organization_database]` model's table |
-| `Export` | `.store(path)`, `.disk(name)` | Write it to a file too: the default disk, `exports/{slug}.json` |
+| `Export` | `.store(path)`, `.disk(name)` | Write it to a file too: the default disk, or among the organization's files on `name`, at `organizations/{id}/exports/{random}.json` |
 | | `.with_files() -> ExportWithFiles` | A zip instead, of `export.json` and the organization's files on the default disk under `files/` |
-| `ExportWithFiles` | `.store(path)`, `.disk(name)`; await for `ExportArchive` | Stream the zip, its entries stored, to `exports/{slug}.zip` on the default disk, or the path and disk given; past 4 GiB or 65,535 files it fails, as it has no ZIP64 |
+| `ExportWithFiles` | `.store(path)`, `.disk(name)`; await for `ExportArchive` | Stream the zip, its entries stored, but for the organization's earlier exports, to `organizations/{id}/exports/{random}.zip` on the default disk, among its files, which a purge deletes, or the path and disk given; past 4 GiB or 65,535 files it fails, as it has no ZIP64 |
 | `ExportArchive` | `disk, path`; `.temporary_url(expiration) -> String` | The zip written; a signed download of it, named `{slug}.zip`, until `expiration` |
-| | `.encrypter() -> Encrypter` | The framework's `Encrypter` with the organization's own AES-256-GCM key, made on first use, the same on every server, kept in `organization_keys` encrypted with `APP_KEY` (and `APP_PREVIOUS_KEYS`), and deleted with the organization; a backup taken before keeps it |
+| | `.encrypter() -> Encrypter` | The framework's `Encrypter` with the organization's own AES-256-GCM key, made with the organization (on first use for one from before 0.4), the same on every server, kept in `organization_keys` encrypted with `APP_KEY` (and `APP_PREVIOUS_KEYS`), and deleted with the organization; a backup taken before keeps it |
 | | `.transfer_ownership(&user)` | Make a member the owner; the old owner becomes the highest role below owner |
 | | `.invite(email) -> PendingInvitation` | Start an email invitation |
 | | `.invite_link() -> PendingInviteLink` | Start an invitation link |
@@ -92,10 +92,10 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | | `.create() -> NewInvitation` | Store a new code: four letters, no `I` or `O`, a dash and four digits |
 | `NewInvitation` | `invitation, plain_text_token`; derefs to `Invitation` | The invitation just made, with its token or code, which only it has |
 | | `.url() -> String` | The accept page, from `ORGANIZATION_INVITATION_URL`, for an email invitation or a link |
-| `Invitation` | `#[model]`: `id, organization_id, kind, email, role, metadata, invited_by, uses, expires_at, accepted_at, declined_at, revoked_at, created_at, updated_at` | `email` is `None` for a link or a code; the table keeps the token's or the code's SHA-256 |
+| `Invitation` | `#[model]`: `id, organization_id, kind, email, role, metadata, invited_by, uses, expires_at, accepted_at, declined_at, revoked_at, created_at, updated_at` | `email` is `None` for a link or a code; the table keeps the token's SHA-256, or the code's HMAC-SHA256 keyed with `APP_KEY` |
 | | `Invitation::find_by_token(token) -> Option<Invitation>` | Hash the token and look it up; never a code |
 | | `Invitation::find_by_token_or_fail(token) -> Invitation` | Or a `404`; the link's `GET` page, open to guests, shows it from here |
-| | `Invitation::find_by_code(&request, code) -> Option<Invitation>` | Look up a code in any case, with or without its dash; counts against the request's user's and address's limits, `TooManyAttempts` (`429`) past either |
+| | `Invitation::find_by_code(&request, code) -> Option<Invitation>` | Look up an open code in any case, with or without its dash, under `APP_KEY` or `APP_PREVIOUS_KEYS`; `None` for one used up, revoked, declined or expired; counts against the request's user's and address's limits, `TooManyAttempts` (`429`) past either |
 | | `Invitation::find_by_code_or_fail(&request, code) -> Invitation` | Or a `404` |
 | `InvitationKind` | `Email`, `Link`, `Code` | An invitation's `kind`, stored as `email`, `link` and `code` |
 | | `Invitation::is_pending() -> Condition` | Open and unexpired, for `.filter(..)` |

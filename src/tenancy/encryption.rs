@@ -21,10 +21,13 @@ impl Organization {
     /// ```
     ///
     /// It's the framework's [`Encrypter`], with `encrypt_string`, `decrypt_string`, `encrypt` and
-    /// `decrypt`, over an AES-256-GCM key of the organization's: made the first time it's asked
-    /// for, the same on every server, and kept in the central `organization_keys` table encrypted
-    /// with `APP_KEY`. So rotate `APP_KEY` with the old key in `APP_PREVIOUS_KEYS`, which decrypts
-    /// the organizations' keys, and keep it there: without it, every organization's key is lost.
+    /// `decrypt`, over an AES-256-GCM key of the organization's: made with the organization, so it
+    /// commits or rolls back with its row, the same on every server, and kept in the central
+    /// `organization_keys` table encrypted with `APP_KEY`. An organization made before 0.4 gets its
+    /// key the first time it's asked for, in the transaction that asks, if any: one that rolls back
+    /// takes the key with it. So rotate `APP_KEY` with the old key in `APP_PREVIOUS_KEYS`, which
+    /// decrypts the organizations' keys, keep it there, and keep `APP_CIPHER`: without them, every
+    /// organization's key is lost.
     /// A backup taken before a purge still holds the purged organization's key, encrypted with
     /// `APP_KEY`, until the backup expires.
     ///

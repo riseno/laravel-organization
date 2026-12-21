@@ -1,5 +1,8 @@
+use std::net::{IpAddr, Ipv6Addr};
 use std::ops::{Deref, DerefMut};
 
+use hmac::{Hmac, KeyInit, Mac};
+use laravel::crypt::Encrypter;
 use laravel::db::Condition;
 use laravel::http::Request;
 use laravel::mail::{self, Mailable};
@@ -51,7 +54,8 @@ pub struct Invitation {
     pub email: Option<String>,
     /// The role the invitation gives.
     pub role: Role,
-    /// The SHA-256 of the token in the invitation's URL, or of its code.
+    /// The SHA-256 of the token in the invitation's URL, or the HMAC-SHA256 of its code keyed with
+    /// `APP_KEY`.
     #[serde(skip)]
     pub(crate) token_hash: String,
     /// The application's own data, as the person a code is for, from
@@ -90,7 +94,7 @@ impl Invitation {
     /// ```
     pub async fn find_by_token(token: &str) -> laravel::Result<Option<Self>> {
         // A code is looked up by `find_by_code` alone, which counts the guesses...
-        Self::find_by_hash(hash(token), Self::kind.ne(InvitationKind::Code)).await
+        Self::find_by_hash(&[hash(token)], Self::kind.ne(InvitationKind::Code)).await
     }
 
     /// The invitation with this token.
@@ -110,8 +114,9 @@ impl Invitation {
             .ok_or(Error::InvitationNotFound)?)
     }
 
-    /// The code invitation with this code, in any letter case, with or without its dash, or
-    /// `None`. Each lookup counts against the request's user and IP address, 10 an hour for a user
+    /// The open code invitation with this code, in any letter case, with or without its dash, or
+    /// `None`, as for a code that's used up, revoked, declined or expired. Each lookup counts
+    /// against the request's user and IP address, an IPv6 one by its /64, 10 an hour for a user
     /// and 50 for an address by default, on every server that shares the cache store, so codes
     /// can't be guessed: past that, the lookup fails with the framework's `429`, and the user waits.
     /// The provider's [`invitation_code_limits`](crate::OrganizationServiceProvider::invitation_code_limits)
@@ -121,10 +126,12 @@ impl Invitation {
     /// use laravel::http::{Json, Request};
     /// use laravel::routing::Params;
     /// use laravel_organization::Invitation;
+    /// use serde_json::{Value, json};
     ///
-    /// // GET /invites/{code}: what the code invites to
-    /// pub async fn show(Params(code): Params<String>, request: Request) -> laravel::Result<Json<Invitation>> {
-    ///     Ok(Json(Invitation::find_by_code_or_fail(&request, &code).await?))
+    /// // GET /invites/{code}: what the code invites to, and no more of the invitation
+    /// pub async fn show(Params(code): Params<String>, request: Request) -> laravel::Result<Json<Value>> {
+    ///     let invitation = Invitation::find_by_code_or_fail(&request, &code).await?;
+    ///     Ok(Json(json!({ "organization_id": invitation.organization_id, "role": invitation.role })))
     /// }
     /// ```
     ///
@@ -133,15 +140,22 @@ impl Invitation {
     /// The framework's `TooManyAttempts`, a `429`, past the limits.
     pub async fn find_by_code(request: &Request, code: &str) -> laravel::Result<Option<Self>> {
         count_code_lookup(request).await?;
-        let hash = hash(&normalized_code(code));
-        Self::find_by_hash(hash, Self::kind.eq(InvitationKind::Code)).await
+        let open = Self::kind.eq(InvitationKind::Code) & Self::is_pending();
+        Self::find_by_hash(&code_hashes(code)?, open).await
     }
 
-    /// The invitation of a kind `kinds` takes whose token or code hashes to `hash`.
-    async fn find_by_hash(hash: String, kinds: Condition) -> laravel::Result<Option<Self>> {
-        let found = central(|| Self::first_where(Self::token_hash.eq(&hash) & kinds)).await?;
+    /// The invitation `condition` takes whose token or code hashes to one of `hashes`.
+    async fn find_by_hash(
+        hashes: &[String],
+        condition: Condition,
+    ) -> laravel::Result<Option<Self>> {
+        let found =
+            central(|| Self::first_where(Self::token_hash.is_in(hashes.to_vec()) & condition))
+                .await?;
         Ok(found.filter(|invitation| {
-            bool::from(invitation.token_hash.as_bytes().ct_eq(hash.as_bytes()))
+            hashes
+                .iter()
+                .any(|hash| bool::from(invitation.token_hash.as_bytes().ct_eq(hash.as_bytes())))
         }))
     }
 
@@ -157,8 +171,8 @@ impl Invitation {
     ///
     /// # Errors
     ///
-    /// [`InvitationNotFound`](Error::InvitationNotFound), a `404`, and the framework's
-    /// `TooManyAttempts`, a `429`, past the limits.
+    /// [`InvitationNotFound`](Error::InvitationNotFound), a `404`, for a code that isn't open, and
+    /// the framework's `TooManyAttempts`, a `429`, past the limits.
     pub async fn find_by_code_or_fail(request: &Request, code: &str) -> laravel::Result<Self> {
         Ok(Self::find_by_code(request, code)
             .await?
@@ -411,7 +425,8 @@ impl Options {
                 _ => laravel::str::random(40),
             };
             let token_hash = match kind {
-                InvitationKind::Code => hash(&normalized_code(&token)),
+                // The current key's, which comes first...
+                InvitationKind::Code => code_hashes(&token)?.swap_remove(0),
                 _ => hash(&token),
             };
             // In a savepoint, so a code another invitation has doesn't end an outer transaction...
@@ -473,6 +488,24 @@ fn new_code() -> String {
     format!("{letters}-{digits}")
 }
 
+/// The hashes a code may be kept as: its HMAC-SHA256 keyed with `APP_KEY`, then with each of
+/// `APP_PREVIOUS_KEYS`, for a code made before a rotation. Keyed, as a code is short enough that a
+/// copy of the database's rows, with a plain hash, would give every code away to whoever tried them
+/// all.
+fn code_hashes(code: &str) -> laravel::Result<Vec<String>> {
+    let code = normalized_code(code);
+    let keys = Encrypter::from_config(&laravel::config().app)?;
+    Ok(keys
+        .keys()
+        .map(|key| {
+            let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes any key");
+            mac.update(b"laravel_organization:code:");
+            mac.update(code.as_bytes());
+            hex::encode(mac.finalize().into_bytes())
+        })
+        .collect())
+}
+
 /// A code as it's hashed, whatever its case, dashes and spaces: `park 4821` is `PARK4821`.
 fn normalized_code(code: &str) -> String {
     code.chars()
@@ -490,9 +523,18 @@ async fn count_code_lookup(request: &Request) -> laravel::Result<()> {
         let user = format!("laravel_organization:codes:user:{user}");
         rate_limit::attempt(&user, per_user).await??;
     }
-    let ip = format!("laravel_organization:codes:ip:{}", request.ip());
+    let ip = format!("laravel_organization:codes:ip:{}", network(request.ip()));
     rate_limit::attempt(&ip, per_ip).await??;
     Ok(())
+}
+
+/// An address as the code limits count it: an IPv6 one by its /64, which one host has to itself
+/// and may send from any address of.
+fn network(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from(u128::from(ip) & !u128::from(u64::MAX))),
+        ip => ip,
+    }
 }
 
 /// An invitation just made, with its token in plain text, as Sanctum's `NewAccessToken` has: the

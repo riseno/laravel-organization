@@ -1628,6 +1628,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hickory-resolver",
+ "hmac",
  "inventory",
  "laravel-organization-macros",
  "laravel-rust",

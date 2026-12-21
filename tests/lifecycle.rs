@@ -6,7 +6,7 @@ mod common;
 use common::{Employee, Invoice, InvoiceLine, Task, error, organization, user};
 use laravel::event;
 use laravel::feature::{HasFeatures, flag};
-use laravel::model::create;
+use laravel::model::{create, update};
 use laravel::storage;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
@@ -322,10 +322,18 @@ async fn an_export_may_be_written_to_a_disk() {
     let written: serde_json::Value =
         serde_json::from_slice(&local.get("backups/acme.json").await.unwrap()).unwrap();
     assert_eq!(written["organization"]["name"], "Acme");
-    local.assert_exists("exports/acme.json").await;
-    events.assert_dispatched_where::<OrganizationExported>(|event| {
-        event.path.as_deref() == Some("exports/acme.json") && event.disk.as_deref() == Some("local")
-    });
+    // ...and on a disk without a path, among the organization's files, as its event says.
+    let exported = events.dispatched::<OrganizationExported>();
+    let (disk, path) = (
+        exported[1].disk.as_deref(),
+        exported[1].path.clone().unwrap(),
+    );
+    assert_eq!(disk, Some("local"));
+    assert!(
+        path.starts_with(&format!("organizations/{}/exports/", acme.id)) && path.ends_with(".json"),
+        "{path}"
+    );
+    local.assert_exists(&path).await;
 }
 
 /// Each entry of the zip, as Python's `zipfile` reads it after checking every entry's CRC: an
@@ -380,11 +388,15 @@ async fn an_export_with_files_is_a_zip_of_the_rows_and_the_files() {
 
     let archive = acme.export().with_files().await.unwrap();
 
-    assert_eq!(
-        (archive.disk.as_deref(), archive.path.as_str()),
-        (None, "exports/acme.zip")
+    assert!(archive.disk.is_none());
+    assert!(
+        archive
+            .path
+            .starts_with(&format!("organizations/{}/exports/", acme.id))
+            && archive.path.ends_with(".zip"),
+        "{archive:?}"
     );
-    let entries = unzipped(&local.get("exports/acme.zip").await.unwrap());
+    let entries = unzipped(&local.get(&archive.path).await.unwrap());
     let mut names: Vec<_> = entries.keys().map(String::as_str).collect();
     names.sort_unstable();
     assert_eq!(
@@ -398,14 +410,67 @@ async fn an_export_with_files_is_a_zip_of_the_rows_and_the_files() {
     assert_eq!(json["organization"]["id"], acme.id);
     assert_eq!(json["invoices"].as_array().unwrap().len(), 1);
     events.assert_dispatched_where::<OrganizationExported>(|event| {
-        event.path.as_deref() == Some("exports/acme.zip") && event.disk.is_none()
+        event.path.as_ref() == Some(&archive.path) && event.disk.is_none()
     });
 
     let url = archive.temporary_url(24.hours()).await.unwrap();
     assert!(
-        url.contains("exports/acme.zip") && url.contains("expires="),
+        url.contains(&archive.path) && url.contains("expires="),
         "{url}"
     );
+}
+
+/// An export's zip is the organization's alone: a later export, of the organization or of another
+/// that takes its slug after a rename, never replaces it at a URL signed already, and a purge
+/// deletes it with the organization's files.
+#[laravel::test(app = common::create)]
+async fn an_export_zip_goes_with_its_organization() {
+    let local = storage::fake("local").unwrap();
+    let World { mut acme, .. } = world().await;
+    let first = acme.export().with_files().await.unwrap();
+
+    // Acme renames itself, and Mallory's new organization takes the slug it left...
+    update!(acme { slug: "acme-corp" }).await.unwrap();
+    let mallory = organization("Acme", &user("Mallory").await).await;
+    assert_eq!(mallory.slug, "acme");
+    let theirs = mallory.export().with_files().await.unwrap();
+    let again = acme.export().with_files().await.unwrap();
+    assert!(
+        first.path != theirs.path && first.path != again.path,
+        "{first:?} {theirs:?} {again:?}"
+    );
+    let json = |path: &str| {
+        let path = path.to_owned();
+        let local = local.clone();
+        async move {
+            let entries = unzipped(&local.get(&path).await.unwrap());
+            let json = hex::decode(entries["export.json"].as_str().unwrap()).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&json).unwrap()["organization"]["id"]
+                .clone()
+        }
+    };
+    assert_eq!(json(&first.path).await, acme.id);
+    assert_eq!(json(&theirs.path).await, mallory.id);
+    // ...the earlier zip, among Acme's files, isn't in the next one...
+    let entries = unzipped(&local.get(&again.path).await.unwrap());
+    assert!(
+        entries.keys().all(|name| !name.contains("exports/")),
+        "{:?}",
+        entries.keys()
+    );
+
+    // ...and a purge deletes them, and the JSON written to the disk too.
+    let events = event::fake().only::<OrganizationExported>();
+    acme.export().disk("local").await.unwrap();
+    let written = events.dispatched::<OrganizationExported>()[0]
+        .path
+        .clone()
+        .unwrap();
+    acme.clone().purge().await.unwrap();
+    for path in [&first.path, &again.path, &written] {
+        assert!(!local.exists(path).await.unwrap(), "{path} is left");
+    }
+    assert!(local.exists(&theirs.path).await.unwrap());
 }
 
 #[flag]

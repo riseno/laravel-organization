@@ -915,3 +915,65 @@ async fn a_server_that_could_run_the_database_out_of_connections_says_so_when_it
     let line = log.0.lock().unwrap().join("\n");
     assert!(line.contains("510 connections"), "{line}");
 }
+
+/// A server that starts with row-level security, in a shared database, says when it can't hold: as
+/// a superuser, whom no policy applies to, as the tests' own user is, and for a table whose policy
+/// is still the one from before 0.4, which shows every row with no organization set. Here beside
+/// the pools' warning, as no other test of this file logs it: a test logging it at once on another
+/// thread can leave tracing's cached interest in it stale for this thread's subscriber.
+#[tokio::test]
+async fn a_server_says_when_row_level_security_cant_hold() {
+    if !common::database_url().starts_with("postgres") {
+        return;
+    }
+    let servers = common::servers_with(2, || {
+        OrganizationServiceProvider::new().row_level_security()
+    })
+    .await;
+    servers
+        .on(0, async || {
+            db::query!("drop policy if exists laravel_organization on invoices")
+                .statement()
+                .await
+                .unwrap();
+            db::query!(
+                "create policy laravel_organization on invoices using (nullif(current_setting('laravel_organization.organization_id', true), '')::bigint is null or organization_id = nullif(current_setting('laravel_organization.organization_id', true), '')::bigint)"
+            )
+            .statement()
+            .await
+            .unwrap();
+            db::transaction(async |tx| laravel_organization::rls::enable(tx, "tasks").await)
+                .await
+                .unwrap();
+        })
+        .await;
+    let log = common::Log::default();
+    let _logging = tracing::subscriber::set_default(log.clone());
+
+    // Server 1 starts now, and warns from a task of its own...
+    servers.on(1, async || ()).await;
+    let warned = async {
+        while !log
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("The policies of"))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), warned)
+        .await
+        .unwrap_or_else(|_| panic!("no warnings: {:?}", log.0.lock().unwrap()));
+    let lines = log.0.lock().unwrap().join("\n");
+    assert!(
+        lines.contains("doesn't apply to the database role"),
+        "{lines}"
+    );
+    assert!(
+        lines.contains("The policies of `invoices` are still"),
+        "{lines}"
+    );
+    assert!(!lines.contains("`tasks`"), "{lines}");
+}

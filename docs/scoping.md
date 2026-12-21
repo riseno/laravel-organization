@@ -137,6 +137,12 @@ that puts the outer organization back when it ends.
   `join!` runs them, are two savepoints of one transaction, and fail.
 - Forcing the policy applies it to the table's owner, usually the application's role, but
   superusers and roles with `BYPASSRLS` still see every row, so the application's role is neither.
+  A server that starts with `row_level_security()` logs a warning when its role is one, and when a
+  table's policy is still the one from before 0.4, which lets every row through with no
+  organization set.
+- The two settings are ordinary ones, which any SQL on the connection may change: the policy keeps
+  the application's own queries to their organization, but SQL an attacker injects can turn
+  `laravel_organization.bypass` on as well as it can name another organization.
 - The package's own tables take no policy: the middleware reads `projects` and
   `organization_domains` before it sets the organization, and verifying a domain checks every
   organization's.

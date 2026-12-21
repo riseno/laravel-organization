@@ -731,7 +731,7 @@ async fn servers_looking_up_codes_at_once_keep_to_the_limit() {
 }
 
 /// Two people accepting one code at once on two servers: the first joins, and the code is used up
-/// for the second.
+/// for the second, who finds it closed under the lock, or no longer finds it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn servers_accepting_one_code_at_once_join_once() {
     let servers = servers_sharing_their_cache().await;
@@ -767,7 +767,10 @@ async fn servers_accepting_one_code_at_once_join_once() {
     }
 
     statuses.sort_unstable();
-    assert_eq!(statuses, [200, 410]);
+    assert!(
+        statuses == [200, 404] || statuses == [200, 410],
+        "{statuses:?}"
+    );
     let members = servers.on(1, async || acme.members().await.unwrap()).await;
     assert_eq!(members.len(), 2, "the owner and one of them");
 }
@@ -796,6 +799,15 @@ async fn servers_asking_for_an_organizations_key_at_once_get_the_same_one() {
                 organization("Globex", &taylor).await,
                 sqlite,
             )
+        })
+        .await;
+    // As organizations from before keys were made with them, which get theirs on first use...
+    servers
+        .on(0, async || {
+            laravel::db::table("organization_keys")
+                .delete()
+                .await
+                .unwrap();
         })
         .await;
     let inserts_a_key = |sql: &str| sql.starts_with("insert") && sql.contains("organization_keys");

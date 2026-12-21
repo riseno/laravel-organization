@@ -331,9 +331,9 @@ pub async fn accept(user: Authenticated<User>, Params(code): Params<String>, req
 }
 ```
 
-- **Typing:** four letters and four digits, without `I` and `O`, matched in any case and with or without the dash or spaces. Like a token, it's kept as a SHA-256 and shown once, as `plain_text_token`, and `find_by_token` never finds one.
-- **Once:** accepting closes it, as an email invitation, and two people accepting one code at once, on any servers, join once. `revoke()` withdraws it before then, and `ORGANIZATION_INVITATION_LIFETIME` or `expires_in` ends it.
-- **Guessing:** a code is short, so every lookup counts against the signed-in user's limit, 10 an hour, and the address's, 50 an hour, and past either one is a `429`, on every server with a shared cache store. Change them with the provider's `.invitation_code_limits(Limit::per_hour(5), Limit::per_hour(100))`.
+- **Typing:** four letters and four digits, without `I` and `O`, matched in any case and with or without the dash or spaces. It's shown once, as `plain_text_token`, and `find_by_token` never finds one. The database keeps its HMAC-SHA256 keyed with `APP_KEY`, not a plain hash, since a code is short enough that a copy of the rows would give every code away to whoever tried them all; after a rotation, `APP_PREVIOUS_KEYS` finds the codes made before.
+- **Once:** accepting closes it, as an email invitation, and two people accepting one code at once, on any servers, join once. `revoke()` withdraws it before then, and `ORGANIZATION_INVITATION_LIFETIME` or `expires_in` ends it. `find_by_code` finds open codes alone, so a code that's used up, revoked or expired is a `404`, and its page names no organization.
+- **Guessing:** a code is short, so every lookup counts against the signed-in user's limit, 10 an hour, and the address's, 50 an hour, an IPv6 address by its /64, and past either one is a `429`, on every server with a shared cache store. Change them with the provider's `.invitation_code_limits(Limit::per_hour(5), Limit::per_hour(100))`. A guest's lookups count against the address alone, and someone with many addresses, as a /48 of IPv6 has 65,536 /64s, gets past that: where a code joins something that matters, look codes up behind sign-in too, where each user's limit counts. The address is `request.ip()`, which reads forwarded headers only from the framework's trusted proxies, so trust no more than your load balancer.
 - **Listing:** `invitation.kind` is `InvitationKind::Email`, `Link` or `Code`, so `acme.invitations().filter(Invitation::kind.eq(InvitationKind::Code))` lists the codes.
 
 **Joining by email domain.** An organization may let anyone with a verified address at one of its [verified custom domains](#custom-domains) join, without an invitation:
@@ -566,7 +566,7 @@ for organization in Organization::query().filter(Organization::id.is_in(due)).ge
 ```
 
 - `rls::disable` turns it off again. Both do nothing on MySQL and SQLite, so one migration serves every database, where `rls::bypass` is `without_organization_scope`.
-- Superusers and `BYPASSRLS` roles still see every row, so the application's role is neither; a role that migrates or backs up the database may be. The package's own tables, `projects` among them, take no policy, as the middleware reads them before it sets the organization. The rest of its limits: [`docs/scoping.md`](docs/scoping.md#row-level-security).
+- Superusers and `BYPASSRLS` roles still see every row, so the application's role is neither; a role that migrates or backs up the database may be. A server that starts with `row_level_security()` logs a warning when its role is one, and when a table still has the policy from before 0.4. The package's own tables, `projects` among them, take no policy, as the middleware reads them before it sets the organization. The rest of its limits: [`docs/scoping.md`](docs/scoping.md#row-level-security).
 
 ## A database for each organization
 
@@ -834,8 +834,8 @@ acme.suspended();           // bool
 
 let export = acme.export().await?;                   // JSON: every row of Acme, keyed by table
 acme.export().store("exports/acme.json").await?;     // written to the default disk too
-acme.export().disk("s3").await?;                     // or to another, at exports/acme.json
-let zip = acme.export().with_files().await?;         // a zip of the JSON and its files, at exports/acme.zip
+acme.export().disk("s3").await?;                     // or to another, among Acme's files
+let zip = acme.export().with_files().await?;         // a zip of the JSON and its files, at zip.path
 let url = zip.temporary_url(24.hours()).await?;      // a signed download, for its owner's email
 
 acme.trash().await?;        // the daily organization:purge purges it after ORGANIZATION_PURGE_AFTER_DAYS (30)
@@ -847,7 +847,8 @@ acme.purge().await?;        // now
 - **Trashed:** soft deleted, so it resolves to no request and lists in no user's organizations. `delete()` instead removes the row and, through foreign keys, everything that belongs to it.
 - **Purged:** deleted with its [key](#beyond-the-database), memberships, invitations, projects and every scoped model's rows, project models' first, its files on the default disk, and, with the `database` feature store, its and its projects' feature flag values. A scoped table doesn't need `cascade_on_delete`: a table whose rows another table's foreign key holds up is purged again after that one. The provider schedules `organization:purge` daily, on one runner.
 - **Exported:** the organization, its `memberships` and `invitations`, each scoped model's table and, with [a database for each](#a-database-for-each-organization), each [`#[in_organization_database]`](#tables-only-in-each-organizations-database) model's table there, every row serialized through its model, so `#[serde(skip)]` columns, such as an invitation's token hash, stay out.
-- **Exported with files:** `with_files()` writes a zip of `export.json` and each of the organization's files on the default disk under `files/`, as `files/invoices/1001.pdf`, to `exports/{slug}.zip` there, or `.store(path)` and `.disk(name)` as the JSON's. It streams each file into the zip a chunk at a time, stored as it is, since PDFs and images are compressed already, so an organization's files needn't fit in memory; a zip past 4 GiB or 65,535 files fails, as it has no ZIP64. `temporary_url(expiration)` is the zip's download until then, named `{slug}.zip`: S3's presigned URL, or an app-signed one on a local disk with a URL. `OrganizationExported` carries its disk and path.
+- **Written to a disk:** `.disk(name)` without `.store(path)` writes it among the organization's files, at `organizations/{id}/exports/{random}.json`, so a purge deletes it with them, and no other export is ever written there, so a URL signed for one never serves another, as a path from the slug would after a rename. `OrganizationExported` carries the path.
+- **Exported with files:** `with_files()` writes a zip of `export.json` and each of the organization's files on the default disk under `files/`, as `files/invoices/1001.pdf`, but for its earlier exports under `exports/`, to `organizations/{id}/exports/{random}.zip` there, as the JSON's, or `.store(path)` and `.disk(name)`. It streams each file into the zip a chunk at a time, stored as it is, since PDFs and images are compressed already, so an organization's files needn't fit in memory; a zip past 4 GiB or 65,535 files fails, as it has no ZIP64. `temporary_url(expiration)` is the zip's download until then, named `{slug}.zip`: S3's presigned URL, or an app-signed one on a local disk with a URL. `OrganizationExported` carries its disk and path.
 
 **A trashed project** is out of `Project::scoped()` and resolves to no `{project}` route, so a route that restores it names it by its key, from `Project::only_trashed()`:
 
@@ -900,7 +901,7 @@ acme.storage().disk("s3").files("invoices").await?;                             
 - Neither wraps every method of the framework's: `acme.cache().key("stats")` and `acme.storage().path("logo.png")` give the key and path for the rest.
 - A purge deletes the organization's files on the default disk. Delete those on other disks in an `OrganizationPurged` listener, with `event.organization.storage().disk("s3").delete_directory("")`, and let cache entries expire.
 
-**Its own key.** `encrypter()` is the framework's `Encrypter` with a key of the organization's, for what only it should read, as a column of letters or of medical notes. The key is made the first time it's asked for, the same on every server, and a purge destroys it, so what it encrypted can't be read again, even from a copy of the rows:
+**Its own key.** `encrypter()` is the framework's `Encrypter` with a key of the organization's, for what only it should read, as a column of letters or of medical notes. The key is made with the organization, so it commits or rolls back with its row, it's the same on every server, and a purge destroys it, so what it encrypted can't be read again, even from a copy of the rows:
 
 ```rust
 let encrypter = acme.encrypter().await?;
@@ -908,7 +909,8 @@ let sealed = encrypter.encrypt_string("Dear parents, ..")?;   // keep it in a te
 let letter = encrypter.decrypt_string(&sealed)?;
 ```
 
-- The keys are kept in the central `organization_keys` table, each encrypted with `APP_KEY`. Rotate `APP_KEY` with the old one in `APP_PREVIOUS_KEYS`, which decrypts the keys, and keep it there: without it, every organization's key, and what it encrypted, is lost.
+- The keys are kept in the central `organization_keys` table, each encrypted with `APP_KEY`. Rotate `APP_KEY` with the old one in `APP_PREVIOUS_KEYS`, which decrypts the keys, keep it there, and keep `APP_CIPHER`: without them, every organization's key, and what it encrypted, is lost.
+- An organization made before 0.4 gets its key the first time it's asked for, inside the transaction that asks, if any, so a transaction that rolls back takes the key with it, and what it encrypted and wrote outside, as a file, can't be read again: ask for it once outside a transaction, as in a command over every organization, before you encrypt with it in requests.
 - **Backups:** a backup taken before a purge still holds the purged organization's key, encrypted with `APP_KEY`, beside its rows. Its data is gone for good only once those backups have expired, so keep backups for no longer than you promise to keep a purged organization's data, and keep `APP_KEY` out of them.
 - It's AES-256-GCM, and it encrypts what the application gives it: the package's own tables, and the files on its disks, aren't encrypted with it.
 

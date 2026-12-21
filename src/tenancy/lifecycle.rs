@@ -244,7 +244,7 @@ async fn export_organization_tables(export: &mut Map<String, Value>) -> laravel:
 ///
 /// ```no_run
 /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
-/// acme.export().disk("s3").await?; // at exports/acme.json
+/// acme.export().disk("s3").await?; // at organizations/{id}/exports/{random}.json
 /// # Ok(()) }
 /// ```
 #[must_use = "an export does nothing until you await it"]
@@ -268,8 +268,10 @@ impl Export {
         self
     }
 
-    /// Writes the export to this disk, at `exports/{slug}.json` unless [`store`](Self::store)
-    /// names the path.
+    /// Writes the export to this disk, among the organization's files, at
+    /// `organizations/{id}/exports/{random}.json`, unless [`store`](Self::store) names the path:
+    /// a purge deletes it with the files on the default disk, and no other export is written
+    /// there, so a URL signed for it never serves another.
     ///
     /// ```no_run
     /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
@@ -282,10 +284,11 @@ impl Export {
     }
 
     /// A zip of the export's JSON, as `export.json`, and the organization's files on the default
-    /// disk, under `files/`, written to `exports/{slug}.zip` on the export's disk, the default
-    /// one unless [`disk`](Self::disk) names another, or at the path [`store`](Self::store)
-    /// names. Await it for the [`ExportArchive`], whose
-    /// [`temporary_url`](ExportArchive::temporary_url) downloads it:
+    /// disk, under `files/`, but for its earlier exports, written among its files, at
+    /// `organizations/{id}/exports/{random}.zip`, on the export's disk, the default one unless
+    /// [`disk`](Self::disk) names another, or at the path [`store`](Self::store) names. Await it
+    /// for the [`ExportArchive`], whose [`temporary_url`](ExportArchive::temporary_url) downloads
+    /// it:
     ///
     /// ```no_run
     /// use laravel::time::ToSpan;
@@ -312,7 +315,7 @@ impl Export {
         let export = rows(&organization).await?;
         let path = match (path, &disk) {
             (Some(path), _) => Some(path),
-            (None, Some(_)) => Some(format!("exports/{}.json", organization.slug)),
+            (None, Some(_)) => Some(new_export_path(&organization, "json")),
             (None, None) => None,
         };
         if let Some(path) = &path {
@@ -328,6 +331,17 @@ impl Export {
         .await?;
         Ok(export)
     }
+}
+
+/// The directory of the organization's files that its exports go in.
+const EXPORTS: &str = "exports";
+
+/// A new export's path, unless `store` names one: among the organization's files, so a purge
+/// deletes it, and named as no other export is, so a URL signed for one never serves another, as a
+/// path from the slug would after a rename.
+fn new_export_path(organization: &Organization, extension: &str) -> String {
+    let name = format!("{EXPORTS}/{}.{extension}", laravel::str::random(40));
+    organization.storage().path(&name)
 }
 
 /// The disk `name`, or the default one.
@@ -416,8 +430,8 @@ impl ExportWithFiles {
         self
     }
 
-    /// Writes the zip to this disk, at `exports/{slug}.zip` unless [`store`](Self::store) names
-    /// the path.
+    /// Writes the zip to this disk, at `organizations/{id}/exports/{random}.zip` unless
+    /// [`store`](Self::store) names the path.
     ///
     /// ```no_run
     /// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
@@ -435,14 +449,14 @@ impl ExportWithFiles {
             path,
             disk,
         } = self.export;
-        let path = path.unwrap_or_else(|| format!("exports/{}.zip", organization.slug));
+        let path = path.unwrap_or_else(|| new_export_path(&organization, "zip"));
         let json = serde_json::to_vec_pretty(&rows(&organization).await?)?;
         let files = organization.storage();
         let mut entries = vec![("export.json".to_owned(), zip::Source::Bytes(json))];
         for file in files.all_files("").await? {
             let stored = files.path(&file);
-            // An earlier zip kept among the organization's files doesn't go in this one...
-            if disk.is_none() && stored == path {
+            // Its earlier exports, and an earlier zip at this path, don't go in this one...
+            if file.starts_with(&format!("{EXPORTS}/")) || disk.is_none() && stored == path {
                 continue;
             }
             entries.push((format!("files/{file}"), zip::Source::File(stored)));
@@ -489,7 +503,7 @@ impl IntoFuture for ExportWithFiles {
 pub struct ExportArchive {
     /// The disk it's on, or `None` for the default disk.
     pub disk: Option<String>,
-    /// Its path on the disk, as `exports/acme.zip`.
+    /// Its path on the disk, as `organizations/42/exports/{random}.zip`.
     pub path: String,
     name: String,
 }

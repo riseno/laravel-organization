@@ -451,3 +451,32 @@ async fn executes_at_once_inside_a_transaction_fail() {
         "{failed:?}"
     );
 }
+
+/// A bypass that doesn't finish, as one a timeout drops, leaves nothing set for the rest of the
+/// transaction it was in: its savepoint rolls back before the transaction's next statement.
+#[laravel::test(app = with_rls)]
+async fn a_bypass_dropped_midway_leaves_nothing_set() {
+    if !postgres() {
+        return;
+    }
+    rls_role().await;
+    let (_, acme, _) = world().await;
+    as_the_role().await;
+
+    let inside = std::sync::Mutex::new(Vec::new());
+    let after = acme
+        .execute(|| async {
+            let unfinished = rls::bypass(|| async {
+                *inside.lock().unwrap() = invoices_as_the_role().await?;
+                std::future::pending::<laravel::Result<()>>().await
+            });
+            let dropped =
+                tokio::time::timeout(std::time::Duration::from_millis(100), unfinished).await;
+            assert!(dropped.is_err());
+            invoices_as_the_role().await
+        })
+        .await
+        .unwrap();
+    assert_eq!(*inside.lock().unwrap(), ["A-1", "G-1"]);
+    assert_eq!(after, ["A-1"]);
+}

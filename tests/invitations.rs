@@ -505,7 +505,8 @@ async fn a_code_is_found_in_any_case_and_joins_once_without_an_address(app: Appl
             "metadata": { "person_id": 7 },
         }));
 
-    // Nana's address is no one's in particular, and the code is used up...
+    // Nana's address is no one's in particular, and the code is used up: it finds nothing after,
+    // so its page names no organization...
     let nana = user("Nana").await;
     app.post(format!("/codes/{}/accept", shown.to_lowercase()))
         .acting_as(&nana)
@@ -517,7 +518,8 @@ async fn a_code_is_found_in_any_case_and_joins_once_without_an_address(app: Appl
         .post(format!("/codes/{shown}/accept"))
         .acting_as(&sam)
         .await;
-    used.assert_status(410);
+    used.assert_not_found();
+    app.get(format!("/codes/{shown}")).await.assert_not_found();
     assert!(!sam.is_member_of(&acme).await.unwrap());
     let stored = Invitation::find(code.id).await.unwrap().unwrap();
     assert!(stored.accepted_at.is_some() && stored.uses == 1);
@@ -540,6 +542,9 @@ async fn a_code_may_be_revoked_or_expire(app: Application) {
         error(&revoked.accept(&dana).await.unwrap_err()),
         Error::InvitationClosed("revoked")
     );
+    app.get(format!("/codes/{}", revoked.plain_text_token))
+        .await
+        .assert_not_found();
 
     let expiring = acme
         .invite_code()
@@ -551,7 +556,7 @@ async fn a_code_may_be_revoked_or_expire(app: Application) {
     app.post(format!("/codes/{}/accept", expiring.plain_text_token))
         .acting_as(&dana)
         .await
-        .assert_status(410);
+        .assert_not_found();
     app.get("/codes/ZZZZ-0000").await.assert_not_found();
 }
 
@@ -598,4 +603,81 @@ async fn code_lookups_are_limited_for_each_user_and_address(app: Application) {
     guest().await.assert_not_found();
     guest().await.assert_not_found();
     guest().await.assert_status(429);
+}
+
+/// An IPv6 host has a whole /64 to itself and may send from any address in it, so the addresses
+/// of a /64 count as one address, and another /64 as another.
+#[laravel::test(app = few_code_lookups)]
+async fn code_lookups_from_one_ipv6_network_count_as_one_address(app: Application) {
+    let guess = |address: [u16; 8]| {
+        app.get("/codes/ABCD-1234")
+            .with_ip(std::net::IpAddr::from(address))
+    };
+
+    for host in 1..=5 {
+        guess([0x2001, 0xdb8, 0, 1, 0, 0, 0, host])
+            .await
+            .assert_not_found();
+    }
+    guess([0x2001, 0xdb8, 0, 1, 0xffff, 0xabcd, 0, 9])
+        .await
+        .assert_status(429);
+    guess([0x2001, 0xdb8, 0, 2, 0, 0, 0, 1])
+        .await
+        .assert_not_found();
+}
+
+/// A code is short enough to try them all, so the database keeps it keyed with `APP_KEY`: a copy
+/// of the database's rows, as a backup's, doesn't give the codes away.
+#[laravel::test(app = common::create)]
+async fn a_codes_hash_needs_the_app_key() {
+    use sha2::Digest;
+
+    let acme = organization("Acme", &user("Taylor").await).await;
+    let code = acme.invite_code().create().await.unwrap();
+
+    let stored: String = db::table("invitations")
+        .filter(db::col("id").eq(code.id))
+        .value("token_hash")
+        .await
+        .unwrap()
+        .unwrap();
+    let typed = code.plain_text_token.replace('-', "");
+    assert_ne!(stored, hex::encode(sha2::Sha256::digest(typed.as_bytes())));
+    assert!(!stored.contains(&typed));
+}
+
+/// An `APP_KEY` an application had before, which it lists in `APP_PREVIOUS_KEYS`.
+const PREVIOUS_KEY: &str = "base64:PkAv9wXg9hmd6qYW6lTMKxf47wKHJdBcVCpIDjNlLmI=";
+
+fn after_a_key_rotation() -> Application {
+    common::configure()
+        .with_env("APP_PREVIOUS_KEYS", PREVIOUS_KEY)
+        .create()
+}
+
+/// A code made before `APP_KEY` changed, kept under the old key, is still found with that key in
+/// `APP_PREVIOUS_KEYS`.
+#[laravel::test(app = after_a_key_rotation)]
+async fn a_code_from_before_a_key_rotation_is_still_found(app: Application) {
+    use hmac::{Hmac, KeyInit, Mac};
+    use laravel::crypt::{Cipher, Encrypter};
+
+    let acme = organization("Acme", &user("Taylor").await).await;
+    let code = acme.invite_code().create().await.unwrap();
+    let previous = Encrypter::new(PREVIOUS_KEY, Cipher::Aes256Cbc).unwrap();
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(previous.key()).unwrap();
+    mac.update(b"laravel_organization:code:");
+    mac.update(code.plain_text_token.replace('-', "").as_bytes());
+    let kept_before = hex::encode(mac.finalize().into_bytes());
+    db::table("invitations")
+        .filter(db::col("id").eq(code.id))
+        .update(laravel::db::values! { token_hash: kept_before })
+        .await
+        .unwrap();
+
+    app.get(format!("/codes/{}", code.plain_text_token))
+        .await
+        .assert_ok()
+        .assert_json_path("organization_id", acme.id);
 }

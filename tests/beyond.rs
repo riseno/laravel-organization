@@ -66,6 +66,72 @@ async fn each_organization_encrypts_with_its_own_key_until_its_purge() {
     acme.clone().purge().await.unwrap();
     assert_eq!(stored_key(&acme).await, None);
     assert!(stored_key(&globex).await.is_some());
+    // ...and a copy of the purged organization gets no new key, which its row's gone to hold.
+    assert!(acme.encrypter().await.is_err());
+    assert_eq!(stored_key(&acme).await, None);
+}
+
+/// An `APP_KEY` the application had before, which it lists in `APP_PREVIOUS_KEYS`.
+const PREVIOUS_KEY: &str = "base64:PkAv9wXg9hmd6qYW6lTMKxf47wKHJdBcVCpIDjNlLmI=";
+
+fn after_a_key_rotation() -> Application {
+    common::configure()
+        .with_env("APP_PREVIOUS_KEYS", PREVIOUS_KEY)
+        .create()
+}
+
+/// A key kept under an `APP_KEY` from before a rotation still decrypts, with that key in
+/// `APP_PREVIOUS_KEYS`.
+#[laravel::test(app = after_a_key_rotation)]
+async fn a_key_kept_under_a_previous_app_key_still_decrypts() {
+    use laravel::crypt::{Cipher, Encrypter};
+
+    let acme = organization("Acme", &user("Taylor").await).await;
+    let key = Encrypter::generate_key(Cipher::Aes256Gcm);
+    let previous = Encrypter::new(PREVIOUS_KEY, Cipher::Aes256Cbc).unwrap();
+    let keys = || db::table("organization_keys");
+    keys()
+        .filter(col("organization_id").eq(acme.id))
+        .delete()
+        .await
+        .unwrap();
+    keys()
+        .insert(db::values! {
+            organization_id: acme.id,
+            key: previous.encrypt_string(&key).unwrap(),
+            created_at: laravel::now(),
+        })
+        .await
+        .unwrap();
+
+    let letter = Encrypter::new(&key, Cipher::Aes256Gcm)
+        .unwrap()
+        .encrypt_string("Dear parents")
+        .unwrap();
+    let encrypter = acme.encrypter().await.unwrap();
+    assert_eq!(encrypter.decrypt_string(&letter).unwrap(), "Dear parents");
+}
+
+/// The first `encrypter()` stores the organization's key for good, even inside a transaction that
+/// then rolls back, so what it encrypted, as a file the request wrote to a disk, still decrypts.
+#[laravel::test(app = common::create)]
+async fn a_key_made_in_a_transaction_that_rolls_back_stays() {
+    let acme = organization("Acme", &user("Taylor").await).await;
+
+    let mut sealed = None;
+    let failed = db::transaction(async |_| {
+        sealed = Some(acme.encrypter().await?.encrypt_string("Dear parents")?);
+        Err::<(), _>(laravel::abort(500))
+    })
+    .await;
+    assert!(failed.is_err());
+
+    let decrypted = acme
+        .encrypter()
+        .await
+        .unwrap()
+        .decrypt_string(&sealed.unwrap());
+    assert_eq!(decrypted.ok().as_deref(), Some("Dear parents"));
 }
 
 #[laravel::test(app = common::create)]

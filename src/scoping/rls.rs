@@ -226,6 +226,58 @@ async fn set(tx: &mut Transaction<'_>, organization: &str, bypass: &str) -> lara
     Ok(())
 }
 
+/// Says, once a server starts with [`row_level_security`](crate::OrganizationServiceProvider::row_level_security)
+/// on PostgreSQL, what keeps the policies from holding: a role they don't apply to, and tables
+/// whose policy is still the one from before 0.4, which shows every row with no organization set.
+/// In a task of its own, so a slow query doesn't hold the boot.
+pub(crate) fn warn_when_it_cant_hold() {
+    laravel::task::spawn(async {
+        if let Ok(warnings) = warnings().await {
+            for warning in warnings {
+                tracing::warn!(target: "laravel_organization", "{warning}");
+            }
+        }
+    });
+}
+
+async fn warnings() -> laravel::Result<Vec<String>> {
+    let connection = laravel::db::default_connection()?;
+    if connection.driver() != Driver::Postgres {
+        return Ok(Vec::new());
+    }
+    let mut warnings = Vec::new();
+    let role = connection
+        .query("select current_user::text as name, rolsuper or rolbypassrls as past from pg_roles where rolname = current_user")
+        .select()
+        .await?;
+    if let Some(role) = role.first()
+        && role.try_get::<bool>("past")?
+    {
+        let name: String = role.try_get("name")?;
+        warnings.push(format!(
+            "Row-level security doesn't apply to the database role `{name}`, a superuser or a role with BYPASSRLS, so it sees every organization's rows: connect the application as a role that's neither, and keep `{name}` for migrations and backups."
+        ));
+    }
+    let lenient = connection
+        .query("select c.relname::text as name from pg_policy p join pg_class c on c.oid = p.polrelid where p.polname = 'laravel_organization' and pg_get_expr(p.polqual, p.polrelid) not like '%laravel_organization.bypass%' order by 1")
+        .select()
+        .await?;
+    if !lenient.is_empty() {
+        let tables = lenient
+            .iter()
+            .map(|row| {
+                row.try_get::<String>("name")
+                    .map(|name| format!("`{name}`"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        warnings.push(format!(
+            "The policies of {} are still the ones from before laravel-organization 0.4, which show every row when no organization is set: run `rls::enable` for each table again, in a new migration.",
+            tables.join(", ")
+        ));
+    }
+    Ok(warnings)
+}
+
 fn scoped(table: &str) -> Result<&'static ScopedTable, Error> {
     inventory::iter::<ScopedTable>
         .into_iter()

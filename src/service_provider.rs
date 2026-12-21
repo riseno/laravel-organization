@@ -221,6 +221,10 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
     /// PostgreSQL ends the transaction for the rest of the request. With
     /// [`DatabasePerOrganization`](crate::DatabasePerOrganization), whose databases each hold one
     /// organization's rows, the application doesn't boot with it.
+    ///
+    /// A server that starts with it on PostgreSQL logs a warning when the policies can't hold: its
+    /// database role is a superuser or has `BYPASSRLS`, which no policy applies to, or a table
+    /// still has the policy from before 0.4, which shows every row with no organization set.
     #[must_use]
     pub fn row_level_security(mut self) -> Self {
         self.rls = true;
@@ -229,7 +233,8 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
 
     /// How many code lookups, [`Invitation::find_by_code`](crate::Invitation::find_by_code), a
     /// signed-in user and an IP address may each make: 10 an hour for a user and 50 for an
-    /// address, as several people share one behind a mobile carrier's NAT, by default.
+    /// address, as several people share one behind a mobile carrier's NAT, by default. An IPv6
+    /// address counts by its /64, which one host has to itself.
     ///
     /// ```no_run
     /// use laravel::rate_limit::Limit;
@@ -318,6 +323,9 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
 
         let events = app.events();
         events.listen(async |event: Event<Created<Organization>>| {
+            // Its key commits or rolls back with its row: one made later, in a transaction that
+            // rolls back, would leave what it encrypted there, as a file, unreadable...
+            event.model.encrypter().await?;
             // Taking turns with `organization:migrate`, and registering the connection here...
             let isolation = &tenancy().await?.isolation;
             isolation::prepare(&**isolation, &event.model, true).await?;
@@ -430,6 +438,9 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
             .map_err(|message| laravel::abort_with(500, message))?;
         if self.rls && !self.isolation.scopes_rows() {
             return Err(laravel::abort_with(500, RLS_WITH_OWN_DATABASES));
+        }
+        if self.rls {
+            crate::rls::warn_when_it_cant_hold();
         }
         if self.isolation.scopes_rows() {
             db::manager().before_executing(scope::guard);

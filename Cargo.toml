@@ -44,6 +44,8 @@ deunicode = "1.6"
 hex = "0.4"
 # Custom domains are verified by a TXT record, which the `Dns` trait looks up through it.
 hickory-resolver = "0.26"
+# A code, short enough to try them all, is kept as its HMAC-SHA256 keyed with `APP_KEY`.
+hmac = "0.13"
 inventory = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
