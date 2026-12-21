@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.1
+
+Released on 2026-12-21, for `laravel-rust` 0.4.0.
 
 For 0.4.1, for `laravel-rust` 0.4.0: a server that refuses to start where row-level security can't hold, files encrypted with the organization's key, and the guard reading a table's name only where a table goes. No migrations, and nothing changes until an application asks for the first two.
 
