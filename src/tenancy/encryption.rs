@@ -58,47 +58,51 @@ impl Organization {
     /// doesn't decrypt with `APP_KEY` or one of `APP_PREVIOUS_KEYS`, and with the database's
     /// errors.
     pub async fn encrypter(&self) -> laravel::Result<Encrypter> {
-        let stored = match self.stored_key(false).await? {
-            Some(stored) => stored,
-            None => {
-                let key = Encrypter::generate_key(Cipher::Aes256Gcm);
-                // An integer, a text column of any length and a timestamp, none of them NULL, so
-                // `insert_or_ignore` skips only another server's key on every driver...
-                let row = values! {
-                    organization_id: self.id,
-                    key: laravel::crypt::encrypt_string(&key)?,
-                    created_at: laravel::now(),
-                };
-                if let Err(error) = central(|| db::table(KEYS).insert_or_ignore(row)).await {
-                    // The foreign key refuses a key for an organization whose row is gone...
-                    let gone = db::is_foreign_key_violation(&error);
-                    return Err(if gone { purged() } else { error });
-                }
-                // ...and whichever key was stored first is everyone's, read with a lock so MySQL's
-                // transaction sees one stored after its first read. MySQL ignores the foreign key's
-                // refusal too, so a purged organization's key isn't there.
-                self.stored_key(true).await?.ok_or_else(purged)?
-            }
-        };
-        let key = laravel::crypt::decrypt_string(&stored).map_err(|_| {
-            laravel::abort_with(
-                500,
-                "The organization's key doesn't decrypt with `APP_KEY`, as it was encrypted with an earlier `APP_KEY`: put that one in `APP_PREVIOUS_KEYS`, and keep it there.",
-            )
-        })?;
-        Ok(Encrypter::new(key, Cipher::Aes256Gcm)?)
+        encrypter_of(self.id).await
     }
+}
 
-    async fn stored_key(&self, locked: bool) -> laravel::Result<Option<String>> {
-        let id = self.id;
-        central(|| {
-            db::table(KEYS)
-                .filter(col("organization_id").eq(id))
-                .when(locked, db::Builder::shared_lock)
-                .value("key")
-        })
-        .await
-    }
+/// The encrypter of the organization whose id is `id`, as [`Organization::encrypter`] gives it.
+pub(crate) async fn encrypter_of(id: i64) -> laravel::Result<Encrypter> {
+    let stored = match stored_key(id, false).await? {
+        Some(stored) => stored,
+        None => {
+            let key = Encrypter::generate_key(Cipher::Aes256Gcm);
+            // An integer, a text column of any length and a timestamp, none of them NULL, so
+            // `insert_or_ignore` skips only another server's key on every driver...
+            let row = values! {
+                organization_id: id,
+                key: laravel::crypt::encrypt_string(&key)?,
+                created_at: laravel::now(),
+            };
+            if let Err(error) = central(|| db::table(KEYS).insert_or_ignore(row)).await {
+                // The foreign key refuses a key for an organization whose row is gone...
+                let gone = db::is_foreign_key_violation(&error);
+                return Err(if gone { purged() } else { error });
+            }
+            // ...and whichever key was stored first is everyone's, read with a lock so MySQL's
+            // transaction sees one stored after its first read. MySQL ignores the foreign key's
+            // refusal too, so a purged organization's key isn't there.
+            stored_key(id, true).await?.ok_or_else(purged)?
+        }
+    };
+    let key = laravel::crypt::decrypt_string(&stored).map_err(|_| {
+        laravel::abort_with(
+            500,
+            "The organization's key doesn't decrypt with `APP_KEY`, as it was encrypted with an earlier `APP_KEY`: put that one in `APP_PREVIOUS_KEYS`, and keep it there.",
+        )
+    })?;
+    Ok(Encrypter::new(key, Cipher::Aes256Gcm)?)
+}
+
+async fn stored_key(id: i64, locked: bool) -> laravel::Result<Option<String>> {
+    central(|| {
+        db::table(KEYS)
+            .filter(col("organization_id").eq(id))
+            .when(locked, db::Builder::shared_lock)
+            .value("key")
+    })
+    .await
 }
 
 /// What asking a purged organization's copy for its key fails with.

@@ -636,6 +636,74 @@ async fn a_table_named_with_capitals_is_guarded_too() {
     );
 }
 
+/// A suggestion, whose `invoices` column is named after another scoped model's table.
+#[belongs_to_organization]
+#[model]
+pub struct Suggestion {
+    pub id: i64,
+    pub organization_id: i64,
+    pub invoices: String,
+}
+
+/// A column named after a scoped table, as `suggestions.invoices`, doesn't make a query a read of
+/// that table, which would need its scope too: a table is one only where a table goes. A read of
+/// the invoices beside it, in a list, a join or a subquery, still needs theirs.
+#[laravel::test(app = common::create)]
+async fn a_column_named_after_a_scoped_table_isnt_a_read_of_it() {
+    let World { acme, .. } = world().await;
+    let id = acme.id;
+
+    let (scoped, raw) = acme
+        .execute(|| async {
+            create!(Suggestion {
+                invoices: "Send A-2 again"
+            })
+            .await?;
+            let scoped = Suggestion::scoped().pluck(Suggestion::invoices).await?;
+            let raw = db::query!(
+                "SELECT suggestions.invoices FROM suggestions WHERE suggestions.organization_id = {id}"
+            )
+            .select()
+            .await?;
+            Ok((scoped, raw.len()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(scoped, ["Send A-2 again"]);
+    assert_eq!(raw, 1);
+
+    for sql in [
+        "SELECT suggestions.invoices FROM suggestions, invoices WHERE suggestions.organization_id = {}",
+        "SELECT suggestions.invoices FROM suggestions JOIN \"invoices\" ON invoices.number = suggestions.invoices WHERE suggestions.organization_id = {}",
+        "SELECT invoices FROM suggestions WHERE suggestions.organization_id = {} AND invoices IN (SELECT number FROM invoices)",
+        "WITH recent AS (SELECT number FROM invoices) SELECT suggestions.invoices FROM suggestions, recent WHERE suggestions.organization_id = {}",
+    ] {
+        let sql = sql.replace("{}", &id.to_string());
+        let read = acme
+            .execute(|| async {
+                let connection = db::default_connection()?;
+                Ok(connection
+                    .query(db::AssertSqlSafe(sql.clone()))
+                    .select()
+                    .await
+                    .map(drop))
+            })
+            .await
+            .unwrap()
+            .expect_err(&sql);
+        assert!(
+            matches!(
+                error(&read),
+                Error::UnscopedQuery {
+                    model: "Invoice",
+                    ..
+                }
+            ),
+            "{sql}: {read}"
+        );
+    }
+}
+
 /// Outside any organization, as a command without `execute` runs, an organization's table on the
 /// central database fails closed, though the central database has a table of that name: here the
 /// scoped `invoices`, which the central database of these tests has too.

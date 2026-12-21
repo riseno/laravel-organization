@@ -10,6 +10,7 @@ pub(crate) mod impersonation;
 pub(crate) mod lifecycle;
 pub(crate) mod plan;
 pub(crate) mod queue;
+pub(crate) mod sealed;
 pub(crate) mod settings;
 pub(crate) mod storage;
 mod zip;

@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use crate::models::membership::Membership;
 use crate::scoping::organization_tables::OrganizationTable;
 use crate::scoping::scope::{Level, ScopedTable, own_databases};
-use crate::tenancy::{storage, zip};
+use crate::tenancy::{sealed, storage, zip};
 use crate::{
     Audit, Domain, Invitation, Organization, OrganizationConfig, OrganizationExported,
     OrganizationPurged, OrganizationSuspended, OrganizationUnsuspended, Project, central,
@@ -329,9 +329,12 @@ impl<Output> Export<Output> {
     /// # Ok(()) }
     /// ```
     ///
-    /// The files go in as they're stored, a chunk at a time, so one the application encrypted,
-    /// as with the organization's [`encrypter`](Organization::encrypter), is encrypted in the
-    /// zip too. A zip past 4 GiB or 65,535 files fails, as it has no ZIP64.
+    /// The files go in a chunk at a time, those that
+    /// [`storage().encrypted()`](crate::OrganizationStorage::encrypted) wrote decrypted with the
+    /// organization's key, so its owner can read them, and the rest as they're stored, so one the
+    /// application encrypted itself is encrypted in the zip too. A sealed file that doesn't
+    /// decrypt, as one changed since, fails the export. A zip past 4 GiB or 65,535 files fails,
+    /// as it has no ZIP64.
     pub fn with_files(self) -> Export<ExportFile> {
         let mut export = self.into_file();
         export.files = true;
@@ -401,6 +404,9 @@ impl Export<ExportFile> {
         let json = serde_json::to_vec_pretty(&rows(&organization, &decrypting).await?)?;
         if files {
             let own = organization.storage();
+            let source = storage::disk(None)?;
+            // Files `storage().encrypted()` sealed go in decrypted, so the zip is its owner's...
+            let encrypter = organization.encrypter().await?;
             let mut entries = vec![("export.json".to_owned(), zip::Source::Bytes(json))];
             for file in own.all_files("").await? {
                 let stored = own.path(&file);
@@ -408,10 +414,15 @@ impl Export<ExportFile> {
                 if file.starts_with(&format!("{EXPORTS}/")) || disk.is_none() && stored == path {
                     continue;
                 }
-                entries.push((format!("files/{file}"), zip::Source::File(stored)));
+                let (source, encrypter, id) = (source.clone(), encrypter.clone(), organization.id);
+                let name = format!("files/{file}");
+                let open = async move {
+                    let stored = source.read_stream(&stored).await?.stream;
+                    sealed::readable(stored, &encrypter, id, &file).await
+                };
+                entries.push((name, zip::Source::File(Box::pin(open))));
             }
-            let archive = zip::stream(storage::disk(None)?, entries);
-            target.write_stream(&path, archive).await?;
+            target.write_stream(&path, zip::stream(entries)).await?;
         } else {
             target.put(&path, json).await?;
         }

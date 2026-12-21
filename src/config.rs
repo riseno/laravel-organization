@@ -51,6 +51,15 @@ pub struct OrganizationConfig {
     /// daily `organization:purge` [purges](crate::Organization::purge) it: 30.
     #[env("ORGANIZATION_PURGE_AFTER_DAYS", default = 30)]
     pub purge_after_days: u32,
+    /// Whether a server with [`row_level_security`](crate::OrganizationServiceProvider::row_level_security)
+    /// refuses to start on PostgreSQL when the policies can't hold, rather than warn: its database
+    /// role is a superuser or has `BYPASSRLS`, or a table still has the policy from before 0.4.
+    /// `ORGANIZATION_REQUIRE_RLS`; when it isn't set, as
+    /// [`require_row_level_security`](crate::OrganizationServiceProvider::require_row_level_security)
+    /// says, else off. Set it `false` for a command that runs as the database's owner, as
+    /// `migrate`.
+    #[env("ORGANIZATION_REQUIRE_RLS")]
+    pub require_row_level_security: Option<bool>,
     /// Whether each organization has a database of its own, which the provider sets from its
     /// [`Isolation`](crate::Isolation).
     #[doc(hidden)]

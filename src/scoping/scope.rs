@@ -269,16 +269,28 @@ fn check<'a>(
     let sql = normalize(sql);
     let statement = statement(&sql);
     match statement {
-        "insert" | "replace" => check_insert(&sql, grant, returning, tables),
+        "insert" | "replace" => {
+            check_insert(&sql, grant, returning, tables.clone())?;
+            // ...and what an `insert_using` reads, as a select of its own...
+            match occurrences(&sql, "select").next() {
+                Some((before, _)) => check(&sql[before.len()..], None, at, returning, tables),
+                None => Ok(()),
+            }
+        }
         "update" | "delete" => {
             // A write's tenant column counts only in its condition, not in what it sets...
             let (changes, condition) = sql.split_once(" where ").unwrap_or((&sql, ""));
             check_tables(&sql, changes, condition, grant, statement, at, tables)
         }
         // A union returns each of its queries' rows, so each one needs the scope...
-        "select" | "with" => sql.split(" union ").try_for_each(|query| {
+        "select" | "with" | "table" => sql.split(" union ").try_for_each(|query| {
             check_tables(query, "", query, grant, statement, at, tables.clone())
         }),
+        // A merge inserts, updates or deletes whichever rows it matches, as an upsert does...
+        "merge" => tables
+            .into_iter()
+            .find(|table| names_table(&sql, table.table))
+            .map_or(Ok(()), |table| Err(unscoped(table))),
         _ => Ok(()),
     }
 }
@@ -295,7 +307,7 @@ fn check_tables<'a>(
     tables: impl Iterator<Item = &'a ScopedTable>,
 ) -> Result<(), Error> {
     for table in tables {
-        if occurrences(sql, table.table).next().is_none() {
+        if !names_table(sql, table.table) {
             continue;
         }
         if tenant_column(changes, table).any(|after| after.starts_with('=')) {
@@ -431,10 +443,7 @@ fn is_name(character: char) -> bool {
 }
 
 /// Where `name`, in any case, appears in `sql`, normalized, as a whole name, as `(before, after)`.
-pub(super) fn occurrences<'a>(
-    sql: &'a str,
-    name: &str,
-) -> impl Iterator<Item = (&'a str, &'a str)> {
+fn occurrences<'a>(sql: &'a str, name: &str) -> impl Iterator<Item = (&'a str, &'a str)> {
     // In lower case, as `sql` is, so a table named with capitals is found too...
     let name = name.to_ascii_lowercase();
     let found: Vec<_> = sql
@@ -446,6 +455,70 @@ pub(super) fn occurrences<'a>(
         })
         .collect();
     found.into_iter()
+}
+
+/// Whether `sql`, normalized, names `table` where a table goes: after `from`, `join`, `update`,
+/// `into`, `using` or `table`, with its schema or not, as `public.invoices`, or in a list of tables
+/// after a comma, as `from users, invoices`. Not as a column, as `suggestions.people` or `set
+/// people = ?` are, nor as an alias, so a column named like a scoped table isn't a query of it.
+pub(super) fn names_table(sql: &str, table: &str) -> bool {
+    occurrences(sql, table).any(|(before, after)| !after.starts_with('.') && at_table(before))
+}
+
+/// Whether `before`, what comes before a name, puts the name where a table goes.
+fn at_table(before: &str) -> bool {
+    // A schema's or database's name before it is part of it...
+    let before = match before.strip_suffix('.') {
+        Some(qualifier) => qualifier.trim_end_matches(|character: char| {
+            !character.is_whitespace() && !matches!(character, '(' | ',')
+        }),
+        None => before,
+    }
+    .trim_end();
+    // ...as are parentheses around tables, as in `from (invoices join ..)`...
+    if let Some(before) = before.strip_suffix('(') {
+        return at_table(before);
+    }
+    if let Some(before) = before.strip_suffix(',') {
+        return in_table_list(before);
+    }
+    let rest = before.trim_end_matches(is_name);
+    match &before[rest.len()..] {
+        "from" | "join" | "straight_join" | "update" | "into" | "using" | "table" => true,
+        // ...and the words between, as `from only`, `update low_priority ignore`, SQLite's
+        // `update or replace`...
+        "only" | "ignore" | "low_priority" | "lateral" | "or" | "replace" | "rollback"
+        | "abort" | "fail" => at_table(rest),
+        _ => false,
+    }
+}
+
+/// Whether the list that `before` ends with a comma of is one of tables, by its clause: one after
+/// `from`, a join's `on` or `using`, and MySQL's `update` and `delete` of several tables, and not a
+/// select's columns, an update's changes or an order's.
+fn in_table_list(before: &str) -> bool {
+    let spaced = before
+        .replace('(', " ( ")
+        .replace(')', " ) ")
+        .replace(',', " , ");
+    let words: Vec<&str> = spaced.split_whitespace().collect();
+    let mut depth = 0_usize;
+    for (at, word) in words.iter().enumerate().rev() {
+        match *word {
+            ")" => depth += 1,
+            // A list in parentheses, as MySQL's `from (users, invoices)`...
+            "(" if depth == 0 => return at_table(&words[..at].join(" ")),
+            "(" => depth -= 1,
+            _ if depth > 0 => {}
+            "from" | "join" | "straight_join" | "on" | "using" | "update" | "delete" => {
+                return true;
+            }
+            "select" | "where" | "set" | "by" | "having" | "returning" | "values" | "limit"
+            | "window" | "with" => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// What follows each mention of the table's tenant column in `sql`, unqualified or qualified with
@@ -840,5 +913,65 @@ mod tests {
             &normalize(r#"delete from "invoices" where "invoices"."id" = $1 or 1 = 1"#),
             &INVOICES
         ));
+    }
+
+    #[test]
+    fn a_column_named_after_a_scoped_table_isnt_a_query_of_it() {
+        for sql in [
+            r#"select "suggestions"."id", "suggestions"."invoices" from "suggestions" where "suggestions"."organization_id" = $1"#,
+            "select invoices from suggestions",
+            "SELECT count(*) AS \"invoices\", max(id) AS `last` FROM suggestions",
+            "select s.invoices from suggestions s where s.number in (select number from suggestions)",
+            r#"select * from "suggestions" "invoices""#,
+            "select invoices.id from suggestions invoices",
+            "update `suggestions` set `invoices` = ?, `seen` = ? where `suggestions`.`id` = ?",
+            "select * from suggestions order by suggestions.id, invoices",
+            "select * from suggestions where invoices = ? group by kind, invoices",
+            "insert into suggestions (organization_id, invoices) values (?, ?)",
+            "select * from public.suggestions where coalesce(suggestions.invoices, invoices) = ?",
+        ] {
+            assert_eq!(check(sql), Ok(()), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_table_is_named_wherever_one_goes() {
+        for sql in [
+            "select * from suggestions, invoices",
+            "select s.id from suggestions s, public.invoices i where s.organization_id = ?",
+            "select * from (suggestions, invoices)",
+            "select * from suggestions join (invoices) on true",
+            "select x from suggestions a join b on a.id = b.id and b.y = (select 1), invoices",
+            "select * from suggestions join b using (id), invoices",
+            "select * from suggestions cross join lateral (select * from invoices) l",
+            r#"select * from (select * from "invoices") as "recent""#,
+            "with recent as (select * from invoices) select * from recent",
+            "select suggestions.invoices from suggestions where exists (select 1 from invoices)",
+            r#"SELECT * FROM "public"."invoices" AS "people""#,
+            "select * from `app-db`.`invoices`",
+            "select * from only invoices",
+            "update low_priority ignore invoices set paid = 1",
+            "UPDATE OR REPLACE invoices SET paid = 1",
+            "update suggestions, invoices set suggestions.seen = 1",
+            "delete suggestions, invoices from suggestions join invoices on invoices.id = suggestions.id",
+            "delete from suggestions using invoices where invoices.id = suggestions.id",
+            "update suggestions set seen = 1 from invoices where invoices.id = suggestions.id",
+            "TABLE invoices",
+            "MERGE INTO invoices USING suggestions ON invoices.id = suggestions.id WHEN MATCHED THEN DELETE",
+            "merge into suggestions using (select * from invoices) i on true when matched then delete",
+            "insert into archive (id, number) select id, number from invoices",
+            "insert into archive (id) select id from suggestions where exists (select 1 from invoices)",
+        ] {
+            assert!(
+                matches!(check(sql), Err(Error::UnscopedQuery { .. })),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            check(
+                "insert into archive (id) select id from invoices where invoices.organization_id = ?"
+            ),
+            Ok(())
+        );
     }
 }

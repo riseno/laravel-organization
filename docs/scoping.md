@@ -36,10 +36,17 @@ The provider registers a `before_executing` callback on every connection, and
   their tenant, as `create!`'s do; one that ran no hook is refused inside a tenant with
   `UnscopedInsert`.
 - **Upserts**, `insert_or_ignore` and `REPLACE` of a scoped table, which skip, overwrite or
-  delete whichever row they conflict with, are refused outside `without_organization_scope`.
+  delete whichever row they conflict with, are refused outside `without_organization_scope`, and
+  so is a `MERGE` that names one.
 - **Each driver's SQL, and SQL written by hand**, read alike: the guard ignores case, the table's
   name's too, quoting and spacing. On MySQL, which has no `returning`, `create!` reads the new row back by its key, which
   the guard allows only as the statement right after the insert succeeded, from the same call.
+- **Where a statement names a table**: after `from`, `join`, `update`, `into`, `using` or `table`,
+  with its schema or not, in parentheses or not, and in a list of tables after a comma, as `from
+  users, invoices` or MySQL's `update users, invoices`, but not as a column, as
+  `suggestions.invoices`, `set invoices = ?` or a select's `invoices`, nor as an alias: a column
+  named after a scoped table doesn't make a query of the table. What an `insert_using` reads, its
+  `select`, needs the scope as any select does.
 
 ## Each organization's tables
 
@@ -61,10 +68,10 @@ organization table that runs off the current organization's database.
   `using_connection("organization_7", ..)`, which names its database; `without_organization_scope`,
   as the export's read of the central database's scoped tables; and statements other than reads
   and writes, such as `create table`.
-- **How it reads a statement**: as the scope's guard does, ignoring case, quoting and spacing. A
-  name is the table's after `from`, `join`, `into`, `update` or `using`, with its schema or not,
-  and where it qualifies a column, as `members.id`, but not as another table's column, as
-  `teams.members` or `set members = ?` are.
+- **How it reads a statement**: as the scope's guard does, ignoring case, quoting and spacing, and
+  finding a table where the scope's guard does: after `from`, `join`, `into`, `update` or
+  `using`, with its schema or not, and in a list of tables after a comma, but not as another
+  table's column, as `teams.members` or `set members = ?` are.
 - **Its cost**: nothing with `SharedDatabase`, where it isn't registered. With a database for each
   organization, a scan of each statement for the organization tables' names, and the current
   organization's connection for the statements that name one.
@@ -100,6 +107,13 @@ organization table that runs off the current organization's database.
 - Raw `db::query!` and `db::table` reads, updates and deletes of a scoped table must compare its
   tenant column too, unqualified or qualified with the table's name. A column qualified with an
   alias, as `i.organization_id`, isn't recognized, and the query fails closed.
+- The guard reads `select`, `with`, `table`, `insert`, `replace`, `update`, `delete` and `merge`
+  statements. Others, as `explain analyze delete from invoices`, `copy`, `call` or a `do` block,
+  pass unread: keep them to migrations, or inside `without_organization_scope` on purpose.
+- A write inside a `WITH`, as `with recent as (..) update invoices set ..`, is read as the select
+  its first word says: its condition, its `set` too, needs the tenant column, but a `set` that
+  moves rows to another organization isn't refused there, as it is in a plain `update`. Keep such
+  writes plain, or inside `without_organization_scope` on purpose.
 - The `unique` and `exists` validation rules need the tenant scope as their filter, or
   `Rule::unique_in_organization`. A `unique` rule's `ignore = route(..)` binds the row unscoped
   and fails: ignore the row by its key instead.
@@ -109,8 +123,6 @@ organization table that runs off the current organization's database.
   model's, one of the package's, or one of the framework's database stores that the application
   uses, as the database queue's `jobs`, the application doesn't start, and with another, the
   central model's queries fail too. Rename one of the two.
-- A table in a list after a comma, as `from users, members`, counts only where it qualifies a
-  column, as `members.id`.
 
 ## Row-level security
 
@@ -143,7 +155,9 @@ that puts the outer organization back when it ends.
   superusers and roles with `BYPASSRLS` still see every row, so the application's role is neither.
   A server that starts with `row_level_security()` logs a warning when its role is one, and when a
   table's policy is still the one from before 0.4, which lets every row through with no
-  organization set.
+  organization set. With `require_row_level_security()`, or `ORGANIZATION_REQUIRE_RLS=true`, it
+  doesn't start instead, nor when it can't run the check, and `ORGANIZATION_REQUIRE_RLS=false` lets
+  a command that runs as the owner, as `migrate`, start.
 - The two settings are ordinary ones, which any SQL on the connection may change: the policy keeps
   the application's own queries to their organization, but SQL an attacker injects can turn
   `laravel_organization.bypass` on as well as it can name another organization.

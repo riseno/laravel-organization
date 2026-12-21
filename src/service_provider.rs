@@ -60,6 +60,9 @@ pub struct OrganizationServiceProvider<U> {
     databases: Option<DatabasePerOrganization>,
     dns: Arc<dyn Dns>,
     rls: bool,
+    /// Whether the boot refuses, rather than warns, when row-level security can't hold, unless
+    /// `ORGANIZATION_REQUIRE_RLS` says otherwise.
+    require_rls: bool,
     code_limits: (Limit, Limit),
     users: PhantomData<fn() -> U>,
 }
@@ -83,6 +86,7 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
             databases: None,
             dns: Arc::new(SystemDns),
             rls: false,
+            require_rls: false,
             code_limits: (Limit::per_hour(10), Limit::per_hour(50)),
             users: PhantomData,
         }
@@ -226,9 +230,36 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
     /// A server that starts with it on PostgreSQL logs a warning when the policies can't hold: its
     /// database role is a superuser or has `BYPASSRLS`, which no policy applies to, or a table
     /// still has the policy from before 0.4, which shows every row with no organization set.
+    /// [`require_row_level_security`](Self::require_row_level_security) refuses to start instead.
     #[must_use]
     pub fn row_level_security(mut self) -> Self {
         self.rls = true;
+        self
+    }
+
+    /// [`row_level_security`](Self::row_level_security), on a server that refuses to start on
+    /// PostgreSQL when the policies can't hold, where it would warn: its database role is a
+    /// superuser or has `BYPASSRLS`, as a hosting provider's owner role often is, or a table still
+    /// has the policy from before 0.4. So a `DATABASE_URL` left on the owner fails the deploy,
+    /// rather than serve every organization's rows to each one's requests with nothing in the way
+    /// but the guard.
+    ///
+    /// ```no_run
+    /// # use laravel::model::model;
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # impl laravel_organization::HasOrganizations for User {}
+    /// let provider =
+    ///     laravel_organization::OrganizationServiceProvider::<User>::new().require_row_level_security();
+    /// ```
+    ///
+    /// `ORGANIZATION_REQUIRE_RLS` overrides it either way: `true` requires it of a provider with
+    /// `row_level_security()` alone, as in production's environment, and `false` lets a command
+    /// that runs as the database's owner start, as `ORGANIZATION_REQUIRE_RLS=false laravel migrate`,
+    /// or a development database's superuser. It does nothing on MySQL and SQLite.
+    #[must_use]
+    pub fn require_row_level_security(mut self) -> Self {
+        self.rls = true;
+        self.require_rls = true;
         self
     }
 
@@ -452,7 +483,16 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
         if self.rls && !self.isolation.scopes_rows() {
             return Err(laravel::abort_with(500, RLS_WITH_OWN_DATABASES));
         }
-        if self.rls {
+        let required = config
+            .section::<OrganizationConfig>()
+            .require_row_level_security
+            .unwrap_or(self.require_rls);
+        if required && !self.rls {
+            return Err(laravel::abort_with(500, RLS_REQUIRED_WITHOUT_IT));
+        }
+        if required {
+            crate::rls::refuse_when_it_cant_hold().await?;
+        } else if self.rls {
             crate::rls::warn_when_it_cant_hold();
         }
         if self.isolation.scopes_rows() {
@@ -470,6 +510,8 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
         Ok(())
     }
 }
+
+const RLS_REQUIRED_WITHOUT_IT: &str = "`ORGANIZATION_REQUIRE_RLS` asks the server not to start where row-level security can't hold, but the provider doesn't turn it on: add `.row_level_security()` to the provider, or unset `ORGANIZATION_REQUIRE_RLS`.";
 
 const RLS_WITH_OWN_DATABASES: &str = "`row_level_security()` keeps organizations apart within one database, but with `DatabasePerOrganization` each has its own, and it would only open a transaction for every request: remove `.row_level_security()`.";
 

@@ -37,9 +37,6 @@ pub fn export<M: Model + Serialize>(
 /// migrations run on, which names its database itself.
 const ON_DEMAND: &str = "on-demand";
 
-/// The words a table's name follows, qualified with its schema or not.
-const BEFORE_TABLES: [&str; 5] = ["from", "join", "into", "update", "using"];
-
 /// Fails a statement of an organization table that runs off the current organization's database:
 /// on the central one outside any organization, and on any but its own inside one. A connection
 /// made for the purpose, as the migrations' is, and `without_organization_scope` let it through.
@@ -64,11 +61,9 @@ pub(crate) fn guard(query: &QueryInfo, isolation: &dyn Isolation) -> laravel::Re
     }
 }
 
-/// The organization table that a statement, normalized, reads or changes: named after `from` and
-/// the like, or qualifying a column, and not as another table's column, as a table `settings` is
-/// in `organizations.settings` and `set settings = ?`.
-// ponytail: a table in a list after a comma, as in `from users, members`, counts only where it
-// qualifies a column; read the whole from list if hand-written SQL needs it.
+/// The organization table that a statement, normalized, reads or changes: named where a table
+/// goes, after `from` and the like or in a list of tables, and not as another table's column, as a
+/// table `settings` is in `organizations.settings` and `set settings = ?`.
 fn named<'a>(
     sql: &str,
     tables: impl IntoIterator<Item = &'a OrganizationTable>,
@@ -77,16 +72,9 @@ fn named<'a>(
     if !["select", "with", "insert", "replace", "update", "delete"].contains(&statement) {
         return None;
     }
-    tables.into_iter().find(|table| {
-        scope::occurrences(sql, table.table).any(|(before, after)| {
-            // Its column, as `members.id`, or the word before it and its schema, as `from public.`...
-            after.starts_with('.')
-                || before
-                    .rsplit(' ')
-                    .nth(1)
-                    .is_some_and(|word| BEFORE_TABLES.contains(&word))
-        })
-    })
+    tables
+        .into_iter()
+        .find(|table| scope::names_table(sql, table.table))
 }
 
 /// What stops the application from starting: an organization table with the name of a central
@@ -241,6 +229,7 @@ mod tests {
             "(select * from members) union (select * from members)",
             "with recent as (select * from members) select * from recent",
             "DELETE FROM users USING members WHERE users.id = members.user_id",
+            "select users.id from users, members where users.id = 1",
         ] {
             assert_eq!(named(sql), Some("members"), "{sql}");
         }

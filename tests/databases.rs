@@ -215,6 +215,74 @@ fn with_a_pool() -> Application {
         .create()
 }
 
+/// A server that requires row-level security doesn't start where its policies can't hold, as on
+/// the tests' superuser, and says how a command that runs as the database's owner starts:
+/// `ORGANIZATION_REQUIRE_RLS=false`, with which `migrate` runs. A role the policies apply to starts.
+/// On MySQL and SQLite it changes nothing, and requiring it of a provider without row-level
+/// security stops the boot on every database.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_requires_row_level_security_doesnt_start_where_it_cant_hold() {
+    let required = || OrganizationServiceProvider::new().require_row_level_security();
+    let boot = async |app: laravel::foundation::ApplicationBuilder| {
+        app.create().boot().await.map_err(|error| error.to_string())
+    };
+
+    let without = common::configure().with_env("ORGANIZATION_REQUIRE_RLS", "true");
+    let refused = boot(without).await.unwrap_err();
+    assert!(refused.contains("add `.row_level_security()`"), "{refused}");
+    if !common::database_url().starts_with("postgres") {
+        boot(common::configure_with(required())).await.unwrap();
+        return;
+    }
+
+    // The tests' role is a superuser, as a hosting provider's owner role often is...
+    let refused = boot(common::configure_with(required())).await.unwrap_err();
+    assert!(
+        refused.contains("Row-level security doesn't apply to the database role `postgres`"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("starts with `ORGANIZATION_REQUIRE_RLS=false`"),
+        "{refused}"
+    );
+    // ...which the variable requires of `row_level_security()` alone too, and lets `migrate` run as...
+    let in_production = OrganizationServiceProvider::new().row_level_security();
+    let in_production =
+        common::configure_with(in_production).with_env("ORGANIZATION_REQUIRE_RLS", "true");
+    assert!(boot(in_production).await.is_err());
+    let migrated = common::servers_on(1, required, &[("ORGANIZATION_REQUIRE_RLS", "false")]).await;
+    migrated.apps[0]
+        .command("migrate --force")
+        .await
+        .assert_successful();
+
+    // ...and a role it applies to starts, unless its reads go to a reader that's a superuser.
+    migrated
+        .on(0, async || {
+            db::query!(
+                "do $$ begin create role laravel_organization_app login password 'password'; exception when duplicate_object then null; end $$"
+            )
+            .statement()
+            .await
+            .unwrap();
+        })
+        .await;
+    let mut as_the_app = url::Url::parse(&common::database_url()).unwrap();
+    as_the_app.set_username("laravel_organization_app").unwrap();
+    as_the_app.set_password(Some("password")).unwrap();
+    boot(common::on_database(required(), as_the_app.as_str()))
+        .await
+        .unwrap();
+    let reader = common::database_url();
+    let read_as_postgres =
+        common::on_database(required(), as_the_app.as_str()).with_env("DB_READ_HOSTS", &reader);
+    let refused = boot(read_as_postgres).await.unwrap_err();
+    assert!(
+        refused.contains("the database role `postgres`"),
+        "{refused}"
+    );
+}
+
 #[tokio::test]
 async fn row_level_security_is_refused_with_a_database_each() {
     let provider = OrganizationServiceProvider::new()

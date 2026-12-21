@@ -259,6 +259,172 @@ async fn each_organization_has_its_own_files() {
     );
 }
 
+/// What a sealed file grows by: its header, and a tag for each 64 KiB begun.
+fn sealed_length(length: usize) -> usize {
+    39 + 16 * length.div_ceil(64 * 1024).max(1)
+}
+
+/// `storage().encrypted()` keeps a file encrypted with the organization's key, a 20 MB one, as
+/// the app's PDFs are, and an empty one too, and gives it back whole; a file it didn't write isn't
+/// one it reads.
+#[laravel::test(app = common::create)]
+async fn an_organizations_files_may_be_encrypted_with_its_key() {
+    let disk = storage::fake("local").unwrap();
+    let public = storage::fake("public").unwrap();
+    let acme = organization("Acme", &user("Taylor").await).await;
+    let files = acme.storage().encrypted();
+    let pdf: Vec<u8> = (0..20_000_000_u32).map(|i| (i % 251) as u8).collect();
+
+    files.put("letters/1.pdf", pdf.clone()).await.unwrap();
+    files.put("empty.txt", "").await.unwrap();
+
+    let stored = disk
+        .get_with_limit(&acme.storage().path("letters/1.pdf"), 32 << 20)
+        .await
+        .unwrap();
+    assert!(stored.starts_with(b"LOFILE\x01"));
+    assert_eq!(stored.len(), pdf.len() + sealed_length(pdf.len()));
+    assert_ne!(stored[39..1039], pdf[..1000], "it's encrypted");
+    assert_eq!(files.get("letters/1.pdf").await.unwrap(), pdf);
+    let empty = disk.get(&acme.storage().path("empty.txt")).await.unwrap();
+    assert_eq!(empty.len(), sealed_length(0));
+    assert!(files.get("empty.txt").await.unwrap().is_empty());
+
+    // The current organization's, and another disk's, as `storage()` gives...
+    let current = acme
+        .execute(|| async {
+            laravel_organization::storage()?
+                .encrypted()
+                .get("empty.txt")
+                .await
+        })
+        .await
+        .unwrap();
+    assert!(current.is_empty());
+    acme.storage()
+        .disk("public")
+        .encrypted()
+        .put("logo.png", "PNG")
+        .await
+        .unwrap();
+    assert!(
+        public
+            .get(&acme.storage().path("logo.png"))
+            .await
+            .unwrap()
+            .starts_with(b"LOFILE")
+    );
+
+    acme.storage().put("plain.txt", "Hello").await.unwrap();
+    let plain = files.get("plain.txt").await.unwrap_err().to_string();
+    assert!(plain.contains("`plain.txt` isn't encrypted"), "{plain}");
+    files.delete("letters/1.pdf").await.unwrap();
+    assert!(!acme.storage().exists("letters/1.pdf").await.unwrap());
+}
+
+/// An encrypted file decrypts only as it was written, where it was written: one byte changed, a
+/// copy at another path, or in another organization's directory, which another key reads, fails.
+#[laravel::test(app = common::create)]
+async fn an_encrypted_file_decrypts_only_as_and_where_it_was_written() {
+    let disk = storage::fake("local").unwrap();
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+    let letter = acme.storage().path("letters/1.pdf");
+    acme.storage()
+        .encrypted()
+        .put("letters/1.pdf", "%PDF-1.7 Dear parents")
+        .await
+        .unwrap();
+    let stored = disk.get(&letter).await.unwrap().to_vec();
+    let undecryptable = |error: laravel::Error, path: &str| {
+        let error = error.to_string();
+        assert!(
+            error.contains(&format!(
+                "`{path}` doesn't decrypt with the organization's key"
+            )),
+            "{error}"
+        );
+    };
+
+    // In the header's version and salt, the text, and the tag...
+    for position in [6, 7, 38, 39, stored.len() - 1] {
+        let mut changed = stored.clone();
+        changed[position] ^= 0x01;
+        disk.put(&letter, changed).await.unwrap();
+        let failed = acme.storage().encrypted().get("letters/1.pdf").await;
+        undecryptable(failed.unwrap_err(), "letters/1.pdf");
+    }
+    disk.put(&letter, &stored[..stored.len() - 1])
+        .await
+        .unwrap();
+    let failed = acme.storage().encrypted().get("letters/1.pdf").await;
+    undecryptable(failed.unwrap_err(), "letters/1.pdf");
+    disk.put(&letter, stored.clone()).await.unwrap();
+    let opened = acme.storage().encrypted().get("letters/1.pdf").await;
+    assert_eq!(&opened.unwrap()[..], b"%PDF-1.7 Dear parents");
+
+    disk.put(&acme.storage().path("letters/2.pdf"), stored.clone())
+        .await
+        .unwrap();
+    let moved = acme.storage().encrypted().get("letters/2.pdf").await;
+    undecryptable(moved.unwrap_err(), "letters/2.pdf");
+    disk.put(&globex.storage().path("letters/1.pdf"), stored)
+        .await
+        .unwrap();
+    let theirs = globex.storage().encrypted().get("letters/1.pdf").await;
+    undecryptable(theirs.unwrap_err(), "letters/1.pdf");
+}
+
+/// Re-encrypts the organization's key with [`PREVIOUS_KEY`], as it was kept while that was
+/// `APP_KEY`, so the application's `APP_KEY` now is one it was rotated to since.
+async fn rotate_app_key_past(organization: &Organization) {
+    let key = laravel::crypt::decrypt_string(&stored_key(organization).await.unwrap()).unwrap();
+    let previous = Encrypter::new(PREVIOUS_KEY, Cipher::Aes256Cbc).unwrap();
+    db::table("organization_keys")
+        .filter(col("organization_id").eq(organization.id))
+        .update(db::values! { key: previous.encrypt_string(&key).unwrap() })
+        .await
+        .unwrap();
+}
+
+/// The organization's key, and so its encrypted files, outlive a rotation of `APP_KEY`, with the
+/// old one in `APP_PREVIOUS_KEYS`: the key isn't rotated, only what it's kept under.
+#[laravel::test(app = after_a_key_rotation)]
+async fn encrypted_files_outlive_an_app_key_rotation() {
+    storage::fake("local").unwrap();
+    let acme = organization("Acme", &user("Taylor").await).await;
+    acme.storage()
+        .encrypted()
+        .put("letters/1.pdf", "Dear parents")
+        .await
+        .unwrap();
+
+    rotate_app_key_past(&acme).await;
+
+    let opened = acme.storage().encrypted().get("letters/1.pdf").await;
+    assert_eq!(&opened.unwrap()[..], b"Dear parents");
+}
+
+/// Without the old `APP_KEY` in `APP_PREVIOUS_KEYS`, an encrypted file fails to decrypt, saying
+/// to put it there.
+#[laravel::test(app = common::create)]
+async fn encrypted_files_need_the_app_key_their_key_was_kept_under() {
+    storage::fake("local").unwrap();
+    let acme = organization("Acme", &user("Taylor").await).await;
+    acme.storage()
+        .encrypted()
+        .put("letters/1.pdf", "Dear parents")
+        .await
+        .unwrap();
+
+    rotate_app_key_past(&acme).await;
+
+    let failed = acme.storage().encrypted().get("letters/1.pdf").await;
+    let failed = failed.unwrap_err().to_string();
+    assert!(failed.contains("APP_PREVIOUS_KEYS"), "{failed}");
+}
+
 /// An event on its organization's channel, named in the attribute by its `organization` field.
 #[derive(Event)]
 #[event(broadcast(private = "organizations.{organization}.invoices"))]

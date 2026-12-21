@@ -32,6 +32,9 @@ laravel-database = { package = "laravel-rust-database", version = "=0.4.0", defa
 # the `laravel` crate keeps to its own crates), so a queued job's payload carries their keys alone.
 laravel-core = { package = "laravel-rust-core", version = "=0.4.0", default-features = false }
 laravel-organization-macros = { path = "macros", version = "=0.4.0" }
+# Files sealed with an organization's key are AES-256-GCM, a chunk at a time, which the
+# framework's `Encrypter` doesn't do over raw bytes; its key schedule wiped on drop.
+aes-gcm = { version = "0.11", features = ["zeroize"] }
 # `PlanProvider` and `Isolation` are trait objects, which `async fn` in traits can't be yet.
 async-trait = "0.1"
 # The rest are already in laravel-rust's dependency tree. `inventory` collects the scoped models,
@@ -42,6 +45,8 @@ futures-util = "0.3"
 deunicode = "1.6"
 # An invitation's token is kept as its SHA-256, and compared in constant time.
 hex = "0.4"
+# A sealed file's random salt.
+getrandom = "0.4"
 # Custom domains are verified by a TXT record, which the `Dns` trait looks up through it.
 hickory-resolver = "0.26"
 # A code, short enough to try them all, is kept as its HMAC-SHA256 keyed with `APP_KEY`.
@@ -56,6 +61,8 @@ url = "2"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt"] }
 tracing = "0.1"
+# A sealed file's key, once its cipher has it.
+zeroize = "1.9"
 
 [dev-dependencies]
 laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-sqlite", "minijinja"] }

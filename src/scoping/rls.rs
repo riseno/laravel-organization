@@ -258,31 +258,64 @@ async fn set(tx: &mut Transaction<'_>, organization: &str, bypass: &str) -> lara
 /// In a task of its own, so a slow query doesn't hold the boot.
 pub(crate) fn warn_when_it_cant_hold() {
     laravel::task::spawn(async {
-        if let Ok(warnings) = warnings().await {
-            for warning in warnings {
-                tracing::warn!(target: "laravel_organization", "{warning}");
+        if let Ok(problems) = problems().await {
+            for problem in problems {
+                tracing::warn!(target: "laravel_organization", "{problem}");
             }
         }
     });
 }
 
-async fn warnings() -> laravel::Result<Vec<String>> {
+/// Refuses the boot of a server that requires row-level security, with
+/// [`require_row_level_security`](crate::OrganizationServiceProvider::require_row_level_security)
+/// or `ORGANIZATION_REQUIRE_RLS`, for what [`warn_when_it_cant_hold`] would warn of, and when it
+/// can't tell.
+pub(crate) async fn refuse_when_it_cant_hold() -> laravel::Result<()> {
+    const SKIP: &str = "A command that runs as the database's owner, as `migrate`, starts with `ORGANIZATION_REQUIRE_RLS=false`.";
+    let problems = problems().await.map_err(|error| {
+        laravel::abort_with(
+            500,
+            format!(
+                "The server doesn't start, as row-level security is required and couldn't be checked: {error}. {SKIP}"
+            ),
+        )
+    })?;
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(laravel::abort_with(
+        500,
+        format!(
+            "{} The server doesn't start, as `require_row_level_security()` or `ORGANIZATION_REQUIRE_RLS` asks. {SKIP}",
+            problems.join(" ")
+        ),
+    ))
+}
+
+async fn problems() -> laravel::Result<Vec<String>> {
     let connection = laravel::db::default_connection()?;
     if connection.driver() != Driver::Postgres {
         return Ok(Vec::new());
     }
-    let mut warnings = Vec::new();
-    let role = connection
-        .query("select current_user::text as name, rolsuper or rolbypassrls as past from pg_roles where rolname = current_user")
-        .select()
-        .await?;
-    if let Some(role) = role.first()
-        && role.try_get::<bool>("past")?
-    {
-        let name: String = role.try_get("name")?;
-        warnings.push(format!(
-            "Row-level security doesn't apply to the database role `{name}`, a superuser or a role with BYPASSRLS, so it sees every organization's rows: connect the application as a role that's neither, and keep `{name}` for migrations and backups."
-        ));
+    let mut problems = Vec::new();
+    // The writer's role, and a reader's, which reads outside a transaction go to...
+    let role = "select current_user::text as name, rolsuper or rolbypassrls as past from pg_roles where rolname = current_user";
+    let mut roles = vec![connection.query(role).use_write_connection()];
+    if connection.configuration().read.is_some() {
+        roles.push(connection.query(role));
+    }
+    for role in roles {
+        if let Some(role) = role.select().await?.first()
+            && role.try_get::<bool>("past")?
+        {
+            let name: String = role.try_get("name")?;
+            let problem = format!(
+                "Row-level security doesn't apply to the database role `{name}`, a superuser or a role with BYPASSRLS, so it sees every organization's rows: connect the application as a role that's neither, and keep `{name}` for migrations and backups."
+            );
+            if !problems.contains(&problem) {
+                problems.push(problem);
+            }
+        }
     }
     let lenient = connection
         .query("select c.relname::text as name from pg_policy p join pg_class c on c.oid = p.polrelid where p.polname = 'laravel_organization' and pg_get_expr(p.polqual, p.polrelid) not like '%laravel_organization_id(%' order by 1")
@@ -296,12 +329,12 @@ async fn warnings() -> laravel::Result<Vec<String>> {
                     .map(|name| format!("`{name}`"))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        warnings.push(format!(
+        problems.push(format!(
             "The policies of {} are still the ones from before laravel-organization 0.4, which show every row when no organization is set, where 0.4's refuse the query: run `rls::enable` for each table again, in a new migration.",
             tables.join(", ")
         ));
     }
-    Ok(warnings)
+    Ok(problems)
 }
 
 fn scoped(table: &str) -> Result<&'static ScopedTable, Error> {

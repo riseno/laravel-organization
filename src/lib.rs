@@ -123,6 +123,7 @@ pub use tenancy::impersonation::{
 pub use tenancy::lifecycle::{Export, ExportFile};
 pub use tenancy::plan::{Plan, PlanProvider, Unlimited};
 pub use tenancy::queue::InOrganization;
+pub use tenancy::sealed::EncryptedStorage;
 pub use tenancy::settings::{HasSettings, Settings, SettingsMut};
 pub use tenancy::storage::{OrganizationStorage, storage};
 pub use user::{HasOrganizations, UserKey};

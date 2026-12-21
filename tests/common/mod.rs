@@ -185,7 +185,7 @@ pub fn with_dns(provider: OrganizationServiceProvider<User>) -> ApplicationBuild
 }
 
 /// The app on the database at `url`, without a test's transaction around it.
-fn on_database(provider: OrganizationServiceProvider<User>, url: &str) -> ApplicationBuilder {
+pub fn on_database(provider: OrganizationServiceProvider<User>, url: &str) -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([("DATABASE_URL", url), ("APP_URL", "http://example.test")])

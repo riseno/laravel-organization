@@ -564,6 +564,16 @@ CREATE ROLE app LOGIN PASSWORD 'secret' CREATEDB;   -- NOSUPERUSER NOBYPASSRLS, 
 ALTER DATABASE app OWNER TO app;
 ```
 
+- **Refuse to start instead of warning**, so a `DATABASE_URL` left on the hosting provider's owner role fails the deploy, with `require_row_level_security()` in place of `row_level_security()`, or `ORGANIZATION_REQUIRE_RLS=true` in production's environment. A command that must run as the owner, as `migrate`, starts with `ORGANIZATION_REQUIRE_RLS=false`, which also lets a development database's superuser start. Warning stays the default in 0.4; turn it on in production. It does nothing on MySQL and SQLite.
+
+```rust
+providers.add(OrganizationServiceProvider::<User>::new().require_row_level_security());
+```
+
+```shell
+ORGANIZATION_REQUIRE_RLS=false DATABASE_URL=postgres://owner:..@db/app laravel migrate --force
+```
+
 - The package's own tables, `projects` among them, take no policy, as the middleware reads them before it sets the organization. The rest of its limits: [`docs/scoping.md`](docs/scoping.md#row-level-security).
 
 ## A database for each organization
@@ -915,7 +925,20 @@ let letter = encrypter.decrypt_string(&sealed)?;
 - An organization made before 0.4 gets its key the first time it's asked for, inside the transaction that asks, if any, so a transaction that rolls back takes the key with it, and what it encrypted and wrote outside, as a file, can't be read again: run `laravel organization:keys` once, which gives each one without a key its own, outside a transaction, before you encrypt with them in requests.
 - Asking a copy of a purged organization for its key fails, saying it was purged, and a key that doesn't decrypt with `APP_KEY` fails saying to put the `APP_KEY` it was kept under in `APP_PREVIOUS_KEYS`.
 - **Backups:** a backup taken before a purge still holds the purged organization's key, encrypted with `APP_KEY`, beside its rows. Its data is gone for good only once those backups have expired, so keep backups for no longer than you promise to keep a purged organization's data, and keep `APP_KEY` out of them.
-- It's AES-256-GCM, and it encrypts what the application gives it: the package's own tables, and the files on its disks, aren't encrypted with it.
+- It's AES-256-GCM, and it encrypts what the application gives it: the package's own tables aren't encrypted with it, nor are the files on its disks but those `storage().encrypted()` writes.
+
+**Encrypted files.** `storage().encrypted()` writes and reads an organization's files encrypted with its key, as the bytes they are, where the `Encrypter`'s strings would grow a PDF by about 2.4 times through base64 and JSON:
+
+```rust
+acme.storage().encrypted().put("letters/1.pdf", pdf).await?;          // on the default disk
+let pdf = acme.storage().encrypted().get("letters/1.pdf").await?;
+laravel_organization::storage()?.disk("s3").encrypted().put("photos/7.jpg", photo).await?;
+```
+
+- Each file has a key of its own, from the organization's and a random salt, and is AES-256-GCM in chunks of 64 KiB, so it grows by 39 bytes and 16 for each 64 KiB: a 20 MB PDF by 5 KB. `put` and `get` hold the whole file in memory, as `storage().put` does; the format has no limit of its own.
+- A file decrypts only as it was written, at its path, for its organization: one changed by a byte, cut short, or copied to another path or another organization's directory fails, saying so. To move one, `get` it and `put` it again. A file `put` didn't encrypt fails too: read it with `storage().get`.
+- The organization's key isn't rotated: rotating `APP_KEY` with the old one in `APP_PREVIOUS_KEYS` changes only what the key is kept under, so the files decrypt as before, and without it they fail as `encrypter()` does. A purge deletes the key with the files on the default disk, so a copy of one elsewhere can't be read again, but from a database backup that still holds the key.
+- `export().with_files()` puts them in the zip decrypted, so its owner can read them, and fails on one that doesn't decrypt.
 
 **Broadcasting.** Channels are under `organizations.{slug}`. `channel.organizations()` in `routes/channels.rs` lets the organization's members, and only them, subscribe to `organizations.{slug}` and `organizations.{slug}.{name}`; a trashed or suspended organization's channels refuse everyone:
 
@@ -1057,6 +1080,7 @@ Each setting comes from the environment, and is a field of the `OrganizationConf
 | `ORGANIZATION_INVITATION_LIFETIME` | `10080` (minutes) | How long an invitation lasts |
 | `ORGANIZATION_INVITATION_URL` | `/invitations/{token}` | The page that accepts an invitation |
 | `ORGANIZATION_PURGE_AFTER_DAYS` | `30` | How long a trashed organization waits for `organization:purge` |
+| `ORGANIZATION_REQUIRE_RLS` | as the provider says | `true` to refuse to start where row-level security can't hold, `false` to warn, as for `migrate` |
 
 ## Testing
 

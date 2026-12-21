@@ -433,6 +433,38 @@ async fn an_export_with_files_is_a_zip_of_the_rows_and_the_files() {
     );
 }
 
+/// An export's zip holds the files `storage().encrypted()` wrote decrypted, a large one and an
+/// empty one too, so its owner can read them, and the rest as they're stored; one changed since
+/// fails the export, naming it.
+#[laravel::test(app = common::create)]
+async fn an_export_with_files_decrypts_the_encrypted_ones() {
+    let local = storage::fake("local").unwrap();
+    let World { acme, .. } = world().await;
+    let photo: Vec<u8> = (0..3_000_000_u32).map(|i| (i % 251) as u8).collect();
+    let files = acme.storage().encrypted();
+    files.put("photos/7.jpg", photo.clone()).await.unwrap();
+    files.put("empty.txt", "").await.unwrap();
+    acme.storage().put("plain.txt", "As stored").await.unwrap();
+
+    let archive = acme.export().with_files().await.unwrap();
+
+    let entries = unzipped(&local.get(&archive.path).await.unwrap());
+    let entry = |name: &str| hex::decode(entries[name].as_str().unwrap()).unwrap();
+    assert_eq!(entry("files/photos/7.jpg"), photo);
+    assert!(entry("files/empty.txt").is_empty());
+    assert_eq!(entry("files/plain.txt"), b"As stored");
+
+    let stored = acme.storage().path("photos/7.jpg");
+    let mut changed = local.get(&stored).await.unwrap().to_vec();
+    changed[1_000_000] ^= 0x01;
+    local.put(&stored, changed).await.unwrap();
+    let failed = acme.export().with_files().await.unwrap_err().to_string();
+    assert!(
+        failed.contains("`photos/7.jpg` doesn't decrypt"),
+        "{failed}"
+    );
+}
+
 /// An export's zip is the organization's alone: a later export, of the organization or of another
 /// that takes its slug after a rename, never replaces it at a URL signed already, and a purge
 /// deletes it with the organization's files.

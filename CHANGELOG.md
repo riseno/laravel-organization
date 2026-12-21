@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+For 0.4.1, for `laravel-rust` 0.4.0: a server that refuses to start where row-level security can't hold, files encrypted with the organization's key, and the guard reading a table's name only where a table goes. No migrations, and nothing changes until an application asks for the first two.
+
+- `OrganizationServiceProvider::require_row_level_security()` is `row_level_security()` on a server that refuses to start on PostgreSQL where it would warn: its database role is a superuser or has `BYPASSRLS`, as a hosting provider's owner role often is, or a table still has the policy from before 0.4, or the check can't run. So a `DATABASE_URL` left on the owner fails the deploy rather than leave the guard alone between organizations. `ORGANIZATION_REQUIRE_RLS`, the new `OrganizationConfig::require_row_level_security`, overrides it: `true` requires it of `row_level_security()` alone, as in production's environment, and `false` lets a command that runs as the owner start, as `ORGANIZATION_REQUIRE_RLS=false laravel migrate`. Warning stays the default; turn it on in production. Requiring it of a provider without `row_level_security()` stops the boot, saying to add it.
+- `organization.storage().encrypted()`, and `storage()?.encrypted()` for the current organization, write and read files encrypted with the organization's key, as the bytes they are: `put(path, contents)`, `get(path)` and `delete(path)`, on any disk. Each file is AES-256-GCM in chunks of 64 KiB under a key of its own, the organization's expanded with a random salt (HKDF-SHA256), with its organization and path bound in, so a file grows by 39 bytes and 16 for each 64 KiB, where the `Encrypter`'s strings grew a PDF about 2.4 times; one changed by a byte, cut short, or copied to another path or organization fails to decrypt, saying so. It's the organization's key from `organization_keys`, which isn't rotated: after an `APP_KEY` rotation, with the old one in `APP_PREVIOUS_KEYS`, the files decrypt as before.
+- `export().with_files()` puts the files `storage().encrypted()` wrote in the zip decrypted, so its owner can read them, and fails on one that doesn't decrypt; the rest go in as stored.
+
+### Fixes
+
+- The guard found a scoped table by its name anywhere in the SQL, so a column named after one, as `suggestions.people` with a scoped `people`, failed the query with `UnscopedQuery` for `Person`. It finds a table only where a table goes: after `from`, `join`, `update`, `into`, `using` or `table`, with its schema or not, and in a list of tables after a comma, as `from suggestions, people`, but not as a column, in a select's list, a `set` or an `order by`, nor as an alias, quoted or not. With a database for each organization, the guard of organizations' tables reads them the same way, and now finds a table in a list after a comma too.
+- The guard checks what an `insert_using`, `insert into .. select ..`, reads, as any select, where it let an unscoped read of a scoped table through into another table; it reads PostgreSQL's `TABLE invoices` as a select; and it refuses a `MERGE` that names a scoped table outside `without_organization_scope`, as it does upserts.
+
+### Upgrading
+
+Set `laravel-organization = "0.4.1"` and update; there's nothing to migrate. With `row_level_security()` on PostgreSQL, connect as a role that's neither a superuser nor `BYPASSRLS`, then turn `require_row_level_security()` or `ORGANIZATION_REQUIRE_RLS=true` on in production, and run `migrate` as the owner with `ORGANIZATION_REQUIRE_RLS=false`. A query that read a scoped table unscoped through `insert_using` or `TABLE`, or merged into one, now fails with `UnscopedQuery`, as its select would: scope it, or wrap it in `without_organization_scope`.
+
 ## 0.4.0
 
 Released on 2026-12-21, for `laravel-rust` 0.4.0.

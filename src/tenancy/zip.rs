@@ -2,26 +2,25 @@
 
 use std::collections::VecDeque;
 
+use futures_util::future::BoxFuture;
 use futures_util::{Stream, StreamExt};
-use laravel::storage::{ByteStream, Bytes, Disk};
+use laravel::storage::{ByteStream, Bytes};
 
-/// What an entry holds: bytes, or a file on the disk the archive reads from.
+/// What an entry holds: bytes, or a file, which the archive opens once it reaches it.
 pub(crate) enum Source {
     Bytes(Vec<u8>),
-    File(String),
+    File(BoxFuture<'static, laravel::Result<ByteStream>>),
 }
 
-/// The archive of `entries`, each a name and its contents, read from `disk` for a file, one
-/// chunk at a time: a file's contents are never all in memory. Entries are stored, not
-/// compressed, as the files an organization keeps, images and PDFs, are compressed already.
+/// The archive of `entries`, each a name and its contents, a file's read one chunk at a time:
+/// its contents are never all in memory. Entries are stored, not compressed, as the files an
+/// organization keeps, images and PDFs, are compressed already.
 // ponytail: no ZIP64, so an archive past 4 GiB or 65,535 entries fails; add ZIP64's records when
 // an organization's files grow past that.
 pub(crate) fn stream(
-    disk: Disk,
     entries: Vec<(String, Source)>,
 ) -> impl Stream<Item = laravel::Result<Bytes>> + Send + 'static {
     let writer = Writer {
-        disk,
         entries: entries.into(),
         open: None,
         offset: 0,
@@ -46,7 +45,6 @@ struct Open {
 }
 
 struct Writer {
-    disk: Disk,
     entries: VecDeque<(String, Source)>,
     open: Option<Open>,
     offset: u64,
@@ -88,13 +86,13 @@ impl Writer {
                     chunk.extend(self.finish(&name, offset, crc, size)?);
                     return Ok(Some(chunk));
                 }
-                Source::File(path) => {
+                Source::File(file) => {
                     self.open = Some(Open {
                         name,
                         offset,
                         crc: 0,
                         size: 0,
-                        file: self.disk.read_stream(&path).await?.stream,
+                        file: file.await?,
                     });
                     return self.written(chunk).map(Some);
                 }

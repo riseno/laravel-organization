@@ -6,6 +6,7 @@ use laravel::config::filesystems::DiskConfig;
 use laravel::storage::{Bytes, Contents, Disk};
 
 use crate::scoping::scope::Level;
+use crate::tenancy::sealed::EncryptedStorage;
 use crate::{Organization, http::current};
 
 /// The current organization's files: the default disk's, under `organizations/{id}/`, so paths
@@ -38,7 +39,7 @@ impl Organization {
     pub fn storage(&self) -> OrganizationStorage {
         OrganizationStorage {
             disk: None,
-            prefix: format!("organizations/{}", self.id),
+            organization: self.id,
         }
     }
 }
@@ -57,7 +58,7 @@ impl Organization {
 pub struct OrganizationStorage {
     /// The disk's name, or `None` for the default disk.
     disk: Option<String>,
-    prefix: String,
+    pub(crate) organization: i64,
 }
 
 impl OrganizationStorage {
@@ -72,7 +73,7 @@ impl OrganizationStorage {
     pub fn disk(&self, name: impl Into<String>) -> Self {
         Self {
             disk: Some(name.into()),
-            prefix: self.prefix.clone(),
+            organization: self.organization,
         }
     }
 
@@ -85,10 +86,28 @@ impl OrganizationStorage {
     /// ```
     #[must_use]
     pub fn path(&self, path: &str) -> String {
-        format!("{}/{path}", self.prefix)
+        format!("organizations/{}/{path}", self.organization)
     }
 
-    fn resolve(&self) -> laravel::Result<Disk> {
+    /// The same directory, its files encrypted with the organization's
+    /// [key](Organization::encrypter): what [`put`](EncryptedStorage::put) writes, only
+    /// [`get`](EncryptedStorage::get) at the same path, for the same organization, reads, and a
+    /// purge, which deletes the key, leaves unreadable in every copy of the disk.
+    ///
+    /// ```no_run
+    /// # async fn example(acme: laravel_organization::Organization, pdf: Vec<u8>) -> laravel::Result<()> {
+    /// acme.storage().encrypted().put("letters/1.pdf", pdf).await?;
+    /// let pdf = acme.storage().encrypted().get("letters/1.pdf").await?;
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn encrypted(&self) -> EncryptedStorage {
+        EncryptedStorage {
+            storage: self.clone(),
+        }
+    }
+
+    pub(crate) fn resolve(&self) -> laravel::Result<Disk> {
         disk(self.disk.as_deref())
     }
 
@@ -219,7 +238,7 @@ impl OrganizationStorage {
     }
 
     fn relative(&self, files: Vec<String>) -> Vec<String> {
-        let prefix = format!("{}/", self.prefix);
+        let prefix = self.path("");
         files
             .into_iter()
             .filter_map(|file| file.strip_prefix(&prefix).map(str::to_owned))
