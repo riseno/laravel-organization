@@ -136,7 +136,10 @@ the first statement of each request's transaction sets `laravel_organization.org
 with `set_config(.., true)`, the same as `SET LOCAL`, so the policy sees it until the request ends.
 Each attempt of a job with `InOrganization`, and `execute`'s work, run in such a transaction too,
 which rolls back when they fail; an `execute` inside a request or another `execute` is a savepoint
-that puts the outer organization back when it ends.
+that puts the outer organization back when it ends. A request's rolls back when it ends in an
+error, which `Response::error()` tells from a response the handler returned, whatever its status,
+which commits; one that looked up a code commits either way, so the lookup's count stands with a
+`database` cache store.
 
 - The policy lets no row through when no organization is set, and none in: the function it
   calls, `laravel_organization_id(table)`, which `rls::enable` creates, fails the statement with a
@@ -161,9 +164,11 @@ that puts the outer organization back when it ends.
   A server that starts with `row_level_security()` logs a warning when its role is one, and when a
   table's policy is still the one from before 0.4, which lets every row through with no
   organization set, or a table's policy doesn't apply to its role, as row-level security is off for
-  the table or not forced on a table the role owns. With `require_row_level_security()`, or
-  `ORGANIZATION_REQUIRE_RLS=true`, it doesn't start instead, nor when it can't run the check, and
-  `ORGANIZATION_REQUIRE_RLS=false` lets a command that runs as the owner, as `migrate`, start.
+  the table or not forced on a table the role owns, or a scoped model's table in the database has
+  no policy, `projects` aside, as `rls::enable` never ran for it. With
+  `require_row_level_security()`, or `ORGANIZATION_REQUIRE_RLS=true`, it doesn't start instead,
+  naming each table, nor when it can't run the check, and `ORGANIZATION_REQUIRE_RLS=false` lets a
+  command that runs as the owner, as `migrate`, start.
 - The two settings are ordinary ones, which any SQL on the connection may change: the policy keeps
   the application's own queries to their organization, but SQL an attacker injects can turn
   `laravel_organization.bypass` on as well as it can name another organization.

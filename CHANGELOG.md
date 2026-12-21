@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- `require_row_level_security()`, and `ORGANIZATION_REQUIRE_RLS=true`, also refuse to start on PostgreSQL where a scoped model's table in the database has no row-level security policy, as `rls::enable` never ran for it, naming each table: "No row-level security policy protects `invoice_lines`, ..". `projects`, which the middleware reads before it sets the organization, is left out, as before. `row_level_security()` alone warns of them. MySQL and SQLite still check nothing.
+- With `row_level_security()` on PostgreSQL, a request behind `IdentifyOrganization` that ends in an error rolls back what it wrote, as Laravel's `DB::transaction` does for an exception: a handler's or a later middleware's `Err`, as `abort(..)`, a failed validation or a `?`, which the framework renders as the response, where 0.4.1 committed it. A response the handler returns commits, whatever its status, so a handler that writes and then answers a `4xx` itself keeps its write. A request that looked up a code, with `find_by_code`, commits either way, so the lookup's count stands with a `database` cache store, whose writes are in the request's transaction. MySQL and SQLite run no request transaction, as before.
+
+### Upgrading
+
+With `require_row_level_security()` or `ORGANIZATION_REQUIRE_RLS=true`, give every scoped model's table a policy, `rls::enable(tx, "table")` in a new migration, before you deploy, or the server won't start: an application that protected only some tables started with 0.4.1. One that means to leave a table unprotected turns required mode off, and the warning names the table at each start.
+
+With `row_level_security()` on PostgreSQL, a write that must stand when the request fails, as a count of failed sign-ins, answers with a response of its own, `Ok((StatusCode::UNPROCESSABLE_ENTITY, ..))`, rather than an `Err`, or keeps a rate limit's counts out of the request's transaction with a cache store other than `database` on the default connection, as Redis.
+
 ## 0.4.1
 
 Released on 2026-12-21, for `laravel-rust` 0.4.0.

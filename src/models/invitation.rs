@@ -120,7 +120,8 @@ impl Invitation {
     /// and 50 for an address by default, on every server that shares the cache store, so codes
     /// can't be guessed: past that, the lookup fails with the framework's `429`, and the user waits.
     /// The provider's [`invitation_code_limits`](crate::OrganizationServiceProvider::invitation_code_limits)
-    /// changes them.
+    /// changes them. A request behind `IdentifyOrganization` with row-level security that looks
+    /// one up commits even if it fails, so the count stands in a `database` cache store.
     ///
     /// ```no_run
     /// use laravel::http::{Json, Request};
@@ -550,6 +551,7 @@ fn normalized_code(code: &str) -> String {
 /// Counts a code lookup against the request's user, then its IP address, refusing one past either
 /// limit: a user past theirs uses none of what the address leaves the others behind it.
 async fn count_code_lookup(request: &Request) -> laravel::Result<()> {
+    crate::rls::keep_writes();
     let tenancy = service_provider::tenancy().await?;
     let (per_user, per_ip) = tenancy.code_limits;
     if let Some(user) = (tenancy.users.current)(request).await? {

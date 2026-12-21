@@ -53,7 +53,8 @@ pub struct OrganizationConfig {
     pub purge_after_days: u32,
     /// Whether a server with [`row_level_security`](crate::OrganizationServiceProvider::row_level_security)
     /// refuses to start on PostgreSQL when the policies can't hold, rather than warn: its database
-    /// role is a superuser or has `BYPASSRLS`, or a table still has the policy from before 0.4.
+    /// role is a superuser or has `BYPASSRLS`, a table still has the policy from before 0.4, or a
+    /// scoped table has none.
     /// `ORGANIZATION_REQUIRE_RLS`; when it isn't set, as
     /// [`require_row_level_security`](crate::OrganizationServiceProvider::require_row_level_security)
     /// says, else off. Set it `false` for a command that runs as the database's owner, as

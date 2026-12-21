@@ -217,9 +217,10 @@ fn with_a_pool() -> Application {
 
 /// A server that requires row-level security doesn't start where its policies can't hold, as on
 /// the tests' superuser, and says how a command that runs as the database's owner starts:
-/// `ORGANIZATION_REQUIRE_RLS=false`, with which `migrate` runs. A role the policies apply to starts.
-/// On MySQL and SQLite it changes nothing, and requiring it of a provider without row-level
-/// security stops the boot on every database.
+/// `ORGANIZATION_REQUIRE_RLS=false`, with which `migrate` runs, though scoped tables have no
+/// policy yet. A role the policies apply to starts, once every scoped table has one. On MySQL and
+/// SQLite it changes nothing, as there's nothing to check, and requiring it of a provider without
+/// row-level security stops the boot on every database.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_that_requires_row_level_security_doesnt_start_where_it_cant_hold() {
     let required = || OrganizationServiceProvider::new().require_row_level_security();
@@ -282,15 +283,35 @@ async fn a_server_that_requires_row_level_security_doesnt_start_where_it_cant_ho
         "{refused}"
     );
 
-    // Nor where a table keeps its policy but it doesn't apply: row-level security turned off for
-    // the table, or not forced on a table the role owns, which the owner bypasses.
+    // Nor where a scoped table has no policy, as the migrations give only `invoices` and `tasks`
+    // one: it names each table, and starts once every one has it...
     let mut on_migrated = url::Url::parse(&migrated.database.url).unwrap();
     on_migrated
         .set_username("laravel_organization_app")
         .unwrap();
     on_migrated.set_password(Some("password")).unwrap();
     let as_the_app = || common::on_database(required(), on_migrated.as_str());
+    let refused = boot(as_the_app()).await.unwrap_err();
+    assert!(
+        refused.contains(
+            "No row-level security policy protects `environments`, `invoice_lines`, so only"
+        ),
+        "{refused}"
+    );
+    migrated
+        .on(0, async || {
+            db::transaction(async |tx| {
+                laravel_organization::rls::enable(tx, "environments").await?;
+                laravel_organization::rls::enable(tx, "invoice_lines").await
+            })
+            .await
+            .unwrap();
+        })
+        .await;
     boot(as_the_app()).await.unwrap();
+
+    // ...nor where a table keeps its policy but it doesn't apply: row-level security turned off
+    // for the table, or not forced on a table the role owns, which the owner bypasses.
     let alter = async |statements: &[&'static str]| {
         migrated
             .on(0, async || {
@@ -1025,8 +1046,9 @@ async fn a_server_that_could_run_the_database_out_of_connections_says_so_when_it
 }
 
 /// A server that starts with row-level security, in a shared database, says when it can't hold: as
-/// a superuser, whom no policy applies to, as the tests' own user is, and for a table whose policy
-/// is still the one from before 0.4, which shows every row with no organization set. Here beside
+/// a superuser, whom no policy applies to, as the tests' own user is, for a table whose policy is
+/// still the one from before 0.4, which shows every row with no organization set, and for scoped
+/// tables with no policy, as `environments` and `invoice_lines` are here. Here beside
 /// the pools' warning, as no other test of this file logs it: a test logging it at once on another
 /// thread can leave tracing's cached interest in it stale for this thread's subscriber.
 #[tokio::test]
@@ -1081,6 +1103,10 @@ async fn a_server_says_when_row_level_security_cant_hold() {
     );
     assert!(
         lines.contains("The policies of `invoices` are still"),
+        "{lines}"
+    );
+    assert!(
+        lines.contains("No row-level security policy protects `environments`, `invoice_lines`, so"),
         "{lines}"
     );
     assert!(!lines.contains("`tasks`"), "{lines}");

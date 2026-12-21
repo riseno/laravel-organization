@@ -29,7 +29,10 @@
 //! Code that reads or writes every organization's rows, as a scheduled command's read across
 //! organizations or a data migration, runs inside [`bypass`].
 
+use std::cell::Cell;
+
 use laravel::db::{AssertSqlSafe, Driver, Transaction};
+use laravel::http::Response;
 
 use crate::Error;
 use crate::scoping::scope::{Level, ScopedTable};
@@ -206,6 +209,44 @@ pub(crate) async fn within<T>(
     with_settings(Some(organization_id), false, work).await
 }
 
+tokio::task_local! {
+    /// Whether the request's writes stand even if it fails, as [`keep_writes`] asks.
+    static KEPT: Cell<bool>;
+}
+
+/// Runs a request's `work` [`within`] its organization, rolling its writes back when it ends in
+/// an error, as Laravel's `DB::transaction` does for an exception: a handler's or a later
+/// middleware's `Err`, an abort or a panic, which the framework has already rendered as the
+/// response. A response the handler returns commits, whatever its status, as does a request
+/// that [`keep_writes`] marked.
+pub(crate) async fn within_request(
+    organization_id: i64,
+    work: impl Future<Output = Response>,
+) -> laravel::Result<Response> {
+    let mut failed = None;
+    let committed = KEPT
+        .scope(Cell::new(false), async {
+            within(organization_id, async {
+                let response = work.await;
+                if response.error().is_none() || KEPT.with(Cell::get) {
+                    return Ok(response);
+                }
+                failed = Some(response);
+                // Discarded: it only rolls the transaction back...
+                Err(laravel::abort(500))
+            })
+            .await
+        })
+        .await;
+    failed.map_or(committed, Ok)
+}
+
+/// Keeps the request's writes, if it fails, as a counted code lookup needs: with a `database`
+/// cache store, the count is a write in the request's transaction.
+pub(crate) fn keep_writes() {
+    let _ = KEPT.try_with(|kept| kept.set(true));
+}
+
 /// Runs `work` in a transaction with the organization and the bypass set as given, then puts back
 /// what an outer transaction had.
 async fn with_settings<T>(
@@ -253,8 +294,9 @@ async fn set(tx: &mut Transaction<'_>, organization: &str, bypass: &str) -> lara
 }
 
 /// Says, once a server starts with [`row_level_security`](crate::OrganizationServiceProvider::row_level_security)
-/// on PostgreSQL, what keeps the policies from holding: a role they don't apply to, and tables
-/// whose policy is still one from before 0.4, which shows every row with no organization set.
+/// on PostgreSQL, what keeps the policies from holding: a role they don't apply to, tables whose
+/// policy is still one from before 0.4, which shows every row with no organization set, and
+/// scoped tables with no policy.
 /// In a task of its own, so a slow query doesn't hold the boot.
 pub(crate) fn warn_when_it_cant_hold() {
     laravel::task::spawn(async {
@@ -343,6 +385,24 @@ async fn problems() -> laravel::Result<Vec<String>> {
         problems.push(format!(
             "The policies of {} are still the ones from before laravel-organization 0.4, which show every row when no organization is set, where 0.4's refuse the query: run `rls::enable` for each table again, in a new migration.",
             tables.join(", ")
+        ));
+    }
+    // ...and the scoped tables in the database that `enable` never ran for, but `projects`, which
+    // the middleware reads before it sets the organization.
+    let names = inventory::iter::<ScopedTable>
+        .into_iter()
+        .filter(|scoped| scoped.table != <crate::Project as laravel::model::Model>::META.table)
+        .map(|scoped| format!("'{}'", scoped.table.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let unprotected: Option<String> = connection
+        .query(AssertSqlSafe(format!("select string_agg(format('`%s`', name), ', ' order by name) as tables from (select distinct unnest(array[{names}]::text[]) as name) as scoped where to_regclass(quote_ident(name)) is not null and not exists (select 1 from pg_policy where polrelid = to_regclass(quote_ident(name)) and polname = 'laravel_organization')")))
+        .select()
+        .await?[0]
+        .try_get("tables")?;
+    if let Some(tables) = unprotected {
+        problems.push(format!(
+            "No row-level security policy protects {tables}, so only the guard keeps each organization to its own rows there: run `rls::enable` for each table, in a new migration."
         ));
     }
     Ok(problems)

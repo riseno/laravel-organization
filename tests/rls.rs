@@ -9,6 +9,7 @@ use common::{Invoice, InvoiceLine, Task, User, organization, user};
 use laravel::db;
 use laravel::model::create;
 use laravel::queue::{Queueable, job};
+use laravel::rate_limit::Limit;
 use laravel::storage;
 use laravel::testing::prelude::*;
 use laravel_organization::prelude::*;
@@ -92,6 +93,64 @@ async fn a_request_runs_with_its_organization_set(app: Application) {
     .unwrap();
     let left: Option<String> = rows[0].try_get("setting").unwrap();
     assert!(left.as_deref().is_none_or(str::is_empty), "{left:?}");
+}
+
+/// A request that fails rolls back what it wrote, as Laravel's `DB::transaction` does for an
+/// exception, and one that answers commits it, whatever its status, as an attempt counter's
+/// `429`. On MySQL and SQLite there's no request transaction, so both writes stay.
+#[laravel::test(app = with_rls)]
+async fn a_request_that_fails_rolls_its_writes_back(app: Application) {
+    let (taylor, acme, _) = world().await;
+
+    app.post("/rls/failing-write")
+        .header("x-organization", "acme")
+        .acting_as(&taylor)
+        .await
+        .assert_status(422);
+    app.post("/rls/answered-write")
+        .header("x-organization", "acme")
+        .acting_as(&taylor)
+        .await
+        .assert_status(429);
+    let numbers = acme
+        .execute(|| {
+            Invoice::scoped()
+                .order_by(Invoice::id)
+                .pluck(Invoice::number)
+        })
+        .await
+        .unwrap();
+    if postgres() {
+        assert_eq!(numbers, ["A-1", "A-2"]);
+    } else {
+        assert_eq!(numbers, ["A-1", "F-1", "A-2"]);
+    }
+}
+
+/// A code lookup counts in a request that fails, though the `database` cache store writes the
+/// count in the request's transaction: a code that finds nothing is a `404`, and past the
+/// user's limit a `429`.
+#[laravel::test(app = with_rls_and_a_database_cache)]
+async fn a_code_lookup_counts_in_a_request_that_fails(app: Application) {
+    let (taylor, _, _) = world().await;
+    let look_up = || {
+        app.get("/rls/codes/WXYZ-0000")
+            .header("x-organization", "acme")
+            .acting_as(&taylor)
+    };
+    for _ in 0..3 {
+        look_up().await.assert_not_found();
+    }
+    look_up().await.assert_status(429);
+}
+
+fn with_rls_and_a_database_cache() -> Application {
+    let provider = OrganizationServiceProvider::new()
+        .row_level_security()
+        .invitation_code_limits(Limit::per_hour(3), Limit::per_hour(50));
+    common::configure_with(provider)
+        .with_env("CACHE_STORE", "database")
+        .create()
 }
 
 #[laravel::test(app = with_rls)]

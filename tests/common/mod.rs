@@ -7,7 +7,7 @@ use laravel::auth::{Auth, Authenticatable, Authenticate, Authenticated, Remember
 use laravel::config::database::Source;
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
-use laravel::http::Request;
+use laravel::http::{Request, StatusCode};
 use laravel::model::{self, HasMany, create, model, update};
 use laravel::routing::{Params, Router};
 use laravel::testing::prelude::*;
@@ -489,6 +489,9 @@ fn routes(route: &mut Router) {
             route.get("/notes", notes);
             route.get("/rls/setting", rls_setting);
             route.get("/rls/invoices", rls_invoices);
+            route.post("/rls/failing-write", failing_write);
+            route.post("/rls/answered-write", answered_write);
+            route.get("/rls/codes/{code}", show_code);
             route.post("/impersonate/{member}", impersonate);
             route.post("/members/{member}/remove", remove_member);
             #[cfg(feature = "inertia")]
@@ -649,6 +652,18 @@ pub async fn rls_invoices() -> laravel::Result<Json<Vec<String>>> {
     .await;
     laravel::db::query!("reset role").statement().await?;
     Ok(Json(numbers?))
+}
+
+/// Writes an invoice, then fails.
+pub async fn failing_write() -> laravel::Result<String> {
+    create!(Invoice { number: "F-1" }).await?;
+    Err(laravel::abort(422))
+}
+
+/// Writes an invoice, then answers a `429` itself, as an attempt counter does.
+pub async fn answered_write() -> laravel::Result<(StatusCode, &'static str)> {
+    create!(Invoice { number: "A-2" }).await?;
+    Ok((StatusCode::TOO_MANY_REQUESTS, "Too many attempts."))
 }
 
 /// The current organization's notes.

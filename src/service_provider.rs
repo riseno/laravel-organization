@@ -212,7 +212,9 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
     /// attempt of a job with [`InOrganization`](struct@crate::InOrganization), and the work of
     /// [`execute`](crate::Organization::execute) in a transaction that sets the organization for
     /// PostgreSQL's row-level security, which [`rls::enable`](crate::rls::enable) gives a table. A
-    /// job or `execute` that fails rolls back. On MySQL and SQLite it does nothing.
+    /// job or `execute` that fails rolls back, and so does a request that ends in an error, as an
+    /// abort, but not one whose handler returns a response, whatever its status. On MySQL and
+    /// SQLite it does nothing.
     ///
     /// ```no_run
     /// # use laravel::model::model;
@@ -228,8 +230,9 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
     /// organization's rows, the application doesn't boot with it.
     ///
     /// A server that starts with it on PostgreSQL logs a warning when the policies can't hold: its
-    /// database role is a superuser or has `BYPASSRLS`, which no policy applies to, or a table
-    /// still has the policy from before 0.4, which shows every row with no organization set.
+    /// database role is a superuser or has `BYPASSRLS`, which no policy applies to, a table still
+    /// has the policy from before 0.4, which shows every row with no organization set, or a scoped
+    /// table has no policy.
     /// [`require_row_level_security`](Self::require_row_level_security) refuses to start instead.
     #[must_use]
     pub fn row_level_security(mut self) -> Self {
@@ -239,10 +242,11 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
 
     /// [`row_level_security`](Self::row_level_security), on a server that refuses to start on
     /// PostgreSQL when the policies can't hold, where it would warn: its database role is a
-    /// superuser or has `BYPASSRLS`, as a hosting provider's owner role often is, or a table still
-    /// has the policy from before 0.4. So a `DATABASE_URL` left on the owner fails the deploy,
-    /// rather than serve every organization's rows to each one's requests with nothing in the way
-    /// but the guard.
+    /// superuser or has `BYPASSRLS`, as a hosting provider's owner role often is, a table still
+    /// has the policy from before 0.4, or a scoped table has none, as [`rls::enable`](crate::rls::enable)
+    /// never ran for it, and the error names each table. So a `DATABASE_URL` left on the owner, or
+    /// a table left out of the migrations, fails the deploy, rather than serve every
+    /// organization's rows to each one's requests with nothing in the way but the guard.
     ///
     /// ```no_run
     /// # use laravel::model::model;
