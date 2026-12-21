@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.4.2
+
+Released on 2026-12-21, for `laravel-rust` 0.4.0.
+
+No migrations; two behaviours change, see Upgrading.
 
 - `require_row_level_security()`, and `ORGANIZATION_REQUIRE_RLS=true`, also refuse to start on PostgreSQL where a scoped model's table in the database has no row-level security policy, as `rls::enable` never ran for it, naming each table: "No row-level security policy protects `invoice_lines`, ..". `projects`, which the middleware reads before it sets the organization, is left out, as before. `row_level_security()` alone warns of them. MySQL and SQLite still check nothing.
 - With `row_level_security()` on PostgreSQL, a request behind `IdentifyOrganization` that ends in an error rolls back what it wrote, as Laravel's `DB::transaction` does for an exception: a handler's or a later middleware's `Err`, as `abort(..)`, a failed validation or a `?`, which the framework renders as the response, where 0.4.1 committed it. A response the handler returns commits, whatever its status, so a handler that writes and then answers a `4xx` itself keeps its write. A request that looked up a code, with `find_by_code`, commits either way, so the lookup's count stands with a `database` cache store, whose writes are in the request's transaction. MySQL and SQLite run no request transaction, as before.
