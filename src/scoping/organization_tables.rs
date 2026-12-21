@@ -44,7 +44,7 @@ pub(crate) fn guard(query: &QueryInfo, isolation: &dyn Isolation) -> laravel::Re
     if query.connection == ON_DEMAND || current::across_tenants() {
         return Ok(());
     }
-    let sql = scope::normalize(&query.sql);
+    let sql = scope::normalize(&query.sql, query.driver);
     let Some(table) = named(&sql, inventory::iter::<OrganizationTable>) else {
         return Ok(());
     };
@@ -69,7 +69,10 @@ fn named<'a>(
     tables: impl IntoIterator<Item = &'a OrganizationTable>,
 ) -> Option<&'a OrganizationTable> {
     let statement = scope::statement(sql);
-    if !["select", "with", "insert", "replace", "update", "delete"].contains(&statement) {
+    let statements = [
+        "select", "with", "table", "values", "insert", "replace", "update", "delete", "merge",
+    ];
+    if !statements.contains(&statement) {
         return None;
     }
     tables
@@ -204,6 +207,8 @@ fn collision<'a>(
 
 #[cfg(test)]
 mod tests {
+    use laravel::db::Driver;
+
     use super::*;
 
     const MEMBERS: OrganizationTable = OrganizationTable {
@@ -213,7 +218,7 @@ mod tests {
     };
 
     fn named(sql: &str) -> Option<&'static str> {
-        super::named(&scope::normalize(sql), [&MEMBERS]).map(|table| table.table)
+        super::named(&scope::normalize(sql, Driver::Postgres), [&MEMBERS]).map(|table| table.table)
     }
 
     #[test]
@@ -230,6 +235,9 @@ mod tests {
             "with recent as (select * from members) select * from recent",
             "DELETE FROM users USING members WHERE users.id = members.user_id",
             "select users.id from users, members where users.id = 1",
+            "/* the report */ select * from -- every one\n members",
+            "TABLE members",
+            "merge into members using users on members.user_id = users.id when matched then delete",
         ] {
             assert_eq!(named(sql), Some("members"), "{sql}");
         }

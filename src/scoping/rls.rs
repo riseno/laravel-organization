@@ -298,20 +298,31 @@ async fn problems() -> laravel::Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let mut problems = Vec::new();
-    // The writer's role, and a reader's, which reads outside a transaction go to...
-    let role = "select current_user::text as name, rolsuper or rolbypassrls as past from pg_roles where rolname = current_user";
+    // The writer's role, and a reader's, which reads outside a transaction go to, and the tables
+    // whose policy doesn't apply to it, as row-level security is off for them or not forced on
+    // their owner, which `enable` leaves neither...
+    let role = "select current_user::text as name, rolsuper or rolbypassrls as past, (select string_agg(format('`%s`', c.relname), ', ' order by c.relname) from pg_policy p join pg_class c on c.oid = p.polrelid where p.polname = 'laravel_organization' and not (c.relrowsecurity and (c.relforcerowsecurity or not pg_has_role(c.relowner, 'USAGE')))) as inert from pg_roles where rolname = current_user";
     let mut roles = vec![connection.query(role).use_write_connection()];
     if connection.configuration().read.is_some() {
         roles.push(connection.query(role));
     }
     for role in roles {
-        if let Some(role) = role.select().await?.first()
-            && role.try_get::<bool>("past")?
-        {
-            let name: String = role.try_get("name")?;
-            let problem = format!(
+        let Some(role) = role.select().await?.into_iter().next() else {
+            continue;
+        };
+        let name: String = role.try_get("name")?;
+        let mut found = Vec::new();
+        if role.try_get::<bool>("past")? {
+            found.push(format!(
                 "Row-level security doesn't apply to the database role `{name}`, a superuser or a role with BYPASSRLS, so it sees every organization's rows: connect the application as a role that's neither, and keep `{name}` for migrations and backups."
-            );
+            ));
+        }
+        if let Some(tables) = role.try_get::<Option<String>>("inert")? {
+            found.push(format!(
+                "The policies of {tables} don't apply to the database role `{name}`, as row-level security is off for the table or not forced on its owner: run `rls::enable` for each table again, in a new migration."
+            ));
+        }
+        for problem in found {
             if !problems.contains(&problem) {
                 problems.push(problem);
             }

@@ -39,14 +39,19 @@ The provider registers a `before_executing` callback on every connection, and
   delete whichever row they conflict with, are refused outside `without_organization_scope`, and
   so is a `MERGE` that names one.
 - **Each driver's SQL, and SQL written by hand**, read alike: the guard ignores case, the table's
-  name's too, quoting and spacing. On MySQL, which has no `returning`, `create!` reads the new row back by its key, which
+  name's too, quoting, spacing, as in `select*from invoices` or `(..)union(..)`, and comments, read
+  as the database reads them, so neither a comment before a table's name, as `from /* all */
+  invoices`, nor a condition commented out, as `-- where organization_id = ?`, gets an unscoped
+  read through, while a `--` inside a string is part of it. MySQL's `/*! .. */` is read as the SQL
+  it runs. On MySQL, which has no `returning`, `create!` reads the new row back by its key, which
   the guard allows only as the statement right after the insert succeeded, from the same call.
 - **Where a statement names a table**: after `from`, `join`, `update`, `into`, `using` or `table`,
   with its schema or not, in parentheses or not, and in a list of tables after a comma, as `from
   users, invoices` or MySQL's `update users, invoices`, but not as a column, as
   `suggestions.invoices`, `set invoices = ?` or a select's `invoices`, nor as an alias: a column
   named after a scoped table doesn't make a query of the table. What an `insert_using` reads, its
-  `select`, needs the scope as any select does.
+  `select` or `table`, needs the scope as any select does, and so does each query of a union,
+  `intersect` or `except`.
 
 ## Each organization's tables
 
@@ -107,9 +112,9 @@ organization table that runs off the current organization's database.
 - Raw `db::query!` and `db::table` reads, updates and deletes of a scoped table must compare its
   tenant column too, unqualified or qualified with the table's name. A column qualified with an
   alias, as `i.organization_id`, isn't recognized, and the query fails closed.
-- The guard reads `select`, `with`, `table`, `insert`, `replace`, `update`, `delete` and `merge`
-  statements. Others, as `explain analyze delete from invoices`, `copy`, `call` or a `do` block,
-  pass unread: keep them to migrations, or inside `without_organization_scope` on purpose.
+- The guard reads `select`, `with`, `table`, `values`, `insert`, `replace`, `update`, `delete` and
+  `merge` statements. Others, as `explain analyze delete from invoices`, `copy`, `call` or a `do`
+  block, pass unread: keep them to migrations, or inside `without_organization_scope` on purpose.
 - A write inside a `WITH`, as `with recent as (..) update invoices set ..`, is read as the select
   its first word says: its condition, its `set` too, needs the tenant column, but a `set` that
   moves rows to another organization isn't refused there, as it is in a plain `update`. Keep such
@@ -155,9 +160,10 @@ that puts the outer organization back when it ends.
   superusers and roles with `BYPASSRLS` still see every row, so the application's role is neither.
   A server that starts with `row_level_security()` logs a warning when its role is one, and when a
   table's policy is still the one from before 0.4, which lets every row through with no
-  organization set. With `require_row_level_security()`, or `ORGANIZATION_REQUIRE_RLS=true`, it
-  doesn't start instead, nor when it can't run the check, and `ORGANIZATION_REQUIRE_RLS=false` lets
-  a command that runs as the owner, as `migrate`, start.
+  organization set, or a table's policy doesn't apply to its role, as row-level security is off for
+  the table or not forced on a table the role owns. With `require_row_level_security()`, or
+  `ORGANIZATION_REQUIRE_RLS=true`, it doesn't start instead, nor when it can't run the check, and
+  `ORGANIZATION_REQUIRE_RLS=false` lets a command that runs as the owner, as `migrate`, start.
 - The two settings are ordinary ones, which any SQL on the connection may change: the policy keeps
   the application's own queries to their organization, but SQL an attacker injects can turn
   `laravel_organization.bypass` on as well as it can name another organization.

@@ -235,7 +235,7 @@ pub(crate) fn guard(query: &QueryInfo) -> laravel::Result<()> {
         &query.sql,
         grant.as_ref(),
         query.location,
-        returns_rows(query.driver),
+        query.driver,
         inventory::iter::<ScopedTable>.into_iter(),
     )?)
 }
@@ -246,7 +246,7 @@ pub(crate) fn inserted(query: &QueryInfo) {
     if returns_rows(query.driver) {
         return;
     }
-    let sql = normalize(&query.sql);
+    let sql = normalize(&query.sql, query.driver);
     if let Some(table) = inserted_into(&sql, inventory::iter::<ScopedTable>) {
         let at = query.location.to_string();
         current::grant(&Grant::ReadBack(table.table.to_owned(), at));
@@ -263,36 +263,66 @@ fn check<'a>(
     sql: &str,
     grant: Option<&Grant>,
     at: &Location<'_>,
+    driver: Driver,
+    tables: impl Iterator<Item = &'a ScopedTable> + Clone,
+) -> Result<(), Error> {
+    let sql = normalize(sql, driver);
+    check_normalized(&sql, grant, at, returns_rows(driver), tables)
+}
+
+fn check_normalized<'a>(
+    sql: &str,
+    grant: Option<&Grant>,
+    at: &Location<'_>,
     returning: bool,
     tables: impl Iterator<Item = &'a ScopedTable> + Clone,
 ) -> Result<(), Error> {
-    let sql = normalize(sql);
-    let statement = statement(&sql);
+    let statement = statement(sql);
     match statement {
         "insert" | "replace" => {
-            check_insert(&sql, grant, returning, tables.clone())?;
-            // ...and what an `insert_using` reads, as a select of its own...
-            match occurrences(&sql, "select").next() {
-                Some((before, _)) => check(&sql[before.len()..], None, at, returning, tables),
-                None => Ok(()),
+            check_insert(sql, grant, returning, tables.clone())?;
+            // ...and what an `insert_using` reads, its select or `table`, as a query of its own...
+            for read in ["select", "table"] {
+                if let Some((before, _)) = occurrences(sql, read).next() {
+                    let read = &sql[before.len()..];
+                    check_normalized(read, None, at, returning, tables.clone())?;
+                }
             }
+            Ok(())
         }
         "update" | "delete" => {
             // A write's tenant column counts only in its condition, not in what it sets...
-            let (changes, condition) = sql.split_once(" where ").unwrap_or((&sql, ""));
-            check_tables(&sql, changes, condition, grant, statement, at, tables)
+            let (changes, condition) = sql.split_once(" where ").unwrap_or((sql, ""));
+            check_tables(sql, changes, condition, grant, statement, at, tables)
         }
-        // A union returns each of its queries' rows, so each one needs the scope...
-        "select" | "with" | "table" => sql.split(" union ").try_for_each(|query| {
+        // A union, `intersect` or `except` reads each of its queries' rows, so each one needs the
+        // scope...
+        "select" | "with" | "table" | "values" => queries(sql).into_iter().try_for_each(|query| {
             check_tables(query, "", query, grant, statement, at, tables.clone())
         }),
         // A merge inserts, updates or deletes whichever rows it matches, as an upsert does...
         "merge" => tables
             .into_iter()
-            .find(|table| names_table(&sql, table.table))
+            .find(|table| names_table(sql, table.table))
             .map_or(Ok(()), |table| Err(unscoped(table))),
         _ => Ok(()),
     }
+}
+
+/// The queries of `sql`, normalized, that a union, `intersect` or `except` puts together, however
+/// it's spaced, as `(..)union(..)`.
+fn queries(sql: &str) -> Vec<&str> {
+    let mut starts: Vec<usize> = ["union", "intersect", "except"]
+        .into_iter()
+        .flat_map(|word| occurrences(sql, word).map(|(before, _)| before.len()))
+        .collect();
+    starts.sort_unstable();
+    starts.push(sql.len());
+    let mut start = 0;
+    starts
+        .into_iter()
+        .map(|end| &sql[std::mem::replace(&mut start, end)..end])
+        .collect()
 }
 
 /// Fails `sql`, a statement or one query of a union, if it reads or changes a scoped table
@@ -332,23 +362,185 @@ fn check_tables<'a>(
     Ok(())
 }
 
-/// The SQL in lower case, without quotes around names and with single spaces, so the SQL that
-/// each driver gets and SQL written by hand read the same.
-pub(super) fn normalize(sql: &str) -> String {
-    sql.replace(['"', '`'], "")
+/// The SQL in lower case, without comments, without quotes around names and with single spaces,
+/// so the SQL that each driver gets and SQL written by hand read the same.
+pub(super) fn normalize(sql: &str, driver: Driver) -> String {
+    uncommented(sql, driver)
+        .replace(['"', '`'], "")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase()
 }
 
+/// `sql` with each comment a space, read as `driver` reads it, so a comment neither hides a table
+/// nor scopes a query with a condition it holds: `--` to the line's end, on MySQL only before a
+/// space, MySQL's `#` too, and `/* */`, nested on PostgreSQL, but for MySQL's `/*! */` and
+/// MariaDB's `/*M! */`, whose contents run. Quotes are read as the driver does, so a comment's
+/// start inside them is kept, and a quoted name is spaced from a word it touches, as in
+/// `from"invoices"` or SQLite's `from[invoices]`.
+fn uncommented(sql: &str, driver: Driver) -> String {
+    let (mysql, postgres) = (
+        matches!(driver, Driver::MySql | Driver::MariaDb),
+        driver == Driver::Postgres,
+    );
+    let bytes = sql.as_bytes();
+    let byte = |at: usize| bytes.get(at).copied();
+    let word_at = |at: usize| byte(at).is_some_and(|byte| is_name(byte.into()));
+    let line_end = |at: usize| sql[at..].find('\n').map_or(sql.len(), |end| at + end);
+    // Past the version a `/*!` may give, as `/*!80000`...
+    let version_end = |at: usize| at + sql[at..].bytes().take_while(u8::is_ascii_digit).count();
+    let mut uncommented = String::with_capacity(sql.len());
+    let (mut at, mut kept) = (0, 0);
+    // Inside MySQL's `/*! */`, which its `*/` ends...
+    let mut running = false;
+    while let Some(next) = byte(at) {
+        let comment = match (next, byte(at + 1)) {
+            (b'-', Some(b'-'))
+                if !mysql
+                    || byte(at + 2).is_none_or(|byte| {
+                        byte.is_ascii_whitespace() || byte.is_ascii_control()
+                    }) =>
+            {
+                Some(line_end(at))
+            }
+            (b'#', _) if mysql => Some(line_end(at)),
+            (b'/', Some(b'*')) if mysql && byte(at + 2) == Some(b'!') => {
+                running = true;
+                Some(version_end(at + 3))
+            }
+            (b'/', Some(b'*')) if driver == Driver::MariaDb && sql[at + 2..].starts_with("M!") => {
+                running = true;
+                Some(version_end(at + 4))
+            }
+            (b'/', Some(b'*')) => Some(block_end(bytes, at, postgres)),
+            (b'*', Some(b'/')) if running => {
+                running = false;
+                Some(at + 2)
+            }
+            _ => None,
+        };
+        if let Some(end) = comment {
+            uncommented.push_str(&sql[kept..at]);
+            uncommented.push(' ');
+            (at, kept) = (end, end);
+            continue;
+        }
+        let end = match next {
+            // PostgreSQL's backslash escapes only in `E'..'`...
+            b'\'' => {
+                let escape = at.checked_sub(1).is_some_and(|prefix| {
+                    bytes[prefix].eq_ignore_ascii_case(&b'e')
+                        && !prefix.checked_sub(1).is_some_and(word_at)
+                });
+                Some(quoted(bytes, at, b'\'', mysql || postgres && escape))
+            }
+            b'"' => Some(quoted(bytes, at, b'"', mysql)),
+            b'`' if !postgres => Some(quoted(bytes, at, b'`', false)),
+            b'[' if driver == Driver::Sqlite => Some(quoted(bytes, at, b']', false)),
+            b'$' if postgres
+                && !at
+                    .checked_sub(1)
+                    .is_some_and(|before| word_at(before) || bytes[before] == b'$') =>
+            {
+                dollar_quoted(sql, at)
+            }
+            _ => None,
+        };
+        let Some(end) = end else {
+            at += 1;
+            continue;
+        };
+        // A name loses its quotes, so it's spaced from a word it touches, and SQLite's brackets
+        // are taken off here...
+        if matches!(next, b'"' | b'`' | b'[') {
+            uncommented.push_str(&sql[kept..at]);
+            if at.checked_sub(1).is_some_and(word_at) {
+                uncommented.push(' ');
+            }
+            let name = &sql[at..end];
+            if next == b'[' {
+                uncommented.push_str(name.trim_start_matches('[').trim_end_matches(']'));
+            } else {
+                uncommented.push_str(name);
+            }
+            if word_at(end) {
+                uncommented.push(' ');
+            }
+            kept = end;
+        }
+        at = end;
+    }
+    uncommented.push_str(&sql[kept..]);
+    uncommented
+}
+
+/// Where the text that `bytes[at]` opens ends, past the `close` that ends it: a doubled `close`
+/// is in it, and with `escapes`, one after a backslash.
+fn quoted(bytes: &[u8], at: usize, close: u8, escapes: bool) -> usize {
+    let mut at = at + 1;
+    while let Some(&byte) = bytes.get(at) {
+        if escapes && byte == b'\\' || byte == close && bytes.get(at + 1) == Some(&close) {
+            at += 2;
+        } else if byte == close {
+            return at + 1;
+        } else {
+            at += 1;
+        }
+    }
+    bytes.len()
+}
+
+/// Where the comment that `/*` at `at` opens ends, past its `*/`, with comments inside it
+/// `nested`, as PostgreSQL's are.
+fn block_end(bytes: &[u8], at: usize, nested: bool) -> usize {
+    let (mut depth, mut at) = (0_usize, at);
+    while at + 1 < bytes.len() {
+        match (bytes[at], bytes[at + 1]) {
+            (b'/', b'*') if nested || depth == 0 => {
+                depth += 1;
+                at += 2;
+            }
+            (b'*', b'/') => {
+                depth -= 1;
+                at += 2;
+                if depth == 0 {
+                    return at;
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// Where PostgreSQL's dollar-quoted text that `$` at `at` opens, as `$$..$$` or `$tag$..$tag$`,
+/// ends, or `None` for a `$` that opens none, as a placeholder's.
+fn dollar_quoted(sql: &str, at: usize) -> Option<usize> {
+    let tag = &sql[at + 1..at + 1 + sql[at + 1..].find('$')?];
+    if tag.starts_with(|character: char| character.is_ascii_digit())
+        || !tag
+            .chars()
+            .all(|character| is_name(character) || !character.is_ascii())
+    {
+        return None;
+    }
+    let delimiter = &sql[at..at + tag.len() + 2];
+    let body = at + delimiter.len();
+    Some(
+        sql[body..]
+            .find(delimiter)
+            .map_or(sql.len(), |end| body + end + delimiter.len()),
+    )
+}
+
 /// What a statement, normalized, does: its first word, as `select` or `update`.
 pub(super) fn statement(sql: &str) -> &str {
     // A union's queries are in parentheses, on every database but SQLite...
-    sql.trim_start_matches('(')
-        .split(' ')
-        .next()
-        .unwrap_or_default()
+    let sql = sql.trim_start_matches(['(', ' ']);
+    &sql[..sql
+        .find(|character| !is_name(character))
+        .unwrap_or(sql.len())]
 }
 
 /// Whether `grant` lets `statement`, by key alone, through for `table`, from `at`.
@@ -513,8 +705,12 @@ fn in_table_list(before: &str) -> bool {
             "from" | "join" | "straight_join" | "on" | "using" | "update" | "delete" => {
                 return true;
             }
-            "select" | "where" | "set" | "by" | "having" | "returning" | "values" | "limit"
-            | "window" | "with" => return false,
+            // ...but PostgreSQL's `with ordinality` and MySQL's `use index for order by (..)`...
+            "with" if words.get(at + 1) != Some(&"ordinality") => return false,
+            "by" if at < 2 || words[at - 2] != "for" => return false,
+            "select" | "where" | "set" | "having" | "returning" | "values" | "limit" | "window" => {
+                return false;
+            }
             _ => {}
         }
     }
@@ -638,7 +834,21 @@ mod tests {
     };
 
     fn check(sql: &str) -> Result<(), Error> {
-        super::check(sql, None, Location::caller(), true, [&INVOICES].into_iter())
+        check_on(Driver::Postgres, sql)
+    }
+
+    fn check_on(driver: Driver, sql: &str) -> Result<(), Error> {
+        super::check(
+            sql,
+            None,
+            Location::caller(),
+            driver,
+            [&INVOICES].into_iter(),
+        )
+    }
+
+    fn normalize(sql: &str) -> String {
+        super::normalize(sql, Driver::Postgres)
     }
 
     #[test]
@@ -647,8 +857,15 @@ mod tests {
         let delete = "delete from `invoices` where `invoices`.`id` = ?";
         let find = "select * from `invoices` where `invoices`.`id` = ? limit 1";
         let here = Location::caller();
-        let granted =
-            |sql, grant| super::check(sql, Some(&grant), here, false, [&INVOICES].into_iter());
+        let granted = |sql, grant| {
+            super::check(
+                sql,
+                Some(&grant),
+                here,
+                Driver::MySql,
+                [&INVOICES].into_iter(),
+            )
+        };
 
         assert_eq!(granted(update, Grant::Update("invoices".into())), Ok(()));
         assert_eq!(granted(delete, Grant::Delete("invoices".into())), Ok(()));
@@ -671,7 +888,7 @@ mod tests {
             find,
             Some(&read_back()),
             Location::caller(),
-            false,
+            Driver::MySql,
             [&INVOICES].into_iter(),
         );
         assert!(elsewhere.is_err());
@@ -973,5 +1190,86 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn a_comment_hides_neither_a_table_nor_a_missing_scope() {
+        for sql in [
+            "select * from /* every organization's */ invoices",
+            "select *\nfrom\n  -- every organization's\n  invoices",
+            "/* the report */ select * from invoices",
+            "-- the report\nselect * from invoices",
+            "select * from invoices\n-- where organization_id = $1",
+            "select * from invoices where id = 1 /* and organization_id = 1 */",
+            "select * from invoices where id = 1 /* /* nested */ and organization_id = 1 */",
+        ] {
+            assert!(
+                matches!(check(sql), Err(Error::UnscopedQuery { .. })),
+                "{sql}"
+            );
+        }
+        // ...nor is one's start inside quotes a comment...
+        for sql in [
+            "select * from invoices where note = '-- kept' and organization_id = $1",
+            "select * from invoices where note = 'it''s /* kept' and organization_id = $1",
+            r#"select "a--b", "c/*" from invoices where organization_id = $1"#,
+            "select * from invoices where note = $$ -- kept $$ and organization_id = $1",
+            "select * from invoices where note = $tag$ /* kept $tag$ and organization_id = $1",
+            r"select * from invoices where note = E'it\'s -- kept' and organization_id = $1",
+        ] {
+            assert_eq!(check(sql), Ok(()), "{sql}");
+        }
+    }
+
+    #[test]
+    fn each_database_reads_its_own_comments_and_quotes() {
+        // MySQL's `--` needs a space after it, and its `#` is one, where PostgreSQL's is an
+        // operator...
+        let unioned = "select * from suggestions where x = 1--1 union select * from invoices";
+        assert!(check_on(Driver::MySql, unioned).is_err());
+        assert_eq!(check_on(Driver::Postgres, unioned), Ok(()));
+        let hashed = "select * from suggestions where x = 1 # 2 union select * from invoices";
+        assert!(check_on(Driver::Postgres, hashed).is_err());
+        assert_eq!(check_on(Driver::MySql, hashed), Ok(()));
+        let commented = "select * from invoices # where organization_id = 1";
+        assert!(check_on(Driver::MySql, commented).is_err());
+        // ...MySQL runs what `/*! */` holds, and MariaDB what `/*M! */` does too...
+        for driver in [Driver::MySql, Driver::MariaDb] {
+            assert!(check_on(driver, "select * from /*!80000 invoices */").is_err());
+            let scoped = "select * from invoices /*! where organization_id = 1 */";
+            assert_eq!(check_on(driver, scoped), Ok(()));
+        }
+        assert!(check_on(Driver::MariaDb, "select * from /*M!100100 invoices */").is_err());
+        // ...a backslash escapes a quote in MySQL's strings, but not in SQLite's...
+        let escaped =
+            r"select * from invoices where note = 'it\'s -- kept' and organization_id = ?";
+        assert_eq!(check_on(Driver::MySql, escaped), Ok(()));
+        let windows = r"select * from invoices where note = 'C:\' -- and organization_id = ?";
+        assert!(check_on(Driver::Sqlite, windows).is_err());
+        // ...and SQLite quotes a name in brackets too.
+        assert!(check_on(Driver::Sqlite, "select * from[invoices]").is_err());
+        let bracketed = "select [a--b] from invoices where organization_id = ?";
+        assert_eq!(check_on(Driver::Sqlite, bracketed), Ok(()));
+    }
+
+    #[test]
+    fn spacing_hides_no_table_and_no_query() {
+        for sql in [
+            "select*from invoices",
+            r#"select * from"invoices""#,
+            "(select * from invoices where organization_id = 1)union(select * from invoices)",
+            "select * from invoices where organization_id = 1 except select * from invoices",
+            "select * from suggestions intersect select * from invoices",
+            "values ((select count(*) from invoices))",
+            "insert into archive table invoices",
+            r#"insert into archive ("select", id) select 1, id from invoices"#,
+            "select * from unnest(array[1]) with ordinality as u, invoices",
+            "select * from suggestions use index for order by (primary), invoices",
+        ] {
+            assert!(
+                matches!(check(sql), Err(Error::UnscopedQuery { .. })),
+                "{sql}"
+            );
+        }
     }
 }

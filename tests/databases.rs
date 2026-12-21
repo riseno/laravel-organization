@@ -281,6 +281,44 @@ async fn a_server_that_requires_row_level_security_doesnt_start_where_it_cant_ho
         refused.contains("the database role `postgres`"),
         "{refused}"
     );
+
+    // Nor where a table keeps its policy but it doesn't apply: row-level security turned off for
+    // the table, or not forced on a table the role owns, which the owner bypasses.
+    let mut on_migrated = url::Url::parse(&migrated.database.url).unwrap();
+    on_migrated
+        .set_username("laravel_organization_app")
+        .unwrap();
+    on_migrated.set_password(Some("password")).unwrap();
+    let as_the_app = || common::on_database(required(), on_migrated.as_str());
+    boot(as_the_app()).await.unwrap();
+    let alter = async |statements: &[&'static str]| {
+        migrated
+            .on(0, async || {
+                for statement in statements {
+                    let connection = db::default_connection().unwrap();
+                    connection.query(*statement).statement().await.unwrap();
+                }
+            })
+            .await;
+    };
+    alter(&["alter table invoices disable row level security"]).await;
+    let refused = boot(as_the_app()).await.unwrap_err();
+    assert!(
+        refused.contains("The policies of `invoices` don't apply"),
+        "{refused}"
+    );
+    alter(&[
+        "alter table invoices enable row level security",
+        "alter table invoices no force row level security",
+    ])
+    .await;
+    boot(as_the_app()).await.unwrap();
+    alter(&["alter table invoices owner to laravel_organization_app"]).await;
+    let refused = boot(as_the_app()).await.unwrap_err();
+    assert!(
+        refused.contains("The policies of `invoices` don't apply"),
+        "{refused}"
+    );
 }
 
 #[tokio::test]

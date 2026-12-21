@@ -218,7 +218,7 @@ pub fn on_database(provider: OrganizationServiceProvider<User>, url: &str) -> Ap
 pub struct Servers {
     pub apps: Vec<Application>,
     /// Dropped after the apps, with their organizations' databases.
-    database: Database,
+    pub database: Database,
 }
 
 /// `n` servers on a new, migrated database.

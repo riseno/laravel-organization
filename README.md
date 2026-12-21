@@ -557,7 +557,7 @@ for organization in Organization::query().filter(Organization::id.is_in(due)).ge
 ```
 
 - `rls::disable` turns it off again. Both do nothing on MySQL and SQLite, so one migration serves every database, where `rls::bypass` is `without_organization_scope`.
-- Superusers and `BYPASSRLS` roles still see every row, so the application's role is neither; a role that migrates or backs up the database may be. A server that starts with `row_level_security()` logs a warning when its role is one, and when a table still has the policy from before 0.4. The Docker image's `postgres` is a superuser, so the application connects as a role of its own that owns the database, with `CREATEDB` for the copies `refresh_database` makes in tests:
+- Superusers and `BYPASSRLS` roles still see every row, so the application's role is neither; a role that migrates or backs up the database may be. A server that starts with `row_level_security()` logs a warning when its role is one, when a table still has the policy from before 0.4, and when a table's policy doesn't apply to it, as row-level security was turned off for the table, or not forced on one the role owns. The Docker image's `postgres` is a superuser, so the application connects as a role of its own that owns the database, with `CREATEDB` for the copies `refresh_database` makes in tests:
 
 ```sql
 CREATE ROLE app LOGIN PASSWORD 'secret' CREATEDB;   -- NOSUPERUSER NOBYPASSRLS, the defaults
@@ -938,7 +938,7 @@ laravel_organization::storage()?.disk("s3").encrypted().put("photos/7.jpg", phot
 - Each file has a key of its own, from the organization's and a random salt, and is AES-256-GCM in chunks of 64 KiB, so it grows by 39 bytes and 16 for each 64 KiB: a 20 MB PDF by 5 KB. `put` and `get` hold the whole file in memory, as `storage().put` does; the format has no limit of its own.
 - A file decrypts only as it was written, at its path, for its organization: one changed by a byte, cut short, or copied to another path or another organization's directory fails, saying so. To move one, `get` it and `put` it again. A file `put` didn't encrypt fails too: read it with `storage().get`.
 - The organization's key isn't rotated: rotating `APP_KEY` with the old one in `APP_PREVIOUS_KEYS` changes only what the key is kept under, so the files decrypt as before, and without it they fail as `encrypter()` does. A purge deletes the key with the files on the default disk, so a copy of one elsewhere can't be read again, but from a database backup that still holds the key.
-- `export().with_files()` puts them in the zip decrypted, so its owner can read them, and fails on one that doesn't decrypt.
+- `export().with_files()` puts them in the zip decrypted, so its owner can read them, and fails on one that doesn't decrypt. The zip stays among the organization's files, in the clear, until a purge: delete it once it's downloaded.
 
 **Broadcasting.** Channels are under `organizations.{slug}`. `channel.organizations()` in `routes/channels.rs` lets the organization's members, and only them, subscribe to `organizations.{slug}` and `organizations.{slug}.{name}`; a trashed or suspended organization's channels refuse everyone:
 

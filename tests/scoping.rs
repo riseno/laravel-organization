@@ -704,6 +704,54 @@ async fn a_column_named_after_a_scoped_table_isnt_a_read_of_it() {
     }
 }
 
+/// A comment neither hides a read of a scoped table nor scopes it with a condition it holds, on
+/// every database, and a comment's start inside a string is part of the string.
+#[laravel::test(app = common::create)]
+async fn a_comment_hides_no_read_of_a_scoped_table() {
+    let World { acme, .. } = world().await;
+    let id = acme.id.to_string();
+    let read = |sql: String| {
+        acme.execute(move || async move {
+            let connection = db::default_connection()?;
+            Ok(connection
+                .query(db::AssertSqlSafe(sql))
+                .select()
+                .await
+                .map(|rows| rows.len()))
+        })
+    };
+
+    for sql in [
+        "SELECT * FROM /* every organization's */ invoices",
+        "SELECT *\nFROM\n  -- every organization's\n  invoices",
+        "/* the report */ SELECT * FROM invoices",
+        "SELECT * FROM invoices\n-- WHERE organization_id = {}\n",
+        "SELECT * FROM invoices WHERE paid = paid /* AND organization_id = {} */",
+        "SELECT*FROM invoices",
+    ] {
+        let sql = sql.replace("{}", &id);
+        let refused = read(sql.clone()).await.unwrap().expect_err(&sql);
+        assert!(
+            matches!(
+                error(&refused),
+                Error::UnscopedQuery {
+                    model: "Invoice",
+                    ..
+                }
+            ),
+            "{sql}: {refused}"
+        );
+    }
+    let quoted = format!(
+        "SELECT * FROM invoices WHERE number <> '-- /* kept' AND organization_id = {id} -- scoped"
+    );
+    let scoped = format!("SELECT * FROM invoices WHERE organization_id = {id}");
+    assert_eq!(
+        read(quoted).await.unwrap().unwrap(),
+        read(scoped).await.unwrap().unwrap()
+    );
+}
+
 /// Outside any organization, as a command without `execute` runs, an organization's table on the
 /// central database fails closed, though the central database has a table of that name: here the
 /// scoped `invoices`, which the central database of these tests has too.
