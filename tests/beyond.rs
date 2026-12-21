@@ -6,6 +6,7 @@ mod common;
 use common::{error, organization, user};
 use laravel::broadcast;
 use laravel::context;
+use laravel::crypt::{Cipher, Encrypter};
 use laravel::db::{self, col};
 use laravel::event::Event;
 use laravel::model::create;
@@ -28,6 +29,7 @@ async fn stored_key(organization: &Organization) -> Option<String> {
 /// `APP_KEY`, and a purge deletes it.
 #[laravel::test(app = common::create)]
 async fn each_organization_encrypts_with_its_own_key_until_its_purge() {
+    storage::fake("local").unwrap();
     let taylor = user("Taylor").await;
     let acme = organization("Acme", &taylor).await;
     let globex = organization("Globex", &taylor).await;
@@ -67,7 +69,13 @@ async fn each_organization_encrypts_with_its_own_key_until_its_purge() {
     assert_eq!(stored_key(&acme).await, None);
     assert!(stored_key(&globex).await.is_some());
     // ...and a copy of the purged organization gets no new key, which its row's gone to hold.
-    assert!(acme.encrypter().await.is_err());
+    let purged = acme.encrypter().await.unwrap_err();
+    assert!(
+        purged
+            .to_string()
+            .contains("was purged, and its key with it"),
+        "{purged}"
+    );
     assert_eq!(stored_key(&acme).await, None);
 }
 
@@ -82,27 +90,32 @@ fn after_a_key_rotation() -> Application {
 
 /// A key kept under an `APP_KEY` from before a rotation still decrypts, with that key in
 /// `APP_PREVIOUS_KEYS`.
-#[laravel::test(app = after_a_key_rotation)]
-async fn a_key_kept_under_a_previous_app_key_still_decrypts() {
-    use laravel::crypt::{Cipher, Encrypter};
-
-    let acme = organization("Acme", &user("Taylor").await).await;
+/// Gives the organization a new key, kept as one made before a rotation is: encrypted with
+/// [`PREVIOUS_KEY`].
+async fn keep_a_key_under_the_previous_app_key(organization: &Organization) -> String {
     let key = Encrypter::generate_key(Cipher::Aes256Gcm);
     let previous = Encrypter::new(PREVIOUS_KEY, Cipher::Aes256Cbc).unwrap();
     let keys = || db::table("organization_keys");
     keys()
-        .filter(col("organization_id").eq(acme.id))
+        .filter(col("organization_id").eq(organization.id))
         .delete()
         .await
         .unwrap();
     keys()
         .insert(db::values! {
-            organization_id: acme.id,
+            organization_id: organization.id,
             key: previous.encrypt_string(&key).unwrap(),
             created_at: laravel::now(),
         })
         .await
         .unwrap();
+    key
+}
+
+#[laravel::test(app = after_a_key_rotation)]
+async fn a_key_kept_under_a_previous_app_key_still_decrypts() {
+    let acme = organization("Acme", &user("Taylor").await).await;
+    let key = keep_a_key_under_the_previous_app_key(&acme).await;
 
     let letter = Encrypter::new(&key, Cipher::Aes256Gcm)
         .unwrap()
@@ -110,6 +123,36 @@ async fn a_key_kept_under_a_previous_app_key_still_decrypts() {
         .unwrap();
     let encrypter = acme.encrypter().await.unwrap();
     assert_eq!(encrypter.decrypt_string(&letter).unwrap(), "Dear parents");
+}
+
+/// A key kept under an `APP_KEY` the application no longer has, as after a rotation that left it
+/// out of `APP_PREVIOUS_KEYS`, fails naming the variable.
+#[laravel::test(app = common::create)]
+async fn a_key_under_an_app_key_since_rotated_away_says_where_it_goes() {
+    let acme = organization("Acme", &user("Taylor").await).await;
+    keep_a_key_under_the_previous_app_key(&acme).await;
+
+    let failed = acme.encrypter().await.unwrap_err();
+
+    assert!(failed.to_string().contains("APP_PREVIOUS_KEYS"), "{failed}");
+}
+
+/// `encrypter()` is the current organization's, as `storage()` is.
+#[laravel::test(app = common::create)]
+async fn the_current_organization_encrypts_with_its_own_key() {
+    let acme = organization("Acme", &user("Taylor").await).await;
+
+    let outside = laravel_organization::encrypter().await.unwrap_err();
+    assert_eq!(error(&outside), Error::NoCurrentOrganization);
+    let sealed = acme
+        .execute(|| async {
+            let encrypter = laravel_organization::encrypter().await?;
+            Ok(encrypter.encrypt_string("Dear parents")?)
+        })
+        .await
+        .unwrap();
+    let opened = acme.encrypter().await.unwrap().decrypt_string(&sealed);
+    assert_eq!(opened.ok().as_deref(), Some("Dear parents"));
 }
 
 /// The first `encrypter()` stores the organization's key for good, even inside a transaction that

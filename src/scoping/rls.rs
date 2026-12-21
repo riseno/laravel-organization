@@ -1,6 +1,6 @@
 //! PostgreSQL row-level security, an opt-in second line of defense behind the guard: the database
-//! itself returns a table's rows to the organization a request, job or `execute` sets, and none
-//! when none is set.
+//! itself returns a table's rows to the organization a request, job or `execute` sets, and refuses
+//! a query when none is set.
 //!
 //! Turn it on for a scoped model's table in a migration, and for requests in `src/app.rs`:
 //!
@@ -40,12 +40,18 @@ pub(crate) const SETTING: &str = "laravel_organization.organization_id";
 /// The setting that [`bypass`] turns on.
 const BYPASS: &str = "laravel_organization.bypass";
 
+/// The function the policies call for the organization a statement may reach, which fails the
+/// statement when none is set, outside [`bypass`]: a policy alone would show such a statement no
+/// row, which reads as an organization without any.
+const ORGANIZATION: &str = "laravel_organization_id";
+
 /// Enables and forces row-level security on a scoped model's table, with a policy that keeps the
-/// rows of the organization `laravel_organization.organization_id` names, and no row when it names
-/// none, but inside [`bypass`]. A project model's rows are its organization's projects'. Forcing
-/// it applies the policy to the table's owner too, which is usually the application's role;
-/// superusers and roles with `BYPASSRLS` still see everything. It does nothing on MySQL and
-/// SQLite, so one migration serves every database.
+/// rows of the organization `laravel_organization.organization_id` names, but inside [`bypass`].
+/// A query of the table when it names none fails, saying where to run it, rather than come back
+/// empty. A project model's rows are its organization's projects'. Forcing it applies the policy
+/// to the table's owner too, which is usually the application's role; superusers and roles with
+/// `BYPASSRLS` still see everything. It does nothing on MySQL and SQLite, so one migration serves
+/// every database.
 ///
 /// ```no_run
 /// # async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
@@ -63,7 +69,7 @@ pub async fn enable(tx: &mut Transaction<'_>, table: &str) -> laravel::Result<()
         return Ok(());
     }
     let table = quote(scoped.table);
-    let current = format!("nullif(current_setting('{SETTING}', true), '')::bigint");
+    let current = format!("{ORGANIZATION}('{}')", scoped.table.replace('\'', "''"));
     let rows = match scoped.level {
         Level::Organization => format!("{} = {current}", quote(scoped.column)),
         Level::Project => format!(
@@ -81,6 +87,7 @@ pub async fn enable(tx: &mut Transaction<'_>, table: &str) -> laravel::Result<()
     .await?
     .is_empty();
     let mut statements = vec![
+        organization_function(),
         format!("alter table {table} enable row level security"),
         format!("alter table {table} force row level security"),
     ];
@@ -94,6 +101,25 @@ pub async fn enable(tx: &mut Transaction<'_>, table: &str) -> laravel::Result<()
         tx.query(AssertSqlSafe(statement)).statement().await?;
     }
     Ok(())
+}
+
+/// The function the policies call with their table's name: the organization the setting names,
+/// none inside [`bypass`], and an error that says what to do when neither is set.
+fn organization_function() -> String {
+    let message = "No organization is set for row-level security, which protects `%s`: run this inside `organization.execute(..)`, a request behind `IdentifyOrganization` or a job with `InOrganization`, with `row_level_security()` on the provider, or read and write across organizations inside `rls::bypass(|| ..)`.";
+    format!(
+        "create or replace function {ORGANIZATION}(protected text) returns bigint language plpgsql stable as $$
+begin
+    if current_setting('{BYPASS}', true) = 'on' then
+        return null;
+    end if;
+    if coalesce(current_setting('{SETTING}', true), '') = '' then
+        raise exception using errcode = 'insufficient_privilege', message = format('{message}', protected);
+    end if;
+    return current_setting('{SETTING}', true)::bigint;
+end
+$$"
+    )
 }
 
 /// Turns [`enable`]'s row-level security off again.
@@ -228,7 +254,7 @@ async fn set(tx: &mut Transaction<'_>, organization: &str, bypass: &str) -> lara
 
 /// Says, once a server starts with [`row_level_security`](crate::OrganizationServiceProvider::row_level_security)
 /// on PostgreSQL, what keeps the policies from holding: a role they don't apply to, and tables
-/// whose policy is still the one from before 0.4, which shows every row with no organization set.
+/// whose policy is still one from before 0.4, which shows every row with no organization set.
 /// In a task of its own, so a slow query doesn't hold the boot.
 pub(crate) fn warn_when_it_cant_hold() {
     laravel::task::spawn(async {
@@ -259,7 +285,7 @@ async fn warnings() -> laravel::Result<Vec<String>> {
         ));
     }
     let lenient = connection
-        .query("select c.relname::text as name from pg_policy p join pg_class c on c.oid = p.polrelid where p.polname = 'laravel_organization' and pg_get_expr(p.polqual, p.polrelid) not like '%laravel_organization.bypass%' order by 1")
+        .query("select c.relname::text as name from pg_policy p join pg_class c on c.oid = p.polrelid where p.polname = 'laravel_organization' and pg_get_expr(p.polqual, p.polrelid) not like '%laravel_organization_id(%' order by 1")
         .select()
         .await?;
     if !lenient.is_empty() {
@@ -271,7 +297,7 @@ async fn warnings() -> laravel::Result<Vec<String>> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         warnings.push(format!(
-            "The policies of {} are still the ones from before laravel-organization 0.4, which show every row when no organization is set: run `rls::enable` for each table again, in a new migration.",
+            "The policies of {} are still the ones from before laravel-organization 0.4, which show every row when no organization is set, where 0.4's refuse the query: run `rls::enable` for each table again, in a new migration.",
             tables.join(", ")
         ));
     }

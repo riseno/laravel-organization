@@ -116,10 +116,11 @@ pub use service_provider::OrganizationServiceProvider;
 pub use tenancy::auto_join::AutoJoin;
 pub use tenancy::broadcast::OrganizationChannels;
 pub use tenancy::cache::{OrganizationCache, cache};
+pub use tenancy::encryption::encrypter;
 pub use tenancy::impersonation::{
     Impersonate, Impersonation, ProtectFromImpersonation, impersonation, leave_impersonation,
 };
-pub use tenancy::lifecycle::{Export, ExportArchive, ExportWithFiles};
+pub use tenancy::lifecycle::{Export, ExportFile};
 pub use tenancy::plan::{Plan, PlanProvider, Unlimited};
 pub use tenancy::queue::InOrganization;
 pub use tenancy::settings::{HasSettings, Settings, SettingsMut};

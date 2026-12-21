@@ -15,6 +15,7 @@ use laravel::db::{self, seeder};
 use laravel::feature::{HasFeatures, flag};
 use laravel::model::{create, update, without_events};
 use laravel::queue::{Queueable, job};
+use laravel::storage;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use laravel_organization::prelude::*;
@@ -688,6 +689,7 @@ async fn organization_migrate_has_nothing_to_do_with_a_shared_database(app: Appl
 
 #[laravel::test(app = per_organization)]
 async fn the_purge_drops_the_organizations_database() {
+    storage::fake("local").unwrap();
     let taylor = user("Taylor").await;
     let acme = organization("Acme", &taylor).await;
     acme.execute(|| create!(Note { body: "Gone soon" }))

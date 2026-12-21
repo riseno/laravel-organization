@@ -1,8 +1,9 @@
-//! The `organization:create` and `organization:list` commands.
+//! The `organization:create`, `organization:list` and `organization:keys` commands.
 
 mod common;
 
 use common::{User, organization, user};
+use laravel::db::{self, col};
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel_organization::prelude::*;
@@ -78,4 +79,41 @@ async fn list_shows_each_organization_with_its_owner_and_members(app: Applicatio
         .assert_successful()
         .assert_output_contains("globex")
         .assert_output_contains("trashed");
+}
+
+/// The organization's key as the database keeps it.
+async fn stored_key(organization: &Organization) -> Option<String> {
+    db::table("organization_keys")
+        .filter(col("organization_id").eq(organization.id))
+        .value("key")
+        .await
+        .unwrap()
+}
+
+/// `organization:keys` gives each organization without a key, as one from before 0.4, its own,
+/// and leaves the others' as they are.
+#[laravel::test(app = common::create)]
+async fn keys_gives_each_organization_from_before_its_key(app: Application) {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let mut globex = organization("Globex", &taylor).await;
+    globex.trash().await.unwrap();
+    let kept = stored_key(&acme).await;
+    db::table("organization_keys")
+        .filter(col("organization_id").eq(globex.id))
+        .delete()
+        .await
+        .unwrap();
+
+    app.command("organization:keys")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Made 1 key.");
+
+    assert!(stored_key(&globex).await.is_some());
+    assert_eq!(stored_key(&acme).await, kept);
+    app.command("organization:keys")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Every organization has its key.");
 }

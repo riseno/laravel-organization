@@ -153,6 +153,7 @@ async fn rows_of(organization: &Organization) -> [u64; 4] {
 
 #[laravel::test(app = common::create)]
 async fn a_trashed_organization_is_purged_after_its_grace_period(app: Application) {
+    storage::fake("local").unwrap();
     let events = event::fake().only::<OrganizationPurged>();
     let World {
         mut acme, globex, ..
@@ -190,6 +191,7 @@ async fn restoring_before_the_grace_period_ends_keeps_everything(app: Applicatio
 
 #[laravel::test(app = common::create)]
 async fn purge_deletes_rows_whose_foreign_keys_dont_cascade() {
+    storage::fake("local").unwrap();
     let World { acme, globex, .. } = world().await;
     let held = without_organization_scope(laravel::db::transaction(async |_| {
         Invoice::query()
@@ -217,6 +219,7 @@ fn organizations_only() -> Application {
 
 #[laravel::test(app = organizations_only)]
 async fn purge_without_projects_skips_their_tables() {
+    storage::fake("local").unwrap();
     let taylor = user("Taylor").await;
     let acme = organization("Acme", &taylor).await;
     acme.execute(|| create!(Invoice { number: "1001" }))
@@ -316,24 +319,34 @@ async fn an_export_may_be_written_to_a_disk() {
     let events = event::fake().only::<OrganizationExported>();
     let World { acme, .. } = world().await;
 
-    acme.export().store("backups/acme.json").await.unwrap();
-    acme.export().disk("local").await.unwrap();
+    let backup = acme.export().store("backups/acme.json").await.unwrap();
+    let file = acme.export().disk("local").await.unwrap();
 
+    assert_eq!(
+        (backup.disk.as_deref(), backup.path.as_str()),
+        (None, "backups/acme.json")
+    );
     let written: serde_json::Value =
-        serde_json::from_slice(&local.get("backups/acme.json").await.unwrap()).unwrap();
+        serde_json::from_slice(&local.get(&backup.path).await.unwrap()).unwrap();
     assert_eq!(written["organization"]["name"], "Acme");
-    // ...and on a disk without a path, among the organization's files, as its event says.
-    let exported = events.dispatched::<OrganizationExported>();
-    let (disk, path) = (
-        exported[1].disk.as_deref(),
-        exported[1].path.clone().unwrap(),
-    );
-    assert_eq!(disk, Some("local"));
+    // ...and on a disk without a path, among the organization's files, as its event says, with a
+    // download of it.
+    assert_eq!(file.disk.as_deref(), Some("local"));
     assert!(
-        path.starts_with(&format!("organizations/{}/exports/", acme.id)) && path.ends_with(".json"),
-        "{path}"
+        file.path
+            .starts_with(&format!("organizations/{}/exports/", acme.id))
+            && file.path.ends_with(".json"),
+        "{file:?}"
     );
-    local.assert_exists(&path).await;
+    local.assert_exists(&file.path).await;
+    events.assert_dispatched_where::<OrganizationExported>(|event| {
+        event.path.as_ref() == Some(&file.path) && event.disk.as_deref() == Some("local")
+    });
+    let url = file.temporary_url(1.hours()).await.unwrap();
+    assert!(
+        url.contains(&file.path) && url.contains("expires="),
+        "{url}"
+    );
 }
 
 /// Each entry of the zip, as Python's `zipfile` reads it after checking every entry's CRC: an
@@ -460,12 +473,7 @@ async fn an_export_zip_goes_with_its_organization() {
     );
 
     // ...and a purge deletes them, and the JSON written to the disk too.
-    let events = event::fake().only::<OrganizationExported>();
-    acme.export().disk("local").await.unwrap();
-    let written = events.dispatched::<OrganizationExported>()[0]
-        .path
-        .clone()
-        .unwrap();
+    let written = acme.export().disk("local").await.unwrap().path;
     acme.clone().purge().await.unwrap();
     for path in [&first.path, &again.path, &written] {
         assert!(!local.exists(path).await.unwrap(), "{path} is left");
@@ -529,4 +537,133 @@ async fn purge_deletes_the_organizations_files_and_feature_flags() {
         .await;
     assert_eq!(flags(ours).await, 0);
     assert_eq!(flags(theirs).await, 2);
+}
+
+/// An application that keeps feature flags in the `database` store, the default, but never made
+/// the store's table, as a `laravel new` one that uses no flags.
+fn features_without_their_table() -> Application {
+    common::configure()
+        .with_envs([
+            ("FEATURE_STORE", "database"),
+            ("DB_FEATURE_TABLE", "features_never_migrated"),
+        ])
+        .create()
+}
+
+/// Without the flags' table, there are no flag values to delete: the purge goes on.
+#[laravel::test(app = features_without_their_table)]
+async fn a_purge_needs_no_feature_flags_table() {
+    storage::fake("local").unwrap();
+    let World { acme, globex, .. } = world().await;
+
+    acme.clone().purge().await.unwrap();
+
+    assert!(Organization::find(acme.id).await.unwrap().is_none());
+    assert_eq!(rows_of(&globex).await, [1, 1, 1, 2]);
+}
+
+/// The application in a directory of the test's own, whose real `local` disk,
+/// `storage/app/private` there, has a development organization's files, as an application's
+/// checkout has them.
+fn beside_development_files() -> Application {
+    let base = std::env::temp_dir().join(format!(
+        "laravel-organization-development-{}",
+        laravel::str::random(8)
+    ));
+    common::configure()
+        .with_env("APP_BASE_PATH", base.to_string_lossy())
+        .create()
+}
+
+/// A test's organizations are numbered from 1, as the development database's are, so a test that
+/// reaches an organization's files on a disk it didn't fake fails, naming the fake, rather than
+/// read, zip or purge the development organization's with the same key.
+#[laravel::test(app = beside_development_files)]
+async fn a_test_reaches_no_organizations_files_on_a_disk_it_didnt_fake() {
+    let base = laravel::config().app.base_path.clone();
+    let acme = organization("Acme", &user("Taylor").await).await;
+    let theirs = base.join(format!(
+        "storage/app/private/organizations/{}/letter.pdf",
+        acme.id
+    ));
+    std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+    std::fs::write(&theirs, "the development organization's").unwrap();
+
+    let refusals = [
+        acme.clone().purge().await.unwrap_err(),
+        acme.storage()
+            .get("letter.pdf")
+            .await
+            .map(drop)
+            .unwrap_err(),
+        acme.export().with_files().await.map(drop).unwrap_err(),
+        acme.export().disk("public").await.map(drop).unwrap_err(),
+    ];
+
+    let left = std::fs::read(&theirs);
+    std::fs::remove_dir_all(&base).unwrap();
+    for refused in refusals {
+        assert!(
+            refused.to_string().contains("laravel::storage::fake(\""),
+            "{refused}"
+        );
+    }
+    assert_eq!(left.unwrap(), b"the development organization's");
+    assert!(Organization::find(acme.id).await.unwrap().is_some());
+}
+
+/// An export decrypts the columns it's told the organization's key encrypted, in the JSON and in
+/// the zip's, so its owner reads what only the organization could; a value the key didn't encrypt
+/// fails it, naming the column.
+#[laravel::test(app = common::create)]
+async fn an_export_may_decrypt_what_the_organizations_key_encrypted() {
+    let local = storage::fake("local").unwrap();
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+    let sealed = acme
+        .encrypter()
+        .await
+        .unwrap()
+        .encrypt_string("Dear parents")
+        .unwrap();
+    acme.execute(|| {
+        create!(Invoice {
+            number: sealed.clone()
+        })
+    })
+    .await
+    .unwrap();
+    globex
+        .execute(|| create!(Invoice { number: "1001" }))
+        .await
+        .unwrap();
+    let numbers = |export: &serde_json::Value| -> Vec<serde_json::Value> {
+        let invoices = export["invoices"].as_array().unwrap();
+        invoices
+            .iter()
+            .map(|invoice| invoice["number"].clone())
+            .collect()
+    };
+
+    assert_eq!(numbers(&acme.export().await.unwrap()), [json!(sealed)]);
+    let export = acme.export().decrypting(Invoice::number).await.unwrap();
+    assert_eq!(numbers(&export), [json!("Dear parents")]);
+    let zip = acme
+        .export()
+        .decrypting(Invoice::number)
+        .with_files()
+        .await
+        .unwrap();
+    let entries = unzipped(&local.get(&zip.path).await.unwrap());
+    let json = hex::decode(entries["export.json"].as_str().unwrap()).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert_eq!(numbers(&json), [json!("Dear parents")]);
+
+    let failed = globex
+        .export()
+        .decrypting(Invoice::number)
+        .await
+        .unwrap_err();
+    assert!(failed.to_string().contains("`invoices.number`"), "{failed}");
 }

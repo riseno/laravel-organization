@@ -3,7 +3,7 @@ use std::ops::{Deref, DerefMut};
 
 use hmac::{Hmac, KeyInit, Mac};
 use laravel::crypt::Encrypter;
-use laravel::db::Condition;
+use laravel::db::{Condition, values};
 use laravel::http::Request;
 use laravel::mail::{self, Mailable};
 use laravel::model::{BelongsTo, create, model, update};
@@ -171,12 +171,12 @@ impl Invitation {
     ///
     /// # Errors
     ///
-    /// [`InvitationNotFound`](Error::InvitationNotFound), a `404`, for a code that isn't open, and
-    /// the framework's `TooManyAttempts`, a `429`, past the limits.
+    /// [`CodeNotFound`](Error::CodeNotFound), a `404`, for a code that isn't open, and the
+    /// framework's `TooManyAttempts`, a `429`, past the limits.
     pub async fn find_by_code_or_fail(request: &Request, code: &str) -> laravel::Result<Self> {
         Ok(Self::find_by_code(request, code)
             .await?
-            .ok_or(Error::InvitationNotFound)?)
+            .ok_or(Error::CodeNotFound)?)
     }
 
     /// The invitations that may still be accepted: not accepted, declined, revoked or expired.
@@ -190,10 +190,32 @@ impl Invitation {
     /// ```
     #[must_use]
     pub fn is_pending() -> Condition {
-        Self::accepted_at.is_null()
-            & Self::declined_at.is_null()
-            & Self::revoked_at.is_null()
-            & (Self::expires_at.is_null() | Self::expires_at.is_future())
+        Self::not_closed() & (Self::expires_at.is_null() | Self::expires_at.is_future())
+    }
+
+    /// The invitations not accepted, declined or revoked.
+    fn not_closed() -> Condition {
+        Self::accepted_at.is_null() & Self::declined_at.is_null() & Self::revoked_at.is_null()
+    }
+
+    /// Holds the invitation's row until the transaction it's in ends, if the database has it
+    /// `open` still, and else fails with why it's closed: so neither a server that doesn't share
+    /// the join lock nor a copy read before another closed it can use or close it again.
+    async fn lock_open(&self, open: Condition) -> laravel::Result<()> {
+        let id = self.id;
+        let locked = central(|| {
+            Self::query()
+                .filter(Self::id.eq(id) & open)
+                .update_values(values! { updated_at: laravel::now() })
+        })
+        .await?;
+        if locked == 0 {
+            let stored = central(|| Self::find_or_fail(id)).await?;
+            // A transaction's snapshot from before may still show it open...
+            let closed = stored.check_open().err();
+            return Err(closed.unwrap_or(Error::InvitationClosed("accepted")).into());
+        }
+        Ok(())
     }
 
     /// Whether it's a link, which anyone holding it may use until it expires.
@@ -260,6 +282,9 @@ impl Invitation {
             service_provider::check_seats(&organization, 1).await?;
             let row = central(|| {
                 laravel::db::transaction(async |_| {
+                    // The database keeps an email invitation and a code to one use, and a revoked
+                    // link closed, whatever reached the lock...
+                    invitation.lock_open(Self::is_pending()).await?;
                     let row = membership::join(&organization, user.user_id(), self.role).await?;
                     if invitation.is_link() {
                         update!(invitation { uses += 1 }).await?;
@@ -312,8 +337,12 @@ impl Invitation {
         }
         self.check_open()?;
         central(|| {
-            update!(self {
-                declined_at: laravel::now()
+            laravel::db::transaction(async |_| {
+                self.lock_open(Self::is_pending()).await?;
+                update!(self {
+                    declined_at: laravel::now()
+                })
+                .await
             })
         })
         .await?;
@@ -341,8 +370,12 @@ impl Invitation {
             return Err(Error::InvitationClosed(closed).into());
         }
         central(|| {
-            update!(self {
-                revoked_at: laravel::now()
+            laravel::db::transaction(async |_| {
+                self.lock_open(Self::not_closed()).await?;
+                update!(self {
+                    revoked_at: laravel::now()
+                })
+                .await
             })
         })
         .await?;

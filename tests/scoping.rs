@@ -15,6 +15,7 @@ use laravel::db;
 use laravel::hash::PasswordHash;
 use laravel::model::{create, model, update};
 use laravel::queue::{Queueable, job};
+use laravel::storage;
 use laravel::testing::prelude::*;
 use laravel_organization::prelude::*;
 use laravel_organization::{Error, OrganizationServiceProvider};
@@ -764,6 +765,7 @@ async fn a_shared_database_has_no_guard_of_organization_tables() {
 /// its plain models' tables there; the purge drops that database.
 #[laravel::test(app = per_organization)]
 async fn the_export_and_the_purge_get_through() {
+    storage::fake("local").unwrap();
     let taylor = user("Taylor").await;
     let acme = organization("Acme", &taylor).await;
     let globex = organization("Globex", &taylor).await;

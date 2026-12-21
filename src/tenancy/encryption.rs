@@ -1,10 +1,31 @@
 use laravel::crypt::{Cipher, Encrypter};
 use laravel::db::{self, col, values};
 
-use crate::{Organization, central};
+use crate::scoping::scope::Level;
+use crate::{Organization, central, http::current};
 
 /// The table of each organization's data key, encrypted with `APP_KEY`.
 const KEYS: &str = "organization_keys";
+
+/// The current organization's [`encrypter`](Organization::encrypter), as [`storage()`](crate::storage)
+/// gives its files.
+///
+/// ```no_run
+/// # async fn example() -> laravel::Result<()> {
+/// let sealed = laravel_organization::encrypter().await?.encrypt_string("Dear parents, ..")?;
+/// # Ok(()) }
+/// ```
+///
+/// # Errors
+///
+/// [`Error::NoCurrentOrganization`](crate::Error::NoCurrentOrganization) when none is current, and
+/// [`Organization::encrypter`]'s.
+pub async fn encrypter() -> laravel::Result<Encrypter> {
+    current::organization()
+        .ok_or_else(|| Level::Organization.none_current())?
+        .encrypter()
+        .await
+}
 
 impl Organization {
     /// An encrypter with the organization's own key, for what only it should read: a column the
@@ -25,16 +46,17 @@ impl Organization {
     /// commits or rolls back with its row, the same on every server, and kept in the central
     /// `organization_keys` table encrypted with `APP_KEY`. An organization made before 0.4 gets its
     /// key the first time it's asked for, in the transaction that asks, if any: one that rolls back
-    /// takes the key with it. So rotate `APP_KEY` with the old key in `APP_PREVIOUS_KEYS`, which
-    /// decrypts the organizations' keys, keep it there, and keep `APP_CIPHER`: without them, every
-    /// organization's key is lost.
+    /// takes the key with it, so `organization:keys` makes them all once, outside one. Rotate
+    /// `APP_KEY` with the old key in `APP_PREVIOUS_KEYS`, which decrypts the organizations' keys,
+    /// keep it there, and keep `APP_CIPHER`: without them, every organization's key is lost.
     /// A backup taken before a purge still holds the purged organization's key, encrypted with
     /// `APP_KEY`, until the backup expires.
     ///
     /// # Errors
     ///
-    /// Fails without an `APP_KEY`, or when the stored key doesn't decrypt with it or a previous
-    /// one, and with the database's errors.
+    /// Fails without an `APP_KEY`, for an organization that was purged, when the stored key
+    /// doesn't decrypt with `APP_KEY` or one of `APP_PREVIOUS_KEYS`, and with the database's
+    /// errors.
     pub async fn encrypter(&self) -> laravel::Result<Encrypter> {
         let stored = match self.stored_key(false).await? {
             Some(stored) => stored,
@@ -47,15 +69,23 @@ impl Organization {
                     key: laravel::crypt::encrypt_string(&key)?,
                     created_at: laravel::now(),
                 };
-                central(|| db::table(KEYS).insert_or_ignore(row)).await?;
+                if let Err(error) = central(|| db::table(KEYS).insert_or_ignore(row)).await {
+                    // The foreign key refuses a key for an organization whose row is gone...
+                    let gone = db::is_foreign_key_violation(&error);
+                    return Err(if gone { purged() } else { error });
+                }
                 // ...and whichever key was stored first is everyone's, read with a lock so MySQL's
-                // transaction sees one stored after its first read.
-                self.stored_key(true).await?.ok_or_else(|| {
-                    laravel::abort_with(500, "The organization's key wasn't stored.")
-                })?
+                // transaction sees one stored after its first read. MySQL ignores the foreign key's
+                // refusal too, so a purged organization's key isn't there.
+                self.stored_key(true).await?.ok_or_else(purged)?
             }
         };
-        let key = laravel::crypt::decrypt_string(&stored)?;
+        let key = laravel::crypt::decrypt_string(&stored).map_err(|_| {
+            laravel::abort_with(
+                500,
+                "The organization's key doesn't decrypt with `APP_KEY`, as it was encrypted with an earlier `APP_KEY`: put that one in `APP_PREVIOUS_KEYS`, and keep it there.",
+            )
+        })?;
         Ok(Encrypter::new(key, Cipher::Aes256Gcm)?)
     }
 
@@ -69,4 +99,12 @@ impl Organization {
         })
         .await
     }
+}
+
+/// What asking a purged organization's copy for its key fails with.
+fn purged() -> laravel::Error {
+    laravel::abort_with(
+        500,
+        "This organization was purged, and its key with it: what the key encrypted can't be read again.",
+    )
 }

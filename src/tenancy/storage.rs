@@ -1,4 +1,8 @@
+use std::path::PathBuf;
+
 use futures_util::TryStreamExt;
+use laravel::config::app::Environment;
+use laravel::config::filesystems::DiskConfig;
 use laravel::storage::{Bytes, Contents, Disk};
 
 use crate::scoping::scope::Level;
@@ -85,10 +89,7 @@ impl OrganizationStorage {
     }
 
     fn resolve(&self) -> laravel::Result<Disk> {
-        match &self.disk {
-            Some(name) => laravel::storage::disk(name),
-            None => laravel::storage::default_disk(),
-        }
+        disk(self.disk.as_deref())
     }
 
     /// Writes `contents` to `path`, replacing any file there.
@@ -223,5 +224,34 @@ impl OrganizationStorage {
             .into_iter()
             .filter_map(|file| file.strip_prefix(&prefix).map(str::to_owned))
             .collect()
+    }
+}
+
+/// The disk `name`, or the default one, for an organization's files. In a test, only one the test
+/// faked: a test's organizations are numbered from 1, as the development database's are, so on
+/// the real disk their files would be the development organizations'.
+pub(crate) fn disk(name: Option<&str>) -> laravel::Result<Disk> {
+    let config = laravel::config();
+    let name = name.unwrap_or(&config.filesystems.default);
+    let disk = laravel::storage::disk(name)?;
+    if config.app.env == Environment::Testing && disk.path("")? == configured_root(name) {
+        return Err(laravel::abort_with(
+            500,
+            format!(
+                "A test's organizations are numbered from 1, as the development database's are, so their files on the real `{name}` disk are the development organizations': call `laravel::storage::fake(\"{name}\")?` at the test's start."
+            ),
+        ));
+    }
+    Ok(disk)
+}
+
+/// Where the disk `name` keeps its files as the application configures it, when that's on this
+/// server: a fake's are in a temporary directory instead, and a bucket's nowhere here.
+fn configured_root(name: &str) -> Option<PathBuf> {
+    let config = laravel::config();
+    match config.filesystems.disks.get(name)? {
+        DiskConfig::Local(local) => Some(config.app.base_path.join(&local.root)),
+        DiskConfig::ReadThrough(through) => configured_root(&through.primary),
+        _ => None,
     }
 }

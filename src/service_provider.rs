@@ -17,7 +17,8 @@ use laravel::time::ToSpan;
 use serde_json::json;
 
 use crate::console::{
-    CreateOrganization, ListOrganizations, MigrateOrganizations, PurgeOrganizations, VerifyDomains,
+    CreateOrganization, ListOrganizations, MakeKeys, MigrateOrganizations, PurgeOrganizations,
+    VerifyDomains,
 };
 use crate::http::middleware::RememberSession;
 use crate::models::membership::Membership;
@@ -308,6 +309,7 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
         app.commands()
             .add::<CreateOrganization>()
             .add::<ListOrganizations>()
+            .add::<MakeKeys>()
             .add::<PurgeOrganizations>()
             .add::<MigrateOrganizations>()
             .add::<VerifyDomains>();
@@ -324,8 +326,19 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
         let events = app.events();
         events.listen(async |event: Event<Created<Organization>>| {
             // Its key commits or rolls back with its row: one made later, in a transaction that
-            // rolls back, would leave what it encrypted there, as a file, unreadable...
-            event.model.encrypter().await?;
+            // rolls back, would leave what it encrypted there, as a file, unreadable. Outside a
+            // transaction its row is in already, so it goes again, and a retry gets its slug;
+            // inside one, the delete may fail with the transaction, which then rolls it back...
+            if let Err(error) = event.model.encrypter().await {
+                let id = event.model.id;
+                let _ = central(|| {
+                    Organization::query()
+                        .filter(Organization::id.eq(id))
+                        .delete()
+                })
+                .await;
+                return Err(error);
+            }
             // Taking turns with `organization:migrate`, and registering the connection here...
             let isolation = &tenancy().await?.isolation;
             isolation::prepare(&**isolation, &event.model, true).await?;

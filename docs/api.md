@@ -32,13 +32,13 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | | `.execute(\|\| work).await -> Result<T>` | Run `work`, which returns a `laravel::Result<T>`, as this organization, for `work` alone: `execute`s at once each see their own; a task `work` spawns doesn't |
 | | `.trash()`, `.restore()`, `.trashed() -> bool` | Soft deletes, purged after `ORGANIZATION_PURGE_AFTER_DAYS`; `delete()` removes for good |
 | | `.suspend()`, `.unsuspend()`, `.suspended() -> bool` | `IdentifyOrganization` refuses a suspended organization with a `403` page |
-| | `.purge()` | Delete it with its memberships, invitations, projects, every scoped model's rows, its files on the default disk, with the `database` feature store its and its projects' flag values, and with `DatabasePerOrganization` its database |
+| | `.purge()` | Delete it with its memberships, invitations, projects, every scoped model's rows, its files on the default disk, with the `database` feature store its and its projects' flag values when the store's table is there, and with `DatabasePerOrganization` its database |
 | | `.export() -> Export` | Await for every row as JSON, keyed by table: its own, its members', invitations', domains' and audit log's, each scoped model's, and in a database of its own every row of each `#[in_organization_database]` model's table |
-| `Export` | `.store(path)`, `.disk(name)` | Write it to a file too: the default disk, or among the organization's files on `name`, at `organizations/{id}/exports/{random}.json` |
-| | `.with_files() -> ExportWithFiles` | A zip instead, of `export.json` and the organization's files on the default disk under `files/` |
-| `ExportWithFiles` | `.store(path)`, `.disk(name)`; await for `ExportArchive` | Stream the zip, its entries stored, but for the organization's earlier exports, to `organizations/{id}/exports/{random}.zip` on the default disk, among its files, which a purge deletes, or the path and disk given; past 4 GiB or 65,535 files it fails, as it has no ZIP64 |
-| `ExportArchive` | `disk, path`; `.temporary_url(expiration) -> String` | The zip written; a signed download of it, named `{slug}.zip`, until `expiration` |
-| | `.encrypter() -> Encrypter` | The framework's `Encrypter` with the organization's own AES-256-GCM key, made with the organization (on first use for one from before 0.4), the same on every server, kept in `organization_keys` encrypted with `APP_KEY` (and `APP_PREVIOUS_KEYS`), and deleted with the organization; a backup taken before keeps it |
+| `Export` | `.store(path) -> Export<ExportFile>`, `.disk(name) -> Export<ExportFile>` | Write it to a file instead, and await for the `ExportFile`: the default disk, or among the organization's files on `name`, at `organizations/{id}/exports/{random}.json` |
+| | `.with_files() -> Export<ExportFile>` | A zip instead, of `export.json` and the organization's files on the default disk under `files/`, its entries stored, but for the organization's earlier exports, streamed to `organizations/{id}/exports/{random}.zip` on the default disk, among its files, which a purge deletes, or the path and disk given; past 4 GiB or 65,535 files it fails, as it has no ZIP64 |
+| | `.decrypting(M::column)` | Decrypt the column, which the application encrypted with `encrypter()`, in the JSON and the zip's; a value the key didn't encrypt fails the export |
+| `ExportFile` | `disk, path`; `.temporary_url(expiration) -> String` | The JSON or zip written; a signed download of it, named `{slug}.json` or `{slug}.zip`, until `expiration` |
+| | `.encrypter() -> Encrypter` | The framework's `Encrypter` with the organization's own AES-256-GCM key, made with the organization, which isn't created without it (on first use, or by `organization:keys`, for one from before 0.4), the same on every server, kept in `organization_keys` encrypted with `APP_KEY` (and `APP_PREVIOUS_KEYS`), and deleted with the organization; a backup taken before keeps it. Fails saying so for a purged organization, and naming `APP_PREVIOUS_KEYS` for a key it can't decrypt |
 | | `.transfer_ownership(&user)` | Make a member the owner; the old owner becomes the highest role below owner |
 | | `.invite(email) -> PendingInvitation` | Start an email invitation |
 | | `.invite_link() -> PendingInviteLink` | Start an invitation link |
@@ -96,11 +96,11 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | | `Invitation::find_by_token(token) -> Option<Invitation>` | Hash the token and look it up; never a code |
 | | `Invitation::find_by_token_or_fail(token) -> Invitation` | Or a `404`; the link's `GET` page, open to guests, shows it from here |
 | | `Invitation::find_by_code(&request, code) -> Option<Invitation>` | Look up an open code in any case, with or without its dash, under `APP_KEY` or `APP_PREVIOUS_KEYS`; `None` for one used up, revoked, declined or expired; counts against the request's user's and address's limits, `TooManyAttempts` (`429`) past either |
-| | `Invitation::find_by_code_or_fail(&request, code) -> Invitation` | Or a `404` |
+| | `Invitation::find_by_code_or_fail(&request, code) -> Invitation` | Or `CodeNotFound`, a `404` |
 | `InvitationKind` | `Email`, `Link`, `Code` | An invitation's `kind`, stored as `email`, `link` and `code` |
 | | `Invitation::is_pending() -> Condition` | Open and unexpired, for `.filter(..)` |
-| | `.accept(&user) -> Member` | Join with its role; checks expiry, recipient, suspension, membership, seats; closes an email invitation or a code. The page's `POST`, behind `Authenticate`: a guest signs up or logs in first |
-| | `.decline()`, `.revoke()` | Close it; a link can't be declined |
+| | `.accept(&user) -> Member` | Join with its role; checks expiry, recipient, suspension, membership, seats; closes an email invitation or a code in the join's transaction, only while the database has it open, so it's used once on any servers. The page's `POST`, behind `Authenticate`: a guest signs up or logs in first |
+| | `.decline()`, `.revoke()` | Close it, only while the database has it open; a link can't be declined |
 | | `.is_link() -> bool` | A link, which many may accept |
 | `InvitationMail` | `#[derive(Mailable)]`: `organization, email, role, url, expires_on` | The email; view `organization::mail.invitation`. `expires_on` is in UTC, as `2026-12-16 14:30 UTC` |
 | `Organization` | `.auto_join(domain) -> AutoJoin` | Let verified addresses at a verified domain join; await to save |
@@ -175,8 +175,8 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | | `.pool(\|pool\| pool.max_connections(n))` | Each organization's pool, from 1 connection closed after 60 seconds unused; a server warns when it starts if its central pool and every organization's could pass the database's `max_connections` |
 | | `.seeder(tenant)` | A `#[seeder]` fn, run as the organization in a transaction on its database: after a new organization's migrations, and with `organization:migrate --seed` |
 | `central(\|\| work)` | `async fn -> output` | Run `work` on the central database, from inside an organization with its own |
-| `rls::enable(tx, table)`, `rls::disable(tx, table)` | migration helpers | Row-level security on a scoped model's table, by `laravel_organization.organization_id`, and no row when it's unset; nothing on MySQL and SQLite |
-| `rls::bypass(\|\| work).await -> Result<T>` | fn | Run `work` past the policies and the guard, for code across organizations: a command, a job without `InOrganization`, a seeder, a data migration; an `execute` inside it is held to its organization again; `without_organization_scope` on MySQL and SQLite |
+| `rls::enable(tx, table)`, `rls::disable(tx, table)` | migration helpers | Row-level security on a scoped model's table, by `laravel_organization.organization_id`; a query of it when that's unset, outside `rls::bypass`, fails with an error that says where to run it. Nothing on MySQL and SQLite |
+| `rls::bypass(\|\| work).await -> Result<T>` | fn | Run `work` past the policies and the guard, for code across organizations: a command, a job without `InOrganization`, a request outside `IdentifyOrganization`, a seeder, a data migration; an `execute` inside it is held to its organization again; `without_organization_scope` on MySQL and SQLite |
 
 ## Beyond the database
 
@@ -187,7 +187,8 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | `OrganizationCache` | `.store(name)`, `.key(key) -> String` | Another store; the key it gives the store, which adds the cache's prefix |
 | | `.get`, `.has`, `.put`, `.add`, `.remember`, `.pull`, `.forget`, `.increment`, `.lock` | The framework's `Repository` methods, with the organization in the key |
 | `storage()` | `-> Result<OrganizationStorage>` | The current organization's files |
-| `Organization` | `.storage() -> OrganizationStorage` | Its files: paths under `organizations/{id}/` on the default disk |
+| `encrypter().await` | `-> Result<Encrypter>` | The current organization's `encrypter()`; `NoCurrentOrganization` without one |
+| `Organization` | `.storage() -> OrganizationStorage` | Its files: paths under `organizations/{id}/` on the default disk; in a test (`APP_ENV=testing`), a disk the test didn't fake with `storage::fake` is refused, as its organizations share keys with the development ones |
 | `OrganizationStorage` | `.disk(name)`, `.path(path) -> String` | Another disk; the path as stored |
 | | `.put`, `.get`, `.exists`, `.delete`, `.url`, `.files`, `.all_files`, `.delete_directory` | The framework's `Disk` methods, paths relative to the organization |
 | `Organization` | `.channel(name) -> Result<Channel>` | The private channel `organizations.{slug}.{name}` |
@@ -234,7 +235,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | `OrganizationSwitched` | `organization, user_id` | `switch_to()` |
 | `OrganizationSuspended`, `OrganizationUnsuspended` | `organization` | `suspend()` and `unsuspend()` |
 | `OrganizationPurged` | `organization` | `purge()`, by hand or by `organization:purge` |
-| `OrganizationExported` | `organization, disk, path` | `export()` and `with_files()`, with the `disk` and `path` it was written to |
+| `OrganizationExported` | `organization, disk, path` | `export()`, `store(..)`, `disk(..)` and `with_files()`, with the `disk` and `path` it was written to |
 | `ImpersonationStarted`, `ImpersonationStopped` | `organization, impersonator_id, user_id` | `auth.impersonate()` and `auth.leave_impersonation()` |
 | `DomainVerified`, `DomainUnverified` | `organization, domain` | A custom domain's TXT record is found, or is gone |
 
@@ -244,6 +245,7 @@ Use them as `user.can(OrganizationPolicy::invite, &org)` or `user.authorize(..)`
 | --- | --- |
 | `organization:create <name> --owner <email> [--slug <slug>] [--personal]` | Create an organization |
 | `organization:list [--trashed]` | List organizations with owner, member count (the central memberships) and status |
+| `organization:keys` | Give each organization without a key, as one from before 0.4, its key, outside a transaction; run it once after `laravel migrate` |
 | `organization:purge` | Purge organizations trashed longer ago than `ORGANIZATION_PURGE_AFTER_DAYS`; scheduled daily |
 | `organization:verify-domains` | Check every custom domain's TXT record again; scheduled daily |
 | `organization:migrate [--organization <slug>] [--seed] [--parallel <n>]` | Create and migrate each organization's own database, with `DatabasePerOrganization`, and with `--seed` seed it; `n` at a time, one server at a time for each organization's database. Goes on past a failure, then exits non-zero naming each organization that failed |
@@ -276,7 +278,8 @@ plain words. What the developer can do instead, as raising a plan's limit, is in
 | `InvitationExpired`, `InvitationClosed(how)` | 410 | Expired, or accepted, declined or revoked |
 | `WrongRecipient { email }` | 403 | An email invitation for another address |
 | `LinkCannotBeDeclined` | 409 | `decline()` on a link |
-| `InvitationNotFound` | 404 | No invitation has the token or the code |
+| `InvitationNotFound` | 404 | No invitation has the token |
+| `CodeNotFound` | 404 | `find_by_code_or_fail` found no open code: none has it, or it's used up, revoked, declined or expired |
 | `OwnerCannotChange { organization }` | 409 | Removing, demoting or overriding the owner |
 | `OwnerIsTransferred` | 422 | Giving `Role::Owner` as a role |
 | `OwnershipChanged { organization }` | 409 | `transfer_ownership` from a copy whose owner no longer owns the organization; reload it with `Organization::find_or_fail(id)` |

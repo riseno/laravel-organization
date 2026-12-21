@@ -1,7 +1,7 @@
 //! PostgreSQL row-level security, behind the guard: the policies `rls::enable` creates keep a
-//! request, a job and `execute` to their organization's rows even with the guard off, show no rows
-//! with no organization set but inside `rls::bypass`, and a pooled connection goes back without
-//! the tenant. On MySQL and SQLite, it changes nothing.
+//! request, a job and `execute` to their organization's rows even with the guard off, refuse every
+//! query with no organization set but inside `rls::bypass`, and a pooled connection goes back
+//! without the tenant. On MySQL and SQLite, it changes nothing.
 
 mod common;
 
@@ -9,6 +9,7 @@ use common::{Invoice, InvoiceLine, Task, User, organization, user};
 use laravel::db;
 use laravel::model::create;
 use laravel::queue::{Queueable, job};
+use laravel::storage;
 use laravel::testing::prelude::*;
 use laravel_organization::prelude::*;
 use laravel_organization::{OrganizationServiceProvider, rls};
@@ -133,23 +134,27 @@ async fn as_the_role() {
         .unwrap();
 }
 
+/// With no organization set, a query of a protected table fails, naming where to run it, rather
+/// than come back empty: a command's or a job's without one, and a request's in an app that
+/// hasn't turned it on for requests.
 #[laravel::test(app = common::create)]
-async fn with_no_organization_set_the_policy_shows_no_rows(app: Application) {
+async fn with_no_organization_set_a_protected_table_refuses_and_says_what_to_do(app: Application) {
     if !postgres() {
         return;
     }
     rls_role().await;
     let (taylor, _, globex) = world().await;
-
-    // An app that hasn't turned it on for requests sets no organization, so it sees nothing...
-    app.get("/rls/invoices")
-        .header("x-organization", "acme")
-        .acting_as(&taylor)
-        .await
-        .assert_json(json!([]));
-    // ...nor does a command or a job without one, and it can't write any organization's rows.
     as_the_role().await;
-    assert!(invoices_as_the_role().await.unwrap().is_empty());
+
+    // In savepoints, so the refusals don't end the test's transaction...
+    let read = db::transaction(async |_| invoices_as_the_role().await)
+        .await
+        .unwrap_err();
+    assert!(
+        read.to_string().contains("No organization is set")
+            && read.to_string().contains("rls::bypass"),
+        "{read}"
+    );
     let id = globex.id;
     let written = db::transaction(async |tx| {
         db::query!(
@@ -159,8 +164,15 @@ async fn with_no_organization_set_the_policy_shows_no_rows(app: Application) {
         .insert()
         .await
     })
-    .await;
-    assert!(written.is_err(), "{written:?}");
+    .await
+    .unwrap_err();
+    assert!(written.to_string().contains("`invoices`"), "{written}");
+
+    app.get("/rls/invoices")
+        .header("x-organization", "acme")
+        .acting_as(&taylor)
+        .await
+        .assert_server_error();
 }
 
 /// Reads and writes across organizations run inside `rls::bypass`, which also turns the guard
@@ -198,8 +210,9 @@ async fn the_bypass_reaches_every_organizations_rows() {
         .await
         .unwrap();
     assert_eq!(inside, ["A-1"]);
-    // ...and once it's over, nothing again.
-    assert!(invoices_as_the_role().await.unwrap().is_empty());
+    // ...and once it's over, nothing is set again.
+    let after = db::transaction(async |_| invoices_as_the_role().await).await;
+    assert!(after.is_err(), "{after:?}");
 }
 
 /// The purge and the export set the organization they're for, so the role gets its rows, and no
@@ -209,6 +222,7 @@ async fn the_purge_and_the_export_reach_their_organizations_rows() {
     if !postgres() {
         return;
     }
+    storage::fake("local").unwrap();
     rls_role().await;
     let (_, acme, globex) = world().await;
     // A line, whose foreign keys don't cascade, as the invoices' does past the policy...

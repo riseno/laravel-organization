@@ -121,9 +121,13 @@ Each attempt of a job with `InOrganization`, and `execute`'s work, run in such a
 which rolls back when they fail; an `execute` inside a request or another `execute` is a savepoint
 that puts the outer organization back when it ends.
 
-- The policy lets no row through when no organization is set, and none in: a command, a job
-  without `InOrganization`, a seeder or a data migration that reads or writes a protected table
-  runs inside `rls::bypass`, or as one organization inside `execute`. The purge and the export set
+- The policy lets no row through when no organization is set, and none in: the function it
+  calls, `laravel_organization_id(table)`, which `rls::enable` creates, fails the statement with a
+  message that names the table and where to run it, so a read doesn't come back empty as if the
+  organization had no rows. A command, a job without `InOrganization`, a request outside
+  `IdentifyOrganization`, a seeder or a data migration that reads or writes a protected table
+  runs inside `rls::bypass`, or as one organization inside `execute`. A table without rows never
+  calls it, so a query of an empty table may come back empty all the same. The purge and the export set
   their organization themselves. `rls::bypass` runs its work in a transaction, or a savepoint of
   the one it's in, as a migration's, that turns `laravel_organization.bypass` on, which the policy
   lets every row through for, and turns the guard off as `without_organization_scope` does; an

@@ -242,6 +242,12 @@ pub enum Error {
     #[error("No invitation matches this link. It may have been revoked; ask for a new one.")]
     #[status(404)]
     InvitationNotFound,
+    /// No open code invitation has the code: none was made with it, or it's used up, revoked,
+    /// declined or expired, as [`Invitation::find_by_code_or_fail`](crate::Invitation::find_by_code_or_fail)
+    /// finds them.
+    #[error("No open code matches. Check it, or ask for a new one.")]
+    #[status(404)]
+    CodeNotFound,
     /// The organization's owner can't be removed, demoted or overridden:
     /// `organization.transfer_ownership(&new_owner)` moves the role first.
     #[error(
@@ -562,6 +568,7 @@ mod tests {
             },
             Error::LinkCannotBeDeclined,
             Error::InvitationNotFound,
+            Error::CodeNotFound,
             Error::OwnerCannotChange {
                 organization: organization(),
             },

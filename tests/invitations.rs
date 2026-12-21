@@ -557,7 +557,14 @@ async fn a_code_may_be_revoked_or_expire(app: Application) {
         .acting_as(&dana)
         .await
         .assert_not_found();
-    app.get("/codes/ZZZZ-0000").await.assert_not_found();
+    app.get("/codes/ZZZZ-0000")
+        .header("accept", "application/json")
+        .await
+        .assert_not_found()
+        .assert_json_path(
+            "message",
+            json!("No open code matches. Check it, or ask for a new one."),
+        );
 }
 
 /// Each lookup counts against the user and against the IP address, found or not, so codes
@@ -680,4 +687,25 @@ async fn a_code_from_before_a_key_rotation_is_still_found(app: Application) {
         .await
         .assert_ok()
         .assert_json_path("organization_id", acme.id);
+}
+
+/// A copy of a code read before someone accepted it can't revoke or decline it after: the database
+/// has it used, whatever the copy says.
+#[laravel::test(app = common::create)]
+async fn a_copy_read_before_a_code_was_used_cant_close_it_again() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let code = acme.invite_code().create().await.unwrap().invitation;
+    let (mut revoking, mut declining) = (code.clone(), code.clone());
+
+    code.accept(&user("Dana").await).await.unwrap();
+
+    for refused in [revoking.revoke().await, declining.decline().await] {
+        assert_eq!(
+            error(&refused.unwrap_err()),
+            Error::InvitationClosed("accepted")
+        );
+    }
+    let stored = Invitation::find(code.id).await.unwrap().unwrap();
+    assert!(stored.revoked_at.is_none() && stored.declined_at.is_none());
 }

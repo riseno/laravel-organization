@@ -775,6 +775,70 @@ async fn servers_accepting_one_code_at_once_join_once() {
     assert_eq!(members.len(), 2, "the owner and one of them");
 }
 
+/// Two servers without a shared cache store, so each takes the join lock on its own, accepting one
+/// code at once still let one person in: one server's accept reads the code open, then waits while
+/// the other's joins, and the database, which has it used, refuses the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_without_a_shared_lock_accept_one_code_once() {
+    let servers = common::servers(2).await;
+    let (acme, code, dana, erin) = servers
+        .on(0, async || {
+            let acme = organization("Acme", &user("Taylor").await).await;
+            let code = acme.invite_code().create().await.unwrap().invitation;
+            (acme, code, user("Dana").await, user("Erin").await)
+        })
+        .await;
+
+    let theirs = {
+        let code = code.clone();
+        async move { code.accept(&erin).await }
+    };
+    // Server 0's accept holds at its transaction's start, once it has read the code open...
+    let (theirs, ours) = between(
+        &servers,
+        |sql| sql == "begin",
+        theirs,
+        async || code.accept(&dana).await,
+    )
+    .await;
+
+    assert!(theirs.is_ok(), "{theirs:?}");
+    assert_eq!(
+        error(&ours.unwrap_err()),
+        Error::InvitationClosed("accepted")
+    );
+    let members = servers.on(1, async || acme.members().await.unwrap()).await;
+    assert_eq!(members.len(), 2, "the owner and Erin");
+}
+
+/// Before `laravel migrate` has made `organization_keys`, as a new version serving before it ran,
+/// a create outside a transaction fails without leaving the organization, keyless, for a retry to
+/// give the next slug.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_organization_isnt_left_without_its_key() {
+    let servers = common::servers(1).await;
+    servers
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            laravel::db::default_connection()
+                .unwrap()
+                .schema()
+                .drop("organization_keys")
+                .await
+                .unwrap();
+
+            let failed = create!(Organization {
+                name: "Acme",
+                owner_id: taylor.id
+            })
+            .await;
+
+            assert!(failed.is_err());
+            assert_eq!(Organization::query().count().await.unwrap(), 0);
+        })
+        .await;
+}
+
 /// Two servers asking for a new organization's key at once, one storing its key between the
 /// other's read and its insert, get the same key: the stored one. Again with the later server in a
 /// transaction that read first, as a request with row-level security runs in, whose snapshot on
