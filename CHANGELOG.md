@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.0
+
+Released on 2026-12-23, for `laravel-rust` 0.5.0.
+
+For `laravel-rust` 0.5.0. 0.4.x stays the line for `laravel-rust` 0.4.0. No migrations, and the package's API is unchanged: it built on 0.5.0 as it was.
+
+- Requires `laravel-rust` 0.5.0, with `laravel-rust-core` and `laravel-rust-database` at `=0.5.0` too.
+- Code lookups count an address by `request.ip_network()`, the framework's IPv4 address or IPv6 /64, as its guest and login throttles do since 0.5. The package counted the same /64 itself before. The key's text changes, from `2001:db8::` to `2001:db8::/64`, so a count in progress starts again once, at the upgrade.
+- The README says how to keep listeners of an event dispatched inside `execute` in its organization, below.
+
+### Upgrading
+
+Move the application to `laravel-rust` 0.5.0 with its upgrade guide, and set `laravel-organization = "0.5"`.
+
+**Listeners of an event dispatched inside `execute` in a transaction** run outside its organization. That covers row-level security's transaction, a `db::transaction` in the work, and an outer transaction around `execute`. It was so on 0.4.x too, and laravel-rust 0.5.0 doesn't change it. The transaction holds the event until it commits, after `execute`'s work, and a queued listener's job is made then. An `InOrganization` listener runs in no organization. Inside an outer transaction, as a request's or an `InOrganization` job's with row-level security around `globex.execute(..)`, it runs in the outer organization: Acme's, for Globex's event. Listeners that aren't queued do the same. Run them at dispatch:
+- Register a queued listener with `events.listen_at_dispatch(..)`. Its job is made as the event is dispatched, and pushed once the transaction commits.
+- For a `#[listener(queued)]` in your `app` crate, which registers itself, mark the event `#[event(at_dispatch)]` instead.
+
+**API clients on laravel-sanctum** take its release for laravel-rust 0.5, whose `HasApiTokens` names its token model: `impl HasApiTokens for User { type Token = laravel_sanctum::PersonalAccessToken; }`.
+
+**Writes after a dropped connection:** laravel-rust 0.5 runs a write outside a transaction again when the connection drops, so a write the database committed can apply twice. Of the package's writes:
+- An organization's, a membership's and an organization key's rows are unique, so a repeat fails rather than doubles.
+- Updates, deletes and upserts repeat harmlessly.
+- An audit entry may be recorded twice.
+- A plan place's claim reads as taken, so the create fails with `PlanLimitReached` or takes another place. The claim then holds its place for a minute, as a failed create's does.
+- With a database for each organization on PostgreSQL, `create database` fails with "already exists", so creating the organization fails though its row and database are there. `laravel organization:migrate --organization <slug>` then migrates it.
+
 ## 0.4.3
 
 Released on 2026-12-21, for `laravel-rust` 0.4.0.

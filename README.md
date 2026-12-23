@@ -8,11 +8,11 @@ Every SaaS needs the same account layer: organizations with projects, members wi
 
 ## Installation
 
-Requires Rust 1.99 or newer and `laravel-rust` 0.4.0, on SQLite, PostgreSQL or MySQL. For `laravel-rust` 0.3, use laravel-organization 0.2.x.
+Requires Rust 1.99 or newer and `laravel-rust` 0.5.0, on SQLite, PostgreSQL or MySQL. For `laravel-rust` 0.4, use laravel-organization 0.4.x, and for 0.3, 0.2.x.
 
 ```toml
 [dependencies]
-laravel-organization = "0.4"
+laravel-organization = "0.5"
 ```
 
 Then register the provider and run `migrate`: see [Setup](#setup).
@@ -334,7 +334,7 @@ pub async fn accept(user: Authenticated<User>, Params(code): Params<String>, req
 
 - **Typing:** four letters and four digits, without `I` and `O`, matched in any case and with or without the dash or spaces. It's shown once, as `plain_text_token`, and `find_by_token` never finds one. The database keeps its HMAC-SHA256 keyed with `APP_KEY`, not a plain hash, since a code is short enough that a copy of the rows would give every code away to whoever tried them all; after a rotation, `APP_PREVIOUS_KEYS` finds the codes made before.
 - **Once:** accepting closes it, as an email invitation, and two people accepting one code at once, on any servers, with a shared cache store or without, join once. `revoke()` withdraws it before then, and `ORGANIZATION_INVITATION_LIFETIME` or `expires_in` ends it. `find_by_code` finds open codes alone, so `find_by_code_or_fail` makes a code that's used up, revoked or expired a `404`, `CodeNotFound`, "No open code matches. Check it, or ask for a new one.", and its page names no organization.
-- **Guessing:** a code is short, so every lookup counts against the signed-in user's limit, 10 an hour, and the address's, 50 an hour, an IPv6 address by its /64, and past either one is a `429`, on every server with a shared cache store. Change them with the provider's `.invitation_code_limits(Limit::per_hour(5), Limit::per_hour(100))`. A guest's lookups count against the address alone, and someone with many addresses, as a /48 of IPv6 has 65,536 /64s, gets past that: where a code joins something that matters, look codes up behind sign-in too, where each user's limit counts. The address is `request.ip()`, which reads forwarded headers only from the framework's trusted proxies, so trust no more than your load balancer.
+- **Guessing:** a code is short, so every lookup counts against the signed-in user's limit, 10 an hour, and the address's, 50 an hour, an IPv6 address by its /64, and past either one is a `429`, on every server with a shared cache store. Change them with the provider's `.invitation_code_limits(Limit::per_hour(5), Limit::per_hour(100))`. A guest's lookups count against the address alone, and someone with many addresses, as a /48 of IPv6 has 65,536 /64s, gets past that: where a code joins something that matters, look codes up behind sign-in too, where each user's limit counts. The address is `request.ip_network()`, the framework's /64 of `request.ip()`, which reads forwarded headers only from its trusted proxies, so trust no more than your load balancer.
 - **Listing:** `invitation.kind` is `InvitationKind::Email`, `Link` or `Code`, so `acme.invitations().filter(Invitation::kind.eq(InvitationKind::Code))` lists the codes.
 
 **Joining by email domain.** An organization may let anyone with a verified address at one of its [verified custom domains](#custom-domains) join, without an invitation:
@@ -410,6 +410,7 @@ impl SendInvoices {
 ```
 - Instead of failing, `InOrganization.delete_when_missing()` deletes a job whose organization or project is trashed or deleted, as Laravel's `$deleteWhenMissingModels` does, and `InOrganization.release_when_suspended(10.minutes())` puts one back on the queue while its organization is suspended; a job may use both. A release counts toward the job's tries, as in Laravel, so give such a job a window, as `#[job(retry_for = 1.days())]`, or `tries`: with the default single try, it fails for good on the run after its release.
 - `execute`'s organization is current for its work alone: `execute`s at once, as `join_all` over organizations runs them, each see their own, and so do the jobs they dispatch and their log lines. Its work returns a `laravel::Result`, as `db::transaction`'s callback does, and `organization.execute` and `project.execute` both return it.
+- An event dispatched inside `execute` in a transaction, as with row-level security or a `db::transaction` in the work, waits for the commit, and on laravel-rust 0.5.0 its listeners run then, after `execute`'s work and outside its organization. An `InOrganization` queued listener runs in no organization. When the transaction is an outer one, as a request's or an `InOrganization` job's with row-level security around `globex.execute(..)`, or a `db::transaction` of your own around it, Globex's event's listeners run in **the outer organization**, Acme's. That holds for listeners that aren't queued too. So run them at dispatch, inside `execute`. Register a queued listener with `events.listen_at_dispatch(SendReceipt)` in `with_events`: its job is made as the event is dispatched, and is still pushed only once the transaction commits, or dropped if it rolls back. A `#[listener(queued)]` in your `app` crate registers itself, so `listen_at_dispatch` would run it twice: mark its event `#[event(at_dispatch)]` instead, which runs the event's other listeners at dispatch too, inside the transaction, where their error fails the dispatch.
 - Work for every organization, as stancl's `tenants:run` does it, as a scheduled command's, is `execute` in a loop over the organizations that aren't trashed or suspended:
 
 ```rust
@@ -422,8 +423,9 @@ for organization in Organization::query().filter(active).get().await? {
 - **API clients** authenticate with a bearer token, as [laravel-sanctum](https://crates.io/crates/laravel-sanctum)'s, and name the organization with the `X-Organization` header. `IdentifyOrganization` checks the token's user as it does the session's, so put it after Sanctum's `authenticate::<User>()`; without a session, a request that names no organization is a `404`, and a token of someone who isn't a member a `403`:
 
 ```rust
-// Cargo.toml: laravel-sanctum = "0.4", with `impl laravel_sanctum::HasApiTokens for User {}`
-// (it takes an `i64` key, which the package takes too)
+// Cargo.toml: laravel-sanctum, its release for laravel-rust 0.5, with
+// `impl laravel_sanctum::HasApiTokens for User { type Token = laravel_sanctum::PersonalAccessToken; }`
+// (its token model takes an `i64` key, which the package takes too)
 use laravel_sanctum::authenticate;
 
 // routes/api.rs: curl -H "Authorization: Bearer $TOKEN" -H "X-Organization: acme" localhost:8000/api/invoices
@@ -566,7 +568,7 @@ CREATE ROLE app LOGIN PASSWORD 'secret' CREATEDB;   -- NOSUPERUSER NOBYPASSRLS, 
 ALTER DATABASE app OWNER TO app;
 ```
 
-- **Refuse to start instead of warning**, so a `DATABASE_URL` left on the hosting provider's owner role, or a scoped table left out of the `rls::enable` migrations, fails the deploy, naming each such table, with `require_row_level_security()` in place of `row_level_security()`, or `ORGANIZATION_REQUIRE_RLS=true` in production's environment. A command that must run as the owner, as `migrate`, starts with `ORGANIZATION_REQUIRE_RLS=false`, which also lets a development database's superuser start. Warning stays the default in 0.4; turn it on in production. It does nothing on MySQL and SQLite.
+- **Refuse to start instead of warning**, so a `DATABASE_URL` left on the hosting provider's owner role, or a scoped table left out of the `rls::enable` migrations, fails the deploy, naming each such table, with `require_row_level_security()` in place of `row_level_security()`, or `ORGANIZATION_REQUIRE_RLS=true` in production's environment. A command that must run as the owner, as `migrate`, starts with `ORGANIZATION_REQUIRE_RLS=false`, which also lets a development database's superuser start. Warning stays the default; turn it on in production. It does nothing on MySQL and SQLite.
 
 ```rust
 providers.add(OrganizationServiceProvider::<User>::new().require_row_level_security());
@@ -1182,13 +1184,14 @@ app.get("http://acme.localhost/categories").acting_as(&owner).await.assert_ok();
 
 ## Limits
 
-What a package can't do on Laravel Rust 0.4.0, in short. Each one, the tests that pin it down, and the upstream hook that would lift it are in [`docs/scoping.md`](docs/scoping.md):
+What a package can't do on Laravel Rust 0.5.0, in short. Each one, the tests that pin it down, and the upstream hook that would lift it are in [`docs/scoping.md`](docs/scoping.md):
 
 - **Model reads aren't scoped automatically:** `Invoice::all()`, `find`, `refresh` and plain route binding fail with `UnscopedQuery`. Use `scoped()`, `tenant_scope()` and `Scoped<M>`.
 - **A queued job runs in its organization only with `InOrganization`** in its `middleware`, since a package can't act when a job starts; and it can't carry a scoped model, which the worker reloads by key alone: carry its key and read it with `scoped()`.
 - **Hook-less inserts are refused** inside a tenant: use `create!([..])`, or `without_organization_scope`.
 - **Raw SQL** must compare the tenant column, unqualified or qualified with the table's name; an alias, as `i.organization_id`, isn't recognized, and the query fails closed.
 - **Row-level security** is set per request, job and `execute`, in a transaction, not per query, and code across organizations runs in `rls::bypass`.
+- **An event a transaction holds inside `execute`** runs its listeners after `execute`'s work, outside its organization, and in the outer one when the transaction is an outer one: [run them at dispatch](#the-current-organization), with `listen_at_dispatch` or `#[event(at_dispatch)]`.
 - **With a database for each organization**, code in an organization's request reaches the central tables with `central(|| ..)`, and an organization's table can't share its name with a central table the application queries, since the guard knows a query's table, not its model.
 - **Files** are prefixed paths on the existing disks, not a custom disk.
 

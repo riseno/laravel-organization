@@ -6,6 +6,7 @@ mod common;
 use std::sync::Mutex;
 
 use common::{Invoice, Task, organization, user};
+use laravel::event::{Event, listener};
 use laravel::model::create;
 use laravel::queue::{Queueable, job};
 use laravel::testing::prelude::*;
@@ -605,4 +606,130 @@ async fn a_job_may_be_deleted_when_its_tenant_is_missing_and_wait_out_a_suspensi
     work(&app).await;
     assert_eq!(recorded("suspended, released"), ["ran"]);
     assert_eq!(laravel::db::table("jobs").count().await.unwrap(), 0);
+}
+
+/// An event an organization's work dispatches.
+#[derive(Event, Queueable)]
+pub struct Pinged {
+    pub tag: String,
+}
+
+/// The same, with every listener run as it's dispatched.
+#[derive(Event, Queueable)]
+#[event(at_dispatch)]
+pub struct PingedAtDispatch {
+    pub tag: String,
+}
+
+/// Records, under the event's tag and `how`, the organization current when a listener runs.
+fn record_organization(tag: &str, how: &str) {
+    let organization = Organization::current().map(|organization| organization.name);
+    record(format!("{tag}, {how}"), format!("{organization:?}"));
+}
+
+/// A queued listener with `InOrganization`, registered with `listen`, as discovery registers one.
+pub struct HeldListener;
+
+#[listener(queued)]
+impl HeldListener {
+    fn middleware(_: &Pinged) -> InOrganization {
+        InOrganization
+    }
+
+    async fn handle(event: Event<Pinged>) {
+        record_organization(&event.tag, "held");
+    }
+}
+
+/// The same, registered with `listen_at_dispatch`.
+pub struct AtDispatchListener;
+
+#[listener(queued)]
+impl AtDispatchListener {
+    fn middleware(_: &Pinged) -> InOrganization {
+        InOrganization
+    }
+
+    async fn handle(event: Event<Pinged>) {
+        record_organization(&event.tag, "at dispatch");
+    }
+}
+
+/// A queued listener of the `#[event(at_dispatch)]` event, registered with `listen`.
+pub struct EventAtDispatchListener;
+
+#[listener(queued)]
+impl EventAtDispatchListener {
+    fn middleware(_: &PingedAtDispatch) -> InOrganization {
+        InOrganization
+    }
+
+    async fn handle(event: Event<PingedAtDispatch>) {
+        record_organization(&event.tag, "event at dispatch");
+    }
+}
+
+fn database_queue_with_listeners() -> Application {
+    common::configure()
+        .with_env("QUEUE_CONNECTION", "database")
+        .with_events(|events, _| {
+            events
+                .listen(HeldListener)
+                .listen_at_dispatch(AtDispatchListener)
+                .listen(EventAtDispatchListener)
+                .listen(async |event: Event<Pinged>| {
+                    record_organization(&event.tag, "not queued");
+                });
+        })
+        .create()
+}
+
+/// A queued listener of an event dispatched inside `execute` runs in its organization when it runs
+/// at dispatch, by `listen_at_dispatch` or `#[event(at_dispatch)]`: its job is made then, and pushed
+/// once the transaction commits. Otherwise a transaction holds the event, and laravel-rust 0.5.0
+/// makes the job when it commits, outside `execute`'s work: in none when the work's own transaction
+/// (or row-level security's) commits, and in the outer organization when an outer transaction does,
+/// as the README says, and so does a listener that isn't queued. A fix in laravel-rust fails the
+/// held assertions.
+#[laravel::test(app = database_queue_with_listeners)]
+async fn a_queued_listener_runs_in_executes_organization_when_it_runs_at_dispatch(
+    app: Application,
+) {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let globex = organization("Globex", &taylor).await;
+    let dispatch = |tag: &str| {
+        let tag = tag.to_owned();
+        async move {
+            Pinged { tag: tag.clone() }.dispatch().await?;
+            PingedAtDispatch { tag }.dispatch().await
+        }
+    };
+
+    acme.execute(|| dispatch("plain")).await.unwrap();
+    acme.execute(|| laravel::db::transaction(async |_| dispatch("its own transaction").await))
+        .await
+        .unwrap();
+    acme.make_current();
+    laravel::db::transaction(async |_| globex.execute(|| dispatch("an outer transaction")).await)
+        .await
+        .unwrap();
+    Organization::forget_current();
+    work(&app).await;
+
+    let (acme, globex, none) = (r#"Some("Acme")"#, r#"Some("Globex")"#, "None");
+    for (tag, held, theirs) in [
+        ("plain", acme, acme),
+        ("its own transaction", none, acme),
+        ("an outer transaction", acme, globex),
+    ] {
+        assert_eq!(recorded(&format!("{tag}, held")), [held], "{tag}");
+        assert_eq!(recorded(&format!("{tag}, not queued")), [held], "{tag}");
+        assert_eq!(recorded(&format!("{tag}, at dispatch")), [theirs], "{tag}");
+        assert_eq!(
+            recorded(&format!("{tag}, event at dispatch")),
+            [theirs],
+            "{tag}"
+        );
+    }
 }

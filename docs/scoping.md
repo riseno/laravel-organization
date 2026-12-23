@@ -101,6 +101,12 @@ organization table that runs off the current organization's database.
   `middleware`: the framework gives a package no hook when a job starts, so the package can't
   reload the organization for every job. Its payload carries the organization's and project's
   keys, and a job without the middleware runs in none, failing closed with `JobNotInOrganization`.
+- An event dispatched inside `execute` in a transaction, row-level security's or the work's own,
+  waits for the commit, which runs its listeners after `execute`'s work, outside its organization:
+  a queued listener's job is made then, and carries no organization, or the outer one when the
+  transaction is an outer one, as a request's around `globex.execute(..)`. A listener run at
+  dispatch, with `listen_at_dispatch` or `#[event(at_dispatch)]`, runs inside `execute`, and its
+  job is still pushed at the commit. `tests/jobs.rs` pins both.
 - `insert` runs no hooks, and the guard sees its placeholders, not the values they bind, so it
   can't fill in or check the tenant: inside a tenant, it's refused rather than trusted.
 - A model with hooks of its own calls the package's last, with nothing awaited after them: what
@@ -178,7 +184,7 @@ which commits; one that looked up a code commits either way, so the lookup's cou
 
 ## Upstream hooks
 
-What a package can't do on Laravel Rust 0.4.0, and the hook in `laravel-rust-database` that would
+What a package can't do on Laravel Rust 0.5.0, and the hook in `laravel-rust-database` that would
 let it:
 
 - **Scoping every model query.** Have `model::__query::<M>()`, which every model query starts from
@@ -213,3 +219,8 @@ let it:
   on the existing disks.
 - **Acting when a job starts.** A `queue::before(|job| ..)` hook, as Laravel's `Queue::before`,
   would let the package reload every job's organization, with no `InOrganization` to list.
+- **Making a held event's queued listeners' jobs at dispatch.** `queue::dispatch` makes a job
+  with the context's values when it's called and pushes it at the commit; a held event's queued
+  listeners could do the same, or after-commit work could keep the values it was registered
+  with. Either would let listeners of an event dispatched inside `execute` run in its
+  organization without `listen_at_dispatch`.

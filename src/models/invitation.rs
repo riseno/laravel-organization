@@ -1,4 +1,3 @@
-use std::net::{IpAddr, Ipv6Addr};
 use std::ops::{Deref, DerefMut};
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -592,18 +591,9 @@ async fn count_code_lookup(request: &Request) -> laravel::Result<()> {
         let user = format!("laravel_organization:codes:user:{user}");
         rate_limit::attempt(&user, per_user).await??;
     }
-    let ip = format!("laravel_organization:codes:ip:{}", network(request.ip()));
+    let ip = format!("laravel_organization:codes:ip:{}", request.ip_network());
     rate_limit::attempt(&ip, per_ip).await??;
     Ok(())
-}
-
-/// An address as the code limits count it: an IPv6 one by its /64, which one host has to itself
-/// and may send from any address of.
-fn network(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from(u128::from(ip) & !u128::from(u64::MAX))),
-        ip => ip,
-    }
 }
 
 /// An invitation just made, with its token in plain text, as Sanctum's `NewAccessToken` has: the
