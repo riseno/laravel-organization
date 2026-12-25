@@ -11,7 +11,7 @@ use laravel::db::{self, col};
 use laravel::event::Event;
 use laravel::foundation::{Host, ServiceProvider};
 use laravel::http::Request;
-use laravel::model::{Created, Deleted, Updated, create, update};
+use laravel::model::{Created, Deleted, Model, Updated, create, update};
 use laravel::rate_limit::Limit;
 use laravel::time::ToSpan;
 use serde_json::json;
@@ -20,6 +20,7 @@ use crate::console::{
     CreateOrganization, ListOrganizations, MakeKeys, MigrateOrganizations, PurgeOrganizations,
     VerifyDomains,
 };
+use crate::http::members::{self, Registered};
 use crate::http::middleware::RememberSession;
 use crate::models::membership::Membership;
 use crate::scoping::isolation;
@@ -64,6 +65,8 @@ pub struct OrganizationServiceProvider<U> {
     /// `ORGANIZATION_REQUIRE_RLS` says otherwise.
     require_rls: bool,
     code_limits: (Limit, Limit),
+    /// The members guard.
+    members: Option<Registered>,
     users: PhantomData<fn() -> U>,
 }
 
@@ -88,6 +91,7 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
             rls: false,
             require_rls: false,
             code_limits: (Limit::per_hour(10), Limit::per_hour(50)),
+            members: None,
             users: PhantomData,
         }
     }
@@ -288,6 +292,25 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
         self.code_limits = (per_user, per_ip);
         self
     }
+
+    /// Signs in members kept in each organization's database, as stancl's tenant `users`, with
+    /// [`MemberAuth`](crate::MemberAuth) and [`AuthenticateMember`](struct@crate::AuthenticateMember):
+    /// a model of yours that derives `Authenticatable`, which `#[in_organization_database]` keeps
+    /// there, or `#[belongs_to_organization]` keeps to its organization in a shared database.
+    ///
+    /// ```no_run
+    /// # use laravel::model::model;
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # impl laravel_organization::HasOrganizations for User {}
+    /// # #[laravel_organization::in_organization_database]
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct Member { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// let provider = laravel_organization::OrganizationServiceProvider::<User>::new().members::<Member>();
+    /// ```
+    #[must_use]
+    pub fn members<M: Model + Authenticatable<Id = <M as Model>::Key>>(mut self) -> Self {
+        self.members = Some(Registered::of::<M>());
+        self
+    }
 }
 
 impl<U: HasOrganizations + Authenticatable> Default for OrganizationServiceProvider<U> {
@@ -323,8 +346,12 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
             fake_dns: Mutex::default(),
             rls: self.rls,
             code_limits: self.code_limits,
+            members: self.members,
             test_copy: OnceLock::new(),
         });
+        if let Some(members) = self.members {
+            (members.register)(app);
+        }
         // A refusal's message is the end user's; what the developer can do goes to the log...
         app.errors().render(|error: &Error, _: &Request, _| {
             if let Some(hint) = error.hint() {
@@ -500,6 +527,9 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
             crate::rls::warn_when_it_cant_hold();
         }
         if self.isolation.scopes_rows() {
+            if let Some(members) = &self.members {
+                members::check(members).map_err(|message| laravel::abort_with(500, message))?;
+            }
             db::manager().before_executing(scope::guard);
             db::manager().listen(scope::inserted);
         } else {
@@ -584,6 +614,8 @@ pub(crate) struct Tenancy {
     pub(crate) rls: bool,
     /// How many code lookups a user, then an IP address, may make.
     pub(crate) code_limits: (Limit, Limit),
+    /// The members guard, if the application signs members in.
+    pub(crate) members: Option<Registered>,
     /// The name of the copy of the central database that `refresh_database` gave the test, once
     /// it's read, which organizations' databases are named after.
     pub(crate) test_copy: OnceLock<Option<String>>,

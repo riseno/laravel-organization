@@ -2,4 +2,5 @@
 //! context that hold it.
 
 pub(crate) mod current;
+pub(crate) mod members;
 pub(crate) mod middleware;

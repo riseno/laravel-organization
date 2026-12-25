@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+No migrations, and nothing changes for applications that don't use it.
+
+- A members guard, for members kept in each organization's database, as stancl's tenant `users`, in place of the README's hand-written `RequestGuard`. `.members::<Member>()` on the provider registers the model; `MemberAuth<Member>`, a handler argument, signs members in with `attempt(email, &password)` or `login(&member)` and out with `logout()`, as `Auth<User>` does users; `AuthenticateMember` lets through the member signed in to the current organization, whom `Authenticated<Member>` gives. The session keeps the member's key under the organization's, and the sign-in binds it to the organization, as `ScopeSession` does, so the same session at another organization is the `403` `SessionOfAnotherOrganization`. The sign-in regenerates the session, `attempt` takes as long when no member matches, and a new password signs a member out of their other sessions.
+- `AuthenticateMember` sends a browser guest to the organization's own `/login`, on its host, not the application's `#[auth::page(login)]`, and back with `Redirect::intended`; `AuthenticateMember::redirect_guests_to("/o/{organization}/login")` for routes the path names.
+- In a shared database, members are a `#[belongs_to_organization]` model and sign in to their organization alone; a member model in one table for every organization stops the boot there.
+- The README says how to seed organizations' rows: `laravel db:seed` runs in one transaction, so an organization it creates gets its database once that commits; seed its rows in `DatabasePerOrganization::seeder(..)` or a command.
+
+### Upgrading
+
+An application that copied the README's `Members` guard can keep it, or move to the helper: register the model with `.members::<Member>()`, put `AuthenticateMember` on the member routes in place of `ScopeSession` and `Authenticate::via::<Members>()`, and sign in with `MemberAuth<Member>`. The helper keeps members under its own session key, so members signed in through the old guard sign in again once.
+
 ## 0.5.0
 
 Released on 2026-12-23, for `laravel-rust` 0.5.0.

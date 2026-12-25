@@ -11,15 +11,18 @@ use futures_util::future::join_all;
 use laravel::auth::{Authenticatable, Authenticate, Authenticated, RememberToken, RequestGuard};
 use laravel::crypt::{Cipher, Encrypter};
 use laravel::event;
-use laravel::hash::PasswordHash;
-use laravel::http::Request;
-use laravel::model::{create, model};
+use laravel::foundation::ApplicationBuilder;
+use laravel::hash::{Password, PasswordHash};
+use laravel::http::{Json, Redirect, Request};
+use laravel::model::{self, create, model, update};
 use laravel::routing::Router;
 use laravel::testing::prelude::*;
+use laravel::validation::Valid;
 use laravel_organization::prelude::*;
 use laravel_organization::{
     OrganizationConfig, OrganizationServiceProvider, OrganizationSwitched, Resolver,
 };
+use serde::Serialize;
 use serde_json::json;
 
 struct World {
@@ -807,8 +810,7 @@ async fn a_scoped_session_is_its_organizations_alone_on_every_server() {
         .await;
 }
 
-/// A member of an organization's own database, as stancl's tenant `users` renamed `members`, whom
-/// the README's guard signs in.
+/// A member of an organization's own database, as stancl's tenant `users` renamed `members`.
 #[in_organization_database]
 #[model]
 #[derive(Authenticatable)]
@@ -821,137 +823,292 @@ pub struct Member {
     pub remember_token: Option<RememberToken>,
 }
 
-/// The README's guard: the member whose key the session keeps for this organization, in its
-/// database.
-pub struct Members;
-
-impl RequestGuard for Members {
-    type User = Member;
-
-    async fn user(&self, request: &mut Request) -> laravel::Result<Option<Member>> {
-        let Some(organization) = Organization::current() else {
-            return Ok(None);
-        };
-        match request
-            .session()?
-            .get::<i64>(&format!("members.{}", organization.id))
-        {
-            Some(id) => Member::find(id).await,
-            None => Ok(None),
-        }
-    }
+/// A member kept to their organization in a shared database.
+#[belongs_to_organization]
+#[model]
+#[derive(Authenticatable)]
+pub struct Agent {
+    pub id: i64,
+    pub organization_id: i64,
+    pub email: String,
+    #[serde(skip)]
+    pub password: PasswordHash,
+    #[serde(skip)]
+    pub remember_token: Option<RememberToken>,
 }
 
-/// The README's sign-in, once the member's password checks out: their key, for this organization
-/// alone, in a new session.
-async fn sign_in(
-    Current(organization): Current<Organization>,
-    request: Request,
-) -> laravel::Result<&'static str> {
-    let session = request.session()?;
-    session.regenerate()?;
-    session.put(&format!("members.{}", organization.id), 1);
-    Ok("signed in")
+#[laravel::input]
+#[validate(anyone)]
+pub struct MemberLogin {
+    #[validate(required, email)]
+    email: String,
+    #[validate(required)]
+    password: Password,
 }
 
-fn members_routes(route: &mut Router) {
-    route
-        .post("/members/sign-in", sign_in)
-        .middleware((IdentifyOrganization::guests(), ScopeSession));
-    route
-        .get(
-            "/members/me",
-            |Authenticated(member): Authenticated<Member>| async move { member.email },
-        )
-        .middleware((
-            IdentifyOrganization::guests(),
-            ScopeSession,
-            Authenticate::via::<Members>(),
-        ));
-    // A route of members that forgot `ScopeSession`, which the guard alone keeps to its own...
-    route
-        .get(
-            "/members/profile",
-            |Authenticated(member): Authenticated<Member>| async move { member.email },
-        )
-        .middleware((
-            IdentifyOrganization::guests(),
-            Authenticate::via::<Members>(),
-        ));
+/// The application's own login page, where the framework sends every other guest.
+#[laravel::auth::page(login)]
+async fn central_login() -> &'static str {
+    "the application's login"
 }
 
-/// Each organization's database with a member, and the README's guard on its routes.
+async fn member_login<M>(
+    auth: MemberAuth<M>,
+    Valid(form): Valid<MemberLogin>,
+) -> laravel::Result<Redirect>
+where
+    M: model::Model + Authenticatable<Id = <M as model::Model>::Key>,
+{
+    auth.attempt(&form.email, &form.password).await?;
+    Ok(Redirect::intended(member_home, ()))
+}
+
+async fn member_logout<M>(auth: MemberAuth<M>) -> laravel::Result<&'static str>
+where
+    M: model::Model + Authenticatable<Id = <M as model::Model>::Key>,
+{
+    auth.logout()?;
+    Ok("signed out")
+}
+
+async fn member_me<M: Authenticatable + Serialize>(
+    Authenticated(member): Authenticated<M>,
+) -> Json<M> {
+    Json(member)
+}
+
+async fn member_home() -> &'static str {
+    "home"
+}
+
+fn member_routes<M>(route: &mut Router)
+where
+    M: model::Model + Authenticatable<Id = <M as model::Model>::Key> + Serialize,
+{
+    route.get("/auth/login", central_login);
+    route
+        .middleware(IdentifyOrganization::guests())
+        .group(|route| {
+            route.post("/members/login", member_login::<M>);
+            route.post("/members/logout", member_logout::<M>);
+            route.middleware(AuthenticateMember).group(|route| {
+                route.get("/members/me", member_me::<M>);
+                route.get("/members/home", member_home);
+            });
+            route
+                .get("/o/{organization}/members/me", member_me::<M>)
+                .middleware(AuthenticateMember::redirect_guests_to(
+                    "/o/{organization}/login",
+                ));
+        });
+}
+
+/// The app with its members' routes for `M`, and the application's own login page.
+fn with_member_routes<M>(app: ApplicationBuilder) -> Application
+where
+    M: model::Model + Authenticatable<Id = <M as model::Model>::Key> + Serialize,
+{
+    app.with_auth(|auth, _| {
+        auth.discover(env!("CARGO_CRATE_NAME"));
+    })
+    .with_routing(|routing, _| {
+        routing.web(member_routes::<M>);
+    })
+    .create()
+}
+
+/// Each organization's database with its members.
 fn with_members() -> Application {
-    common::per_organization_with(OrganizationServiceProvider::new().isolation(isolation()))
-        .with_routing(|routing, _| {
-            routing.web(members_routes);
-        })
-        .with_services(|app| {
-            app.instance(Members);
-        })
-        .create()
+    let provider = OrganizationServiceProvider::new().isolation(isolation());
+    with_member_routes::<Member>(common::per_organization_with(provider.members::<Member>()))
 }
 
-/// The README's members: signed in on Acme's host, the guard finds them in Acme's database, and
-/// their session is refused on Globex's, whose member has the same key.
+/// A shared database, with each organization's agents.
+fn with_agents() -> Application {
+    let provider = OrganizationServiceProvider::new().members::<Agent>();
+    with_member_routes::<Agent>(common::configure_with(provider))
+}
+
+/// Dana of Acme and Sam of Globex, whose passwords are `secret`, sign in to their organization
+/// alone, and a guest goes to the organization's login page.
+async fn members_sign_in_to_their_organization_alone(app: &Application) {
+    let host = |slug: &str| format!("{slug}.example.test");
+    let login = |slug: &str, email: &str, password: &str| {
+        app.post("/members/login")
+            .header("host", host(slug))
+            .header("accept", "application/json")
+            .json(json!({ "email": email, "password": password }))
+    };
+
+    // A guest goes to Acme's login, not the application's, and comes back after it...
+    let guest = app.get("/members/me").header("host", host("acme")).await;
+    guest.assert_redirect_to("http://acme.example.test/login");
+    app.get("/members/me")
+        .header("host", host("acme"))
+        .header("accept", "application/json")
+        .await
+        .assert_unauthorized();
+    login("acme", "dana@acme.test", "wrong")
+        .await
+        .assert_invalid(&["email"]);
+    login("acme", "sam@globex.test", "secret")
+        .await
+        .assert_invalid(&["email"]);
+    let dana = login("acme", "dana@acme.test", "secret")
+        .with_cookies_from(&guest)
+        .await;
+    dana.assert_redirect_to("http://acme.example.test/members/me");
+    // ...in a session of its own, so whoever gave her the guest's has no sign-in...
+    app.get("/members/me")
+        .header("host", host("acme"))
+        .with_cookies_from(&guest)
+        .await
+        .assert_redirect_to("http://acme.example.test/login");
+
+    app.get("/members/me")
+        .header("host", host("acme"))
+        .with_cookies_from(&dana)
+        .await
+        .assert_ok()
+        .assert_see("dana@acme.test");
+    // Her session at Globex, whose member has her key in its own database, or its own number...
+    app.get("/members/me")
+        .header("host", host("globex"))
+        .with_cookies_from(&dana)
+        .await
+        .assert_forbidden()
+        .assert_see("This session is for another organization.")
+        .assert_dont_see("sam@globex.test");
+    login("globex", "sam@globex.test", "secret")
+        .with_cookies_from(&dana)
+        .await
+        .assert_forbidden();
+
+    // Signed out, the session ends, and Sam signs in to Globex with it...
+    let signed_out = app
+        .post("/members/logout")
+        .header("host", host("acme"))
+        .with_cookies_from(&dana)
+        .await;
+    signed_out.assert_ok();
+    app.get("/members/me")
+        .header("host", host("acme"))
+        .with_cookies_from(&signed_out)
+        .await
+        .assert_redirect_to("http://acme.example.test/login");
+    let sam = login("globex", "sam@globex.test", "secret")
+        .with_cookies_from(&signed_out)
+        .await;
+    app.get("/members/me")
+        .header("host", host("globex"))
+        .with_cookies_from(&sam)
+        .await
+        .assert_ok()
+        .assert_see("sam@globex.test");
+}
+
+/// Members in each organization's database, both numbered 1, sign in to theirs alone, and a new
+/// password signs a member out.
 #[laravel::test(app = with_members)]
-async fn a_member_of_the_organizations_database_is_signed_in_there_alone(app: Application) {
+async fn a_member_of_the_organizations_database_signs_in_there_alone(app: Application) {
     let World { acme, globex, .. } = world().await;
+    let secret = laravel::hash::make("secret").await.unwrap();
+    for (organization, email) in [(&acme, "dana@acme.test"), (&globex, "sam@globex.test")] {
+        let member = organization
+            .execute(|| {
+                create!(Member {
+                    email: email,
+                    password: secret.clone()
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(member.id, 1);
+    }
+    members_sign_in_to_their_organization_alone(&app).await;
+
+    let dana = app
+        .post("/members/login")
+        .header("host", "acme.example.test")
+        .json(json!({ "email": "dana@acme.test", "password": "secret" }))
+        .await;
+    let changed = laravel::hash::make("changed").await.unwrap();
+    acme.execute(|| async {
+        let mut dana = Member::find_or_fail(1).await?;
+        update!(dana { password: changed }).await
+    })
+    .await
+    .unwrap();
+    app.get("/members/me")
+        .header("host", "acme.example.test")
+        .with_cookies_from(&dana)
+        .await
+        .assert_redirect_to("http://acme.example.test/login");
+}
+
+/// Agents in one table sign in to their organization alone, an agent moved to another is signed
+/// out, and a guest of a route the path names goes to the path's login page.
+#[laravel::test(app = with_agents)]
+async fn a_member_signs_in_to_their_organization_alone_in_a_shared_database(app: Application) {
+    let World { acme, globex, .. } = world().await;
+    let secret = laravel::hash::make("secret").await.unwrap();
     for (organization, email) in [(&acme, "dana@acme.test"), (&globex, "sam@globex.test")] {
         organization
-            .execute(|| async {
-                laravel::db::default_connection()?
-                    .schema()
-                    .create("members", |table| {
-                        table.id();
-                        table.string("email");
-                        table.string("password");
-                        table.string("remember_token").nullable();
-                    })
-                    .await?;
-                laravel::db::table("members")
-                    .insert(laravel::db::values! { email: email, password: "" })
-                    .await
+            .execute(|| {
+                create!(Agent {
+                    email: email,
+                    password: secret.clone()
+                })
             })
             .await
             .unwrap();
     }
-    let host = |slug: &str| format!("{slug}.example.test");
-    let signed_in = app
-        .post("/members/sign-in")
-        .header("host", host("acme"))
-        .await;
+    members_sign_in_to_their_organization_alone(&app).await;
 
+    app.get("/o/acme/members/me")
+        .await
+        .assert_redirect_to("http://example.test/o/acme/login");
+    let dana = app
+        .post("/members/login")
+        .header("host", "acme.example.test")
+        .json(json!({ "email": "dana@acme.test", "password": "secret" }))
+        .await;
+    without_organization_scope(
+        laravel::db::table("agents")
+            .filter(laravel::db::col("email").eq("dana@acme.test"))
+            .update(laravel::db::values! { organization_id: globex.id }),
+    )
+    .await
+    .unwrap();
     app.get("/members/me")
-        .header("host", host("acme"))
-        .with_cookies_from(&signed_in)
+        .header("host", "acme.example.test")
+        .with_cookies_from(&dana)
         .await
-        .assert_ok()
-        .assert_see("dana@acme.test");
-    app.get("/members/me")
-        .header("host", host("globex"))
-        .header("accept", "application/json")
-        .with_cookies_from(&signed_in)
+        .assert_redirect_to("http://acme.example.test/login");
+}
+
+/// A shared database keeps a plain model's members in one table for every organization, which
+/// would sign each in to all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_database_refuses_members_in_one_table() {
+    let shared = |provider: OrganizationServiceProvider<User>| async {
+        common::configure_with(provider)
+            .create()
+            .boot()
+            .await
+            .map_err(|error| error.to_string())
+    };
+
+    let refused = shared(OrganizationServiceProvider::new().members::<Member>())
         .await
-        .assert_forbidden()
-        .assert_dont_see("sam@globex.test");
-    app.get("/members/me")
-        .header("host", host("globex"))
-        .header("accept", "application/json")
+        .unwrap_err();
+    assert!(
+        refused.contains("mark it `#[belongs_to_organization]`"),
+        "{refused}"
+    );
+    shared(OrganizationServiceProvider::new().members::<Agent>())
         .await
-        .assert_unauthorized();
-    app.get("/members/profile")
-        .header("host", host("acme"))
-        .with_cookies_from(&signed_in)
-        .await
-        .assert_see("dana@acme.test");
-    app.get("/members/profile")
-        .header("host", host("globex"))
-        .header("accept", "application/json")
-        .with_cookies_from(&signed_in)
-        .await
-        .assert_unauthorized()
-        .assert_dont_see("sam@globex.test");
+        .unwrap();
 }
 
 /// The README's API guard: the user an `Authorization: Bearer` token names, here a key encrypted

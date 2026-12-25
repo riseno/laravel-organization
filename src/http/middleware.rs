@@ -484,16 +484,24 @@ pub struct ScopeSession;
 impl Middleware for ScopeSession {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let organization = current::organization().ok_or(Error::NoCurrentOrganization)?;
-        let session = request.session()?;
-        match session.get::<i64>(SCOPED_TO) {
-            None => session.put(SCOPED_TO, organization.id),
-            Some(id) if id != organization.id => {
-                return Err(Error::SessionOfAnotherOrganization.into());
-            }
-            Some(_) => {}
-        }
+        scope_session(request.session()?, &organization, true)?;
         Ok(next.run(request).await)
     }
+}
+
+/// Refuses a session bound to another organization than `organization`, and binds one bound to
+/// none to it when `bind`.
+pub(crate) fn scope_session(
+    session: &Session,
+    organization: &Organization,
+    bind: bool,
+) -> Result<(), Error> {
+    match session.get::<i64>(SCOPED_TO) {
+        None if bind => session.put(SCOPED_TO, organization.id),
+        Some(id) if id != organization.id => return Err(Error::SessionOfAnotherOrganization),
+        _ => {}
+    }
+    Ok(())
 }
 
 tokio::task_local! {

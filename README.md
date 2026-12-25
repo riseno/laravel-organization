@@ -60,9 +60,10 @@ Invoice::without_organization_scope().get().await?;    // every organization's, 
 // A database for each organization, which `laravel organization:migrate` keeps up to date
 providers.add(OrganizationServiceProvider::<User>::new().isolation(
     DatabasePerOrganization::new().migrations(tenant_migrations()).seeder(tenant),
-));
+).members::<Member>());                                         // members in its database sign in to it
 route.middleware(IdentifyOrganization::guests()).group(|route| { // login, SSO: no user yet
-    route.post("/login", login).middleware(ScopeSession);        // binds the session to it
+    route.post("/login", login);                                  // auth.attempt(..), auth: MemberAuth<Member>
+    route.get("/", home).middleware(AuthenticateMember);          // a guest goes to its own /login
 });
 #[in_organization_database]
 #[model]
@@ -110,7 +111,7 @@ laravel migrate
 - The package's migrations are named `0001_01_02_*`, so they run after the framework's `0001_01_01_*` ones and before the application's own, whatever their dates: a migration of yours can reference `organizations` or `projects` in a foreign key.
 - `use laravel_organization::prelude::*;` brings the traits and types into scope.
 - The default `database` feature is the whole package, through the application's driver, such as `laravel-rust`'s `database-postgres`. The `inertia` feature shares the current organization and project with Inertia pages.
-- The provider's builder turns on the rest, each in its section: [`roles`](#members-and-roles), [`permissions`](#permissions), [`plans`](#plans), [`isolation`](#a-database-for-each-organization), [`row_level_security`](#row-level-security), [`dns`](#custom-domains) and [`invitation_code_limits`](#invitations).
+- The provider's builder turns on the rest, each in its section: [`roles`](#members-and-roles), [`permissions`](#permissions), [`plans`](#plans), [`isolation`](#a-database-for-each-organization), [`members`](#members-in-each-organizations-database), [`row_level_security`](#row-level-security), [`dns`](#custom-domains) and [`invitation_code_limits`](#invitations).
 
 ## Organizations and projects
 
@@ -632,6 +633,28 @@ DatabasePerOrganization::new()
     .seeder(tenant)
 ```
 
+- `laravel db:seed` runs every seeder in one transaction, and an organization it creates gets its database only once that commits, so a seeder that creates Acme and then writes in Acme's database fails with "database `app_organization1` does not exist". Seed the organizations in `db:seed`, and their rows in `.seeder(..)`, which runs in each new organization's database once it's made, or in a command of your own, which creates outside a transaction:
+
+```rust
+// database/seeders/mod.rs: `laravel db:seed` creates the organizations...
+#[seeder]
+pub async fn run() -> laravel::Result<()> {
+    let owner = User::first_where(User::email.eq("owner@example.com")).await?.unwrap();
+    create!(Organization { name: "Acme", owner_id: owner.id }).await?;
+    Ok(())
+}
+
+// ...and `.seeder(tenant)` gives each its rows, in its database, once `db:seed` commits.
+#[seeder]
+pub async fn tenant() -> laravel::Result<()> {
+    let organization = Organization::current().expect("the seeder runs as the organization");
+    let email = format!("admin@{}.test", organization.slug);
+    let password = laravel::hash::make("password").await?;
+    Member::first_or_create(Member::email.eq(email.as_str()), create!(Member { email: email.as_str(), password })).await?;
+    Ok(())
+}
+```
+
 ### Tables only in each organization's database
 
 A plain model whose table is in each organization's database, with no `organization_id`, takes `#[in_organization_database]` above `#[model]`; scoped models' tables count already. A query of one on another database fails, rather than read a central table of the same name:
@@ -704,46 +727,58 @@ pub struct Member {
 }
 ```
 
-They sign in with a guard of your own, since Laravel Rust has one session guard, for the central users. Each organization's members are numbered from 1, so the session keeps a member's key for the organization they signed in to, and the guard reads the current organization's alone: a session copied to another organization's host signs no one in there. `ScopeSession` binds the session to the organization of the first request through it too, and refuses it at another's with the `403` `SessionOfAnotherOrganization`:
+They sign in with the package's members guard, since Laravel Rust has one session guard, for the central users. Register the model with `.members::<Member>()`, sign members in and out with `MemberAuth<Member>`, as `Auth<User>` does users, and put `AuthenticateMember` on their routes, as `Authenticate` on users':
 
 ```rust
-// src/http/guards.rs: the member whose key the session keeps for this organization, in its database
-#[singleton]
-pub struct Members;
-
-impl RequestGuard for Members {
-    type User = Member;
-
-    async fn user(&self, request: &mut Request) -> laravel::Result<Option<Member>> {
-        let Some(organization) = Organization::current() else {
-            return Ok(None);
-        };
-        match request.session()?.get::<i64>(&format!("members.{}", organization.id)) {
-            Some(id) => Member::find(id).await,
-            None => Ok(None),
-        }
-    }
-}
+// src/app.rs
+providers.add(
+    OrganizationServiceProvider::<User>::new()
+        .isolation(DatabasePerOrganization::new().migrations(tenant_migrations()))
+        .members::<Member>(),
+);
 
 // src/routes/web.rs
 route.middleware(IdentifyOrganization::guests()).group(|route| {
     route.get("/login", login_form);
-    route.post("/login", login).middleware(ScopeSession); // binds the session before sign-in
+    route.post("/login", login);
+    route.post("/logout", logout);
+    route.middleware(AuthenticateMember).group(|route| {
+        route.get("/", dashboard);
+    });
 });
-route
-    .middleware((IdentifyOrganization::guests(), ScopeSession, Authenticate::via::<Members>()))
-    .group(|route| { /* .. */ });
 
-// In `login`, once the member's password checks out:
-let session = request.session()?;
-session.regenerate()?; // a new id, still bound to the organization
-session.put(&format!("members.{}", organization.id), member.id); // for this organization alone
+// src/http/handlers/members.rs
+#[laravel::input]
+#[validate(anyone)]
+pub struct MemberLogin {
+    #[validate(required, email)]
+    email: String,
+    #[validate(required)]
+    password: Password,
+}
+
+pub async fn login(auth: MemberAuth<Member>, Valid(form): Valid<MemberLogin>) -> laravel::Result<Redirect> {
+    auth.attempt(&form.email, &form.password).await?; // or `auth.login(&member)?` once SSO says who
+    Ok(Redirect::intended(dashboard, ()))
+}
+
+pub async fn logout(auth: MemberAuth<Member>) -> laravel::Result<Redirect> {
+    auth.logout()?;
+    Ok(Redirect::to("/login"))
+}
+
+pub async fn dashboard(Authenticated(member): Authenticated<Member>) -> String {
+    format!("Hello, {}", member.email)
+}
 ```
 
-- Keep the member's key under the organization's id, as above, in every route that signs a member in, SSO's too: a key alone, as `member_id`, would sign the member with that number in at every organization whose routes the session reaches without `ScopeSession`.
-- Put `ScopeSession` on the login route, so the session is bound before anyone signs in, and on every route of members. Keep the sign-out route, which calls `session.invalidate()`, out of it, so a session refused here can end.
-- Central users' routes don't take it, since they switch organizations in one session.
-- A session cookie that every subdomain shares, with `SESSION_DOMAIN=.example.com`, is bound to one organization too: a member signed in to Acme is refused at Globex's login until they sign out.
+- `attempt` finds the member by their `email`, or the field marked `#[auth(username)]`, in the current organization, and checks the password, taking as long when no member has it. A failed attempt is the validation error "These credentials do not match our records." on that field.
+- Each organization's members are numbered from 1, so the session keeps a member's key under the organization they signed in to, and the guard reads the current organization's alone. The sign-in binds the session to the organization too, as `ScopeSession` does, so the same session at another organization's member routes or login is the `403` `SessionOfAnotherOrganization`: a member signed in to Acme is refused at Globex until they sign out, even with a cookie that every subdomain shares, as with `SESSION_DOMAIN=.example.com`.
+- The sign-in gives the session a new id, which prevents session fixation, and a new password signs the member out of their other sessions, as the framework's session guard does.
+- `logout` ends the session. Keep the sign-out route out of `AuthenticateMember`, so a session refused there can end.
+- A browser guest at a member route goes to the organization's own `/login`, on its host, and back to the page with `Redirect::intended` after signing in; the application's `#[auth::page(login)]` is for its users. A JSON client gets a `401`. On routes the `path` resolver names, `AuthenticateMember::redirect_guests_to("/o/{organization}/login")` sends guests to the organization's login there, `{organization}` its slug.
+- In a [shared database](#scoped-models), members are a `#[belongs_to_organization]` model, with an `organization_id`, and sign in to theirs alone the same way. A model kept in one table for every organization, without it, stops the application from starting there, as it would sign each member in to all of them.
+- Central users' routes take none of this, since they switch organizations in one session.
 - The package's members are the central users' memberships, so `organization:list`'s Members column and `organization.members()` count those, as the owner, not the members in each organization's database.
 
 ### Pools and connections

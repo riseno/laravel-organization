@@ -96,6 +96,7 @@ pub use events::{
     OwnershipTransferred, ProjectCreated, ProjectRestored, ProjectTrashed, RoleChanged,
 };
 pub use http::current::{Current, without_organization_scope};
+pub use http::members::{AuthenticateMember, MemberAuth};
 pub use http::middleware::{IdentifyOrganization, RequirePermission, RequireRole, ScopeSession};
 pub use models::audit::Audit;
 pub use models::domains::{Dns, Domain, Domains, FakeDns, SystemDns, TxtRecord};
@@ -255,12 +256,12 @@ pub use laravel_organization_macros::in_organization_database;
 /// ```
 pub mod prelude {
     pub use crate::{
-        BelongsToProject, BelongsToTenant, Current, HasOrganizations, HasSettings,
-        IdentifyOrganization, Impersonate, InOrganization, Invitation, Organization,
-        OrganizationChannels, OrganizationPolicy, OrganizationRules, Project, ProjectPolicy,
-        ProtectFromImpersonation, RequirePermission, RequireRole, Role, ScopeSession, Scoped,
-        Tenant, belongs_to_organization, belongs_to_project, central, in_organization_database,
-        without_organization_scope,
+        AuthenticateMember, BelongsToProject, BelongsToTenant, Current, HasOrganizations,
+        HasSettings, IdentifyOrganization, Impersonate, InOrganization, Invitation, MemberAuth,
+        Organization, OrganizationChannels, OrganizationPolicy, OrganizationRules, Project,
+        ProjectPolicy, ProtectFromImpersonation, RequirePermission, RequireRole, Role,
+        ScopeSession, Scoped, Tenant, belongs_to_organization, belongs_to_project, central,
+        in_organization_database, without_organization_scope,
     };
 }
 
