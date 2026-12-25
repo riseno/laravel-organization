@@ -112,7 +112,7 @@ pub use policies::{OrganizationPolicy, ProjectPolicy};
 pub use role::Role;
 pub use scoping::isolation::{DatabasePerOrganization, Isolation, SharedDatabase, central};
 pub use scoping::scope::{BelongsToProject, BelongsToTenant, Scoped};
-pub use scoping::validation::OrganizationRules;
+pub use scoping::validation::{OrganizationRules, OrganizationSlug};
 pub use service_provider::OrganizationServiceProvider;
 pub use tenancy::auto_join::AutoJoin;
 pub use tenancy::broadcast::OrganizationChannels;

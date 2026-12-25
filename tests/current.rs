@@ -132,6 +132,42 @@ async fn the_session_keeps_the_organization_switched_to(app: Application) {
         .assert_json(slugs(Some("globex"), None));
 }
 
+/// A page without `IdentifyOrganization`, as an account page, reads the organization the session
+/// keeps: the first with nothing switched to, then the one switched to, and none for a user in
+/// no organization.
+#[laravel::test(app = common::create)]
+async fn a_page_without_the_middleware_reads_the_sessions_organization(app: Application) {
+    let World {
+        taylor,
+        acme,
+        globex,
+    } = world().await;
+    let dana = user("Dana").await;
+
+    // The session keeps the fallback, as `IdentifyOrganization`'s resolver does...
+    let first = app.get("/account").acting_as(&taylor).await;
+    first
+        .assert_ok()
+        .assert_json(json!({ "organization": "acme" }))
+        .assert_session_has("organization_id", acme.id);
+    let switched = app
+        .post(format!("/organizations/{}/switch", globex.slug))
+        .with_cookies_from(&first)
+        .acting_as(&taylor)
+        .await;
+    app.get("/account")
+        .with_cookies_from(&switched)
+        .acting_as(&taylor)
+        .await
+        .assert_ok()
+        .assert_json(json!({ "organization": "globex" }));
+    app.get("/account")
+        .acting_as(&dana)
+        .await
+        .assert_ok()
+        .assert_json(json!({ "organization": null }));
+}
+
 #[laravel::test(app = common::create)]
 async fn the_session_prefers_the_personal_organization(app: Application) {
     let taylor = user("Taylor").await;

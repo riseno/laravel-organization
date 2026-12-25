@@ -251,8 +251,53 @@ async fn name(
     config: &OrganizationConfig,
     user: Option<i64>,
 ) -> laravel::Result<Option<Named>> {
+    let named = match resolver {
+        Resolver::Domain | Resolver::Subdomain => {
+            return name_by_host(resolver, &request.host(), config).await;
+        }
+        Resolver::Path => request
+            .route("organization")
+            .map(|slug| Named::Slug(slug.to_owned())),
+        Resolver::Header => request
+            .header(config.header.as_str())
+            .map(|slug| Named::Slug(slug.to_owned())),
+        Resolver::Session => match (user, request.session()) {
+            (Some(user), Ok(session)) => from_session(session, user)
+                .await?
+                .map(|organization| Named::Organization(Box::new(organization))),
+            _ => None,
+        },
+    };
+    Ok(named)
+}
+
+/// The organization the first of the configured `domain` and `subdomain` resolvers that names one
+/// for `host` names, if it isn't trashed.
+pub(crate) async fn find_by_host(host: &str) -> laravel::Result<Option<Organization>> {
+    let config = laravel::config().section::<OrganizationConfig>().clone();
+    for resolver in &config.resolvers {
+        match name_by_host(*resolver, host, &config).await? {
+            Some(Named::Organization(organization)) => return Ok(Some(*organization)),
+            Some(Named::Slug(slug)) => {
+                return active()
+                    .filter(Organization::slug.eq(slug.as_str()))
+                    .first()
+                    .await;
+            }
+            None => {}
+        }
+    }
+    Ok(None)
+}
+
+/// What the `domain` or `subdomain` resolver names for `host`; the others name nothing by it.
+async fn name_by_host(
+    resolver: Resolver,
+    host: &str,
+    config: &OrganizationConfig,
+) -> laravel::Result<Option<Named>> {
     // Domains are kept in lower case, and a client other than a browser may not lower the host...
-    let host = request.host().to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
     let domain = config.domain.clone().unwrap_or_else(app_host);
     let named = match resolver {
         Resolver::Domain => {
@@ -278,28 +323,17 @@ async fn name(
             }
             _ => None,
         },
-        Resolver::Path => request
-            .route("organization")
-            .map(|slug| Named::Slug(slug.to_owned())),
-        Resolver::Header => request
-            .header(config.header.as_str())
-            .map(|slug| Named::Slug(slug.to_owned())),
-        Resolver::Session => match user {
-            Some(user) => from_session(request, user)
-                .await?
-                .map(|organization| Named::Organization(Box::new(organization))),
-            None => None,
-        },
+        Resolver::Path | Resolver::Header | Resolver::Session => None,
     };
     Ok(named)
 }
 
 /// The organization in the session, if the user is still a member, else their personal one, else
 /// the first they joined, which the session keeps from then on.
-async fn from_session(request: &Request, user: i64) -> laravel::Result<Option<Organization>> {
-    let Ok(session) = request.session() else {
-        return Ok(None);
-    };
+pub(crate) async fn from_session(
+    session: &Session,
+    user: i64,
+) -> laravel::Result<Option<Organization>> {
     let organizations = membership::organizations_of(user).await?;
     let chosen = session
         .get::<i64>(SESSION_KEY)

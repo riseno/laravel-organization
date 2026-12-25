@@ -130,7 +130,7 @@ assert_eq!(website.owner_id, user.user_id()); // the organization's owner unless
 
 - Each has a name, a slug made from the name, an owner, `settings` (a JSON object), soft deletes and timestamps.
 - A slug is unique: among organizations for an organization, within its organization for a project. A taken one gets `-2`, `-3` and so on. Two servers creating one name at once may both pick the same free one: the database keeps it unique, so the later insert fails with its unique violation, a 500, and trying the create again gets the next slug.
-- A slug is lowercase letters, digits and dashes, since it goes in URLs, subdomains, headers and file names. One made from the name is transliterated to ASCII first, as Laravel's `Str::slug` does, so "Café Noir" is `cafe-noir`, "Großbäckerei Müller" `grossbackerei-muller` and "北京烤鸭" `bei-jing-kao-ya`, and is `organization` when nothing is left. One you give, at a create or a rename, fails with `InvalidSlug` unless it's those already.
+- A slug is lowercase letters, digits and dashes, since it goes in URLs, subdomains, headers and file names. One made from the name is transliterated to ASCII first, as Laravel's `Str::slug` does, so "Café Noir" is `cafe-noir`, "Großbäckerei Müller" `grossbackerei-muller` and "北京烤鸭" `bei-jing-kao-ya`, and is `organization` when nothing is left. One you give, at a create or a rename, fails with `InvalidSlug` unless it's those already; a form checks it first with `#[validate(required, OrganizationSlug, unique(Organization::slug))]`.
 - Route model binding finds both by slug, as in `/{organization}/projects/{project}`.
 - `Project::scoped()` reads the current organization's projects that aren't trashed, as Laravel's soft deletes do; `Project::with_trashed()` reads them all, and `Project::only_trashed()` the trashed ones.
 - Trashing, suspending, purging and exporting are under [Lifecycle](#lifecycle).
@@ -311,7 +311,7 @@ pub async fn accept(user: Authenticated<User>, Params(token): Params<String>) ->
 A guest signs up, or logs in, from the page and comes back to accept, with the address an email invitation was sent to. `POST /invitations/{token}/decline` with `decline()` is the page's other button.
 
 - **Tokens:** the database keeps only a SHA-256 of each one. `send()` and `create()` return a `NewInvitation`, which, like Sanctum's `NewAccessToken`, holds the token once, as `plain_text_token` and in `url()`, and dereferences to the stored `Invitation`. Show or email it then: it can't be read back later, and a lost link is replaced with a new one.
-- **The email:** `send` emails the link with the `organization::mail.invitation` view, on `laravel::mail`; put your own at `resources/views/vendor/organization/mail/invitation.html`.
+- **The email:** `send` emails the link with the `organization::mail.invitation` view, on `laravel::mail`, as "Taylor invited you to join Acme as admin.", the inviter by the `name` column of the user `invited_by` names; put your own at `resources/views/vendor/organization/mail/invitation.html`, where `InvitationMail`'s fields are the view's, `inviter` among them.
 - **Lifetime and URL:** `ORGANIZATION_INVITATION_LIFETIME` (7 days) and `ORGANIZATION_INVITATION_URL` with the token (`/invitations/{token}`).
 - **Accepting** checks that the invitation is open and unexpired, that an email invitation is for the user's `email`, that they aren't a member already, and the [plan's seats](#plans). The database closes an email invitation or a code in the join's own transaction, so it's used once on any number of servers, and a link revoked meanwhile lets no one in. Joins to one organization take turns under a cache lock too, so two people can't both take its last seat, and someone accepting a link twice at once joins once; across servers that needs a shared cache store, such as `database` or `redis`.
 - **Managing:** `decline()` turns down an email invitation or a code, `revoke()` withdraws any kind, and `acme.invitations().filter(Invitation::is_pending())` lists the open ones; neither closes an invitation the database has closed already, as one accepted since the copy was read. Inviting a member, or an address with a pending invitation, is refused.
@@ -381,6 +381,8 @@ It tries each resolver in `ORGANIZATION_RESOLVERS` order, and the first that nam
 Organization::current();                   // the request's organization, or None
 Project::current();
 user.switch_to(&acme).await?;              // for the session resolver, on `web` routes
+user.current_organization().await?;        // the session's, on a page without IdentifyOrganization
+Organization::find_by_host(&request.host()).await?; // the host's, in `web` middleware before it
 acme.execute(|| async { /* .. */ Ok(()) }).await?; // as Acme, then back
 acme.make_current();                       // and Organization::forget_current(), not its database
 ```
@@ -394,6 +396,18 @@ acme.make_current();                       // and Organization::forget_current()
 - The route's `{project}` or the `X-Project` header names the current project, within the organization.
 - `Current<Organization>` fails closed, with `NoCurrentOrganization`.
 - Views get `organization` and `project`. With the `inertia` feature, Inertia pages get what names them as shared props: the organization's `id`, `name`, `slug` and `personal`, and the project's `id`, `name` and `slug`, not their settings.
+- Inertia resolves a lazy prop (`inertia::lazy`, `try_lazy`, `defer`, `optional`, `once`) once the route's middleware is done: `Organization::current()` still names the organization, but the request is off [its database](#a-database-for-each-organization) and out of [row-level security](#row-level-security)'s transaction by then. A lazy prop that reads the organization's tables reads them in `execute`:
+
+```rust
+pub async fn notes(Current(organization): Current<Organization>) -> Page {
+    inertia::render("Notes", props! {
+        notes => inertia::try_lazy(move || async move {
+            organization.execute(|| Note::scoped().pluck(Note::body)).await
+        }),
+    })
+}
+```
+
 - A queued job runs in the organization and project it was dispatched in when its `middleware` returns `InOrganization`. Its payload carries their keys alone, and each attempt reads them again, so the job sees them as they are when it runs. When either has been trashed or deleted since, the job fails for good with `TenantGone`, as a job whose model is gone fails, and with `Suspended` when the organization is suspended. A job without `InOrganization` runs in no organization, and its scoped queries fail with `JobNotInOrganization`.
 
 ```rust
@@ -572,7 +586,7 @@ providers.add(OrganizationServiceProvider::<User>::new().row_level_security());
 
 - `rls::enable` adds a policy that keeps the rows of the organization the setting `laravel_organization.organization_id` names; a project model's are its organization's projects'. When it names none, a query of the table fails, with "No organization is set for row-level security, which protects `invoices`: run this inside `organization.execute(..)`, a request behind `IdentifyOrganization` or ..", rather than come back empty, so code that needs `execute` or `rls::bypass` is found the first time it runs.
 - With `row_level_security()`, each request behind `IdentifyOrganization` runs in a transaction that sets it first, so even a query inside `without_organization_scope` gets only the request's organization's rows, and a write of another's is refused. Each attempt of a job with `InOrganization`, `execute`'s work, a purge and an export run in one too, and roll back when they fail.
-- A request that ends in an error rolls back what it wrote, as Laravel's `DB::transaction` does for an exception: a handler's `Err`, as `abort(..)`, a failed validation or a `?`, or a panic. A response the handler returns commits, whatever its status, so a write that must stand when the request fails, as a count of failed attempts, answers with its own `4xx` response rather than an error. With a `database` cache store on the default connection, the cache's writes, a rate limit's counts among them, are in the request's transaction too: a code lookup's count stands, as the request commits whatever it wrote once it looked up a code, but for counts of your own, return the response, or keep the cache on Redis.
+- A request that ends in an error rolls back what it wrote, as Laravel's `DB::transaction` does for an exception: a handler's `Err`, as `abort(..)`, a failed validation or a `?`, or a panic. A response the handler returns commits, whatever its status. A write that must stand when the request fails, as a sign-in link claimed so it works once or a count of failed attempts, calls `rls::commit_even_on_error()` once it's written, so the request commits whatever it ends in, with all it wrote, but for a panic; or it answers with its own `4xx` response rather than an error. With a `database` cache store on the default connection, the cache's writes, a rate limit's counts among them, are in the request's transaction too: a code lookup calls it, so its count stands; for counts of your own, call it too, or keep the cache on Redis.
 - Code that reads or writes across organizations, as a scheduled command, a job without `InOrganization`, a request outside `IdentifyOrganization`, a seeder or a data migration, runs inside `rls::bypass`, which turns the policy and the guard off for its work; without it, its queries of a protected table fail. An `execute` inside it is held to its organization again:
 
 ```rust

@@ -43,9 +43,11 @@ async fn an_email_invitation_is_sent_and_accepted() {
     mail.assert_sent_where::<InvitationMail>(|sent| {
         sent.has_to("dana@example.com")
             && sent.subject() == "You're invited to join Acme"
-            && sent
-                .html()
-                .is_some_and(|html| html.contains(&invitation.url()) && html.contains("as admin"))
+            && sent.mailable().inviter.as_deref() == Some("Taylor")
+            && sent.html().is_some_and(|html| {
+                html.contains(&invitation.url())
+                    && html.contains("Taylor invited you to join Acme as admin.")
+            })
     });
 
     let dana = user("Dana").await;
@@ -83,8 +85,11 @@ async fn the_email_says_when_the_invitation_expires_to_the_minute_in_utc() {
         .unwrap()
         .strftime("%Y-%m-%d %H:%M UTC");
     mail.assert_sent_where::<InvitationMail>(|sent| {
-        sent.html()
-            .is_some_and(|html| html.contains(&format!("expires on {expires}.")))
+        sent.mailable().inviter.is_none()
+            && sent.html().is_some_and(|html| {
+                html.contains(&format!("expires on {expires}."))
+                    && html.contains("You've been invited to join Acme as member.")
+            })
     });
 }
 

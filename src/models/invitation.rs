@@ -453,6 +453,8 @@ struct Options {
     role: Role,
     expires_in: Option<Span>,
     invited_by: Option<i64>,
+    /// The inviter's name, for the email.
+    inviter: Option<String>,
     metadata: Option<serde_json::Value>,
 }
 
@@ -463,6 +465,7 @@ impl Options {
             role: Role::Member,
             expires_in: None,
             invited_by: None,
+            inviter: None,
             metadata: None,
         }
     }
@@ -584,7 +587,7 @@ fn normalized_code(code: &str) -> String {
 /// Counts a code lookup against the request's user, then its IP address, refusing one past either
 /// limit: a user past theirs uses none of what the address leaves the others behind it.
 async fn count_code_lookup(request: &Request) -> laravel::Result<()> {
-    crate::rls::keep_writes();
+    crate::rls::commit_even_on_error();
     let tenancy = service_provider::tenancy().await?;
     let (per_user, per_ip) = tenancy.code_limits;
     if let Some(user) = (tenancy.users.current)(request).await? {
@@ -759,7 +762,8 @@ macro_rules! options {
                 self
             }
 
-            /// Who invites, which the invitation keeps as `invited_by`.
+            /// Who invites, which the invitation keeps as `invited_by`, and its email names by
+            /// their `name` column.
             ///
             /// ```no_run
             /// # use laravel_organization::HasOrganizations;
@@ -769,6 +773,7 @@ macro_rules! options {
             /// ```
             pub fn invited_by(mut self, user: &impl HasOrganizations) -> Self {
                 self.options.invited_by = Some(user.user_id());
+                self.options.inviter = crate::user::text_column(user, "name");
                 self
             }
 
@@ -817,10 +822,15 @@ impl PendingInvitation {
     pub async fn send(self) -> laravel::Result<NewInvitation> {
         let organization = self.options.organization.clone();
         let email = self.email.clone();
+        let inviter = self.options.inviter.clone();
         let invitation =
             service_provider::one_join_at_a_time(&organization, || self.store()).await?;
         if let Err(error) = mail::to(email.as_str())
-            .send(InvitationMail::new(organization.name.clone(), &invitation))
+            .send(InvitationMail::new(
+                organization.name.clone(),
+                inviter,
+                &invitation,
+            ))
             .await
         {
             // So that sending again doesn't find it pending...
@@ -932,6 +942,9 @@ impl PendingInviteCode {
 pub struct InvitationMail {
     /// The organization's name.
     pub organization: String,
+    /// The `name` of the user who invites, when
+    /// [`invited_by`](PendingInvitation::invited_by) named one who has it.
+    pub inviter: Option<String>,
     /// The address it's for.
     pub email: String,
     /// The role it gives.
@@ -943,9 +956,10 @@ pub struct InvitationMail {
 }
 
 impl InvitationMail {
-    fn new(organization: String, invitation: &NewInvitation) -> Self {
+    fn new(organization: String, inviter: Option<String>, invitation: &NewInvitation) -> Self {
         Self {
             organization,
+            inviter,
             email: invitation.email.clone().unwrap_or_default(),
             role: invitation.role.to_string(),
             url: invitation.url(),

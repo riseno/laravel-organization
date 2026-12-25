@@ -125,6 +125,32 @@ impl Organization {
         current::organization()
     }
 
+    /// The organization a host is for, as [`IdentifyOrganization`](struct@crate::IdentifyOrganization)'s
+    /// `domain` and `subdomain` resolvers find it, those the configuration has: by a verified
+    /// custom domain, as `app.acme.com`, or as a subdomain of `ORGANIZATION_DOMAIN`, as
+    /// `acme.example.com`. Not a trashed one. For code that runs before the route's middleware, as
+    /// a `web` group middleware that reads the organization's settings; it makes nothing current.
+    ///
+    /// ```no_run
+    /// use laravel::http::Request;
+    /// use laravel_organization::prelude::*;
+    ///
+    /// # async fn example(request: Request) -> laravel::Result<()> {
+    /// let lifetime = match Organization::find_by_host(&request.host()).await? {
+    ///     Some(organization) => organization.settings().get("session_lifetime")?,
+    ///     None => None,
+    /// };
+    /// let minutes: u64 = lifetime.unwrap_or(120);
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The database's errors.
+    pub async fn find_by_host(host: &str) -> laravel::Result<Option<Self>> {
+        central(|| crate::http::middleware::find_by_host(host)).await
+    }
+
     /// The key of the organization the queued job was dispatched in, which its payload carries:
     /// in its `failed` hook too, which the queue runs outside
     /// [`InOrganization`](struct@crate::InOrganization), where [`current`](Self::current) is none;

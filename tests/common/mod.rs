@@ -492,6 +492,7 @@ fn routes(route: &mut Router) {
             route.get("/rls/invoices", rls_invoices);
             route.post("/rls/failing-write", failing_write);
             route.post("/rls/answered-write", answered_write);
+            route.post("/rls/kept-write", kept_write);
             route.get("/rls/codes/{code}", show_code);
             route.get("/exports/download", download_export);
             route.post("/jobs/dispatch", dispatch_job);
@@ -499,6 +500,10 @@ fn routes(route: &mut Router) {
             route.post("/members/{member}/remove", remove_member);
             #[cfg(feature = "inertia")]
             route.get("/page", page);
+            #[cfg(feature = "inertia")]
+            route.get("/notes/page", notes_page);
+            #[cfg(feature = "inertia")]
+            route.get("/notes/page/outside-execute", notes_page_outside_execute);
         });
     // Before sign-in: the organization by its host, path or header, without a user...
     route
@@ -543,6 +548,7 @@ fn routes(route: &mut Router) {
         .middleware(IdentifyOrganization);
     route.middleware(Authenticate).group(|route| {
         route.post("/organizations/{organization}/switch", switch);
+        route.get("/account", account);
         route.get("/me", me);
         route.get("/banner", banner);
         route.post("/impersonation/leave", leave_impersonation::<User>);
@@ -663,6 +669,13 @@ pub async fn failing_write() -> laravel::Result<String> {
     Err(laravel::abort(422))
 }
 
+/// Writes an invoice it keeps, then fails, as a counted sign-in attempt does.
+pub async fn kept_write() -> laravel::Result<String> {
+    create!(Invoice { number: "K-1" }).await?;
+    laravel_organization::rls::commit_even_on_error();
+    Err(laravel::abort(422))
+}
+
 /// Writes an invoice, then answers a `429` itself, as an attempt counter does.
 pub async fn answered_write() -> laravel::Result<(StatusCode, &'static str)> {
     create!(Invoice { number: "A-2" }).await?;
@@ -715,6 +728,34 @@ impl laravel::inertia::Middleware for Inertia {}
 #[cfg(feature = "inertia")]
 pub async fn page() -> laravel::inertia::Page {
     laravel::inertia::render("Dashboard", laravel::inertia::props! {})
+}
+
+/// A page whose lazy prop reads the organization's notes in `execute`, as the README says.
+#[cfg(feature = "inertia")]
+pub async fn notes_page(Current(organization): Current<Organization>) -> laravel::inertia::Page {
+    laravel::inertia::render(
+        "Notes",
+        laravel::inertia::props! {
+            notes => laravel::inertia::try_lazy(move || async move {
+                organization
+                    .execute(|| Note::scoped().order_by(Note::id).pluck(Note::body))
+                    .await
+            }),
+        },
+    )
+}
+
+/// A page whose lazy prop reads them as it would in the handler.
+#[cfg(feature = "inertia")]
+pub async fn notes_page_outside_execute() -> laravel::inertia::Page {
+    laravel::inertia::render(
+        "Notes",
+        laravel::inertia::props! {
+            notes => laravel::inertia::try_lazy(|| async {
+                Note::scoped().order_by(Note::id).pluck(Note::body).await
+            }),
+        },
+    )
 }
 
 pub async fn invoices() -> laravel::Result<Json<Vec<String>>> {
@@ -849,6 +890,14 @@ pub async fn switch(
 ) -> laravel::Result<&'static str> {
     user.switch_to(&organization).await?;
     Ok("switched")
+}
+
+/// The organization the session keeps, on a page without `IdentifyOrganization`.
+pub async fn account(user: Authenticated<User>) -> laravel::Result<Json<Value>> {
+    let organization = user.current_organization().await?;
+    Ok(Json(json!({
+        "organization": organization.map(|organization| organization.slug),
+    })))
 }
 
 pub async fn user(name: &str) -> User {

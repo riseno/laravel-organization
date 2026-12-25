@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.3
+
+Released on 2026-12-25, for `laravel-rust` 0.5.0.
+
+No migrations.
+
+- `rls::commit_even_on_error()` commits a request's row-level security transaction even if the request then ends in an error, for a write that must stand whatever the handler does next: a sign-in link claimed so it works once, a replay row, a lockout counter. All the request's writes stay, in its organization and on its one connection, as a code lookup's count already did; a panic still rolls them back. Only the package's code lookups could do this before (laravel-sso's security review, finding 10).
+- `InvitationMail.inviter` is the `name` of the user `invited_by` named, and the email says "Taylor invited you to join Acme as admin.", or "You've been invited to join Acme as admin." without one.
+- `OrganizationSlug`, a validation rule, refuses the slugs an organization or project refuses with `InvalidSlug`, so a form says so before the create: `#[validate(required, OrganizationSlug, unique(Organization::slug))]`, or `Rule::custom(OrganizationSlug)` in a `rules` function.
+- `user.current_organization()` is the organization the session keeps, as `IdentifyOrganization`'s session resolver picks it, for a page without that middleware, as an account page's organization switcher.
+- `Organization::find_by_host(host)` is the organization a host is for, by a verified custom domain or a subdomain, as `IdentifyOrganization`'s `domain` and `subdomain` resolvers find it, for code that runs before the route's middleware, as a `web` group middleware that reads the organization's settings.
+- The README says how a lazy Inertia prop reads an organization's tables: Inertia resolves it once the route's middleware is done, off the organization's database and outside row-level security's transaction, though `Organization::current()` still names the organization, so it reads them in `organization.execute(..)`.
+
+### Upgrading
+
+Nothing to change. `InvitationMail` gains a public field, which breaks only a struct literal of it, and the package builds it. A view of your own at `resources/views/vendor/organization/mail/invitation.html` can name the inviter with `{{ inviter }}`.
+
 ## 0.5.2
 
 Released on 2026-12-25, for `laravel-rust` 0.5.0.

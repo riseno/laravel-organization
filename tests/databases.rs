@@ -22,6 +22,34 @@ use laravel::time::ToSpan;
 use laravel_organization::prelude::*;
 use laravel_organization::{DatabasePerOrganization, OrganizationServiceProvider, Plan};
 
+/// Inertia resolves a lazy prop once the route's middleware is done, off the organization's
+/// database though `Organization::current()` still names it, so a lazy prop that reads the
+/// organization's tables runs in `organization.execute(..)`, as the README says.
+#[cfg(feature = "inertia")]
+#[laravel::test(app = per_organization)]
+async fn a_lazy_inertia_prop_reads_the_organizations_database_inside_execute(app: Application) {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    acme.execute(|| create!(Note { body: "Hello" }))
+        .await
+        .unwrap();
+    let page = |path| {
+        app.get(path)
+            .header("x-organization", "acme")
+            .header("x-inertia", "true")
+            .acting_as(&taylor)
+    };
+
+    page("/notes/page")
+        .await
+        .assert_inertia()
+        .equals("notes", json!(["Hello"]));
+    page("/notes/page/outside-execute")
+        .await
+        .assert_status(500)
+        .assert_see("this query runs on another one: the central database");
+}
+
 /// The framework's database stores, which name no connection, so the provider points them at the
 /// central one.
 fn with_database_stores() -> Application {

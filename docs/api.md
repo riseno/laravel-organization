@@ -15,7 +15,7 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | | `.isolation(impl Isolation)` | How tenants are kept apart: `SharedDatabase` by default, or `DatabasePerOrganization` |
 | | `.members::<Member>()` | Signs in members kept in each organization's database, a model that derives `Authenticatable`, with `MemberAuth` and `AuthenticateMember`; in a shared database it must be `#[belongs_to_organization]`, else the boot is refused |
 | | `.dns(impl Dns)` | Where custom domains' TXT records are looked up; `SystemDns` by default |
-| | `.row_level_security()` | Run requests, jobs with `InOrganization` and `execute` in a transaction that sets the organization for PostgreSQL's row-level security, which a request that ends in an error (an `Err`, abort or panic, not a response it returns, whatever its status) rolls back, but for one that looked up a code; refused at boot with `DatabasePerOrganization`; a server warns when it starts as a superuser or `BYPASSRLS` role, with a table's policy from before 0.4, or with one that doesn't apply to its role, as row-level security is off for the table or not forced on its owner, and when a scoped table but `projects` has no policy |
+| | `.row_level_security()` | Run requests, jobs with `InOrganization` and `execute` in a transaction that sets the organization for PostgreSQL's row-level security, which a request that ends in an error (an `Err`, abort or panic, not a response it returns, whatever its status) rolls back, but for one that called `rls::commit_even_on_error()`, as a code lookup does; refused at boot with `DatabasePerOrganization`; a server warns when it starts as a superuser or `BYPASSRLS` role, with a table's policy from before 0.4, or with one that doesn't apply to its role, as row-level security is off for the table or not forced on its owner, and when a scoped table but `projects` has no policy |
 | | `.require_row_level_security()` | `row_level_security()`, on a server that refuses to start on PostgreSQL where it would warn, naming each scoped table without a policy; `ORGANIZATION_REQUIRE_RLS` overrides it, `true` for `row_level_security()` alone and `false` for a command run as the owner, as `migrate`; nothing on MySQL and SQLite |
 | | `.invitation_code_limits(per_user, per_ip)` | How many code lookups a user, and an address, an IPv6 one by its /64, may make: `Limit::per_hour(10)` and `Limit::per_hour(50)` by default |
 | `HasOrganizations` | `impl HasOrganizations for User {}` | The user as a member; its key is a `UserKey`: the `u64` that `laravel new` generates, or an `i64` |
@@ -30,6 +30,7 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | `Organization` | `#[model]`: `id, owner_id, name, slug, personal, settings, deleted_at, suspended_at, created_at, updated_at` | Created with `create!(Organization { name, owner_id })`; slug from the name, transliterated to ASCII, unique, lowercase letters, digits and dashes; route key `slug` |
 | | `.projects()`, `.invitations()` | Relation queries |
 | | `Organization::current() -> Option<Organization>` | The current organization |
+| | `Organization::find_by_host(host).await -> Option<Organization>` | The organization a host is for, as the configured `domain` and `subdomain` resolvers find it, not trashed; for code before the route's middleware, as a `web` group middleware; it makes nothing current |
 | | `Organization::dispatched_in() -> Option<i64>` | The key of the organization the queued job was dispatched in, from its payload, in its `failed` hook too; elsewhere the current one's |
 | | `.make_current()`, `Organization::forget_current()` | Set or clear it, not the database: with `DatabasePerOrganization`, `execute` switches that |
 | | `.execute(\|\| work).await -> Result<T>` | Run `work`, which returns a `laravel::Result<T>`, as this organization, for `work` alone: `execute`s at once each see their own; a task `work` spawns doesn't |
@@ -82,6 +83,7 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | | `.is_member_of(&tenant) -> bool` | Any role there |
 | | `.owns(&organization) -> bool` | Is the owner |
 | | `.switch_to(&organization)` | Make it current and keep it in the session |
+| | `.current_organization() -> Option<Organization>` | The session's organization, as `IdentifyOrganization`'s session resolver picks it: the one switched to, else the personal one, else the first joined; for pages without the middleware |
 | | `.invitation_email() -> Option<String>` | The `email` column; override for another source |
 | `Role` | `Owner`, `Admin`, `Member`, `Custom(&'static str)` | Compares and stores by name; a form field that takes a configured role but `owner`, and fails another with "The selected role is invalid.", which the field's `invalid = ".."` replaces |
 | | `Role::custom(name)`, `.name()`, `Role::DEFAULT` | A role of your own, its name, the default list |
@@ -109,7 +111,7 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | | `.accept(&user) -> Member` | Join with its role; checks expiry, recipient, suspension, membership, seats; closes an email invitation or a code in the join's transaction, only while the database has it open, so it's used once on any servers. The page's `POST`, behind `Authenticate`: a guest signs up or logs in first |
 | | `.decline()`, `.revoke()` | Close it, only while the database has it open; a link can't be declined |
 | | `.is_link() -> bool` | A link, which many may accept |
-| `InvitationMail` | `#[derive(Mailable)]`: `organization, email, role, url, expires_on` | The email; view `organization::mail.invitation`. `expires_on` is in UTC, as `2026-12-16 14:30 UTC` |
+| `InvitationMail` | `#[derive(Mailable)]`: `organization, inviter, email, role, url, expires_on` | The email; view `organization::mail.invitation`. `inviter` is the `name` of the user `invited_by` named, if any. `expires_on` is in UTC, as `2026-12-16 14:30 UTC` |
 | `Organization` | `.auto_join(domain) -> AutoJoin` | Let verified addresses at a verified domain join; await to save |
 | | `.stop_auto_join(domain)` | Stop it |
 | `AutoJoin` | `.as_role(role)`, `.at_signup()` | `Role::Member` by default; join by themselves once verified |
@@ -182,6 +184,7 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | `OrganizationRules` | `Rule::unique_in_organization(M::column) -> Unique` | The framework's `unique`, within the current tenant; `ignore`, `filter` and `message` work on it |
 | | `Rule::exists_in_organization(M::column) -> Exists` | The framework's `exists`, within the current tenant |
 | | `#[validate(unique(M::column, filter = M::tenant_scope()))]` | The same, in an attribute; `exists` too |
+| `OrganizationSlug` | `ValidationRule`: `#[validate(OrganizationSlug)]`, `Rule::custom(OrganizationSlug)` | The rule organizations' and projects' slugs follow: lowercase letters, digits and dashes |
 | `Isolation` | `connection(&Organization) -> Option<String>`, `scopes_rows() -> bool`, `check()` | How tenants are kept apart |
 | | `async create_database(&Organization)`, `async migrate(&Organization) -> usize`, `async seed(&Organization)`, `async drop_database(&Organization)` | An organization's own database, if it has one; nothing by default |
 | `SharedDatabase` | `Isolation` | One database, rows scoped by their tenant column; the default |
@@ -190,6 +193,7 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | | `.seeder(tenant)` | A `#[seeder]` fn, run as the organization in a transaction on its database: after a new organization's migrations, and with `organization:migrate --seed` |
 | `central(\|\| work)` | `async fn -> output` | Run `work` on the central database, from inside an organization with its own |
 | `rls::enable(tx, table)`, `rls::disable(tx, table)` | migration helpers | Row-level security on a scoped model's table, by `laravel_organization.organization_id`; a query of it when that's unset, outside `rls::bypass`, fails with an error that says where to run it. Nothing on MySQL and SQLite |
+| `rls::commit_even_on_error()` | fn | Commit the request's transaction even if the request then ends in an error, for a write that must stand, as a claimed sign-in or a lockout count; all its writes stay, in its organization, on its connection; nothing outside a request behind `IdentifyOrganization` with row-level security |
 | `rls::bypass(\|\| work).await -> Result<T>` | fn | Run `work` past the policies and the guard, for code across organizations: a command, a job without `InOrganization`, a request outside `IdentifyOrganization`, a seeder, a data migration; an `execute` inside it is held to its organization again; `without_organization_scope` on MySQL and SQLite |
 
 ## Beyond the database
@@ -303,7 +307,7 @@ plain words. What the developer can do instead, as raising a plan's limit, is in
 | `UnknownRole { role, roles }` | 500 | A role that isn't configured, as an invitation's or a domain's that the application took out. A membership's loads instead, below every role and with no permissions |
 | `ProjectsTurnedOff` | 500 | Creating a project with `ORGANIZATION_PROJECTS=false` |
 | `NoEmail(type)` | 500 | The user type has no `email` for an email invitation |
-| `NoSession` | 500 | `switch_to` on a route without a session |
+| `NoSession` | 500 | `switch_to` or `current_organization` on a route without a session |
 | `SessionOfAnotherOrganization` | 403 | A route behind `ScopeSession` or `AuthenticateMember`, or a member's sign-in, with a session bound to another organization, as a session cookie copied to another organization's host |
 | `InvalidSetting { key, reason }` | 500 | A setting that doesn't decode as the type asked for |
 | `CannotImpersonate { organization }` | 403 | The policy doesn't let the user impersonate the member, or an impersonation reaches another organization |

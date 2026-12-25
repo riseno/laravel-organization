@@ -3,7 +3,7 @@
 
 {% block content %}
     <h1>Join {{ organization }}</h1>
-    <p>You've been invited to join {{ organization }} as {{ role }}.</p>
+    <p>{% if inviter %}{{ inviter }} invited you{% else %}You've been invited{% endif %} to join {{ organization }} as {{ role }}.</p>
 
     {{ mail.button("Accept the invitation", url) }}
 

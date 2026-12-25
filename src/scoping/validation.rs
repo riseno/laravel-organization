@@ -1,9 +1,10 @@
 use laravel::db::Value;
 use laravel::model::Column;
-use laravel::validation::{DatabaseRules, Exists, Rule, Unique};
+use laravel::validation::{DatabaseRules, Exists, Field, Rule, RuleError, Unique, ValidationRule};
 use serde::de::DeserializeOwned;
 
 use crate::BelongsToTenant;
+use crate::models::organization::check_slug;
 
 /// The `unique` and `exists` rules within the current tenant, for a scoped model's column, as
 /// the framework's [`DatabaseRules`] gives them for any table. The prelude imports it:
@@ -122,5 +123,38 @@ impl OrganizationRules for Rule {
         C: DeserializeOwned + Into<Value<'static>>,
     {
         Self::exists(column).filter(M::tenant_scope())
+    }
+}
+
+/// The rule an organization's or a project's slug follows: lowercase letters, digits and dashes,
+/// as `acme-inc`, since it goes in URLs, subdomains and database names. Creating one with another
+/// fails with [`Error::InvalidSlug`](crate::Error::InvalidSlug); this rule refuses it on the form
+/// first. Add `unique` for a slug that must be free:
+///
+/// ```no_run
+/// use laravel_organization::{Organization, OrganizationSlug};
+///
+/// #[laravel::input]
+/// #[validate(authenticated)]
+/// pub struct StoreOrganization {
+///     #[validate(required, max_length(255))]
+///     name: String,
+///     #[validate(required, OrganizationSlug, unique(Organization::slug))]
+///     slug: String,
+/// }
+/// ```
+///
+/// With [`Rules`](laravel::validation::Rules), it's `Rule::custom(OrganizationSlug)`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OrganizationSlug;
+
+impl ValidationRule for OrganizationSlug {
+    async fn validate(&self, field: &Field<'_>) -> Result<(), RuleError> {
+        match field.value.and_then(|value| value.as_str()) {
+            Some(slug) if check_slug(slug).is_ok() => Ok(()),
+            _ => Err(field.reject(
+                "The :attribute field must be lowercase letters, digits and dashes, as acme-inc.",
+            )),
+        }
     }
 }

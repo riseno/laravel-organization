@@ -376,4 +376,40 @@ pub trait HasOrganizations: Model<Key: UserKey> {
             .await
         }
     }
+
+    /// The organization the session keeps for the user, as Jetstream's `currentTeam`: the one
+    /// [`switch_to`](Self::switch_to) chose, else their personal one, else the first they
+    /// joined, as [`IdentifyOrganization`](struct@crate::IdentifyOrganization)'s session resolver
+    /// picks it. For a page without that middleware, as an account page's organization switcher;
+    /// behind it, [`Organization::current()`] is the one the request is for, which a subdomain or
+    /// the path may name instead. `None` when the user is in no organization.
+    ///
+    /// ```no_run
+    /// use laravel::auth::Authenticated;
+    /// use laravel_organization::HasOrganizations;
+    /// # use laravel::model::model;
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # impl HasOrganizations for User {}
+    ///
+    /// // GET /account
+    /// pub async fn account(user: Authenticated<User>) -> laravel::Result<String> {
+    ///     Ok(match user.current_organization().await? {
+    ///         Some(organization) => format!("Working in {}", organization.name),
+    ///         None => "Create your first organization".to_owned(),
+    ///     })
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`NoSession`](Error::NoSession) on a route without a session.
+    fn current_organization(
+        &self,
+    ) -> impl Future<Output = laravel::Result<Option<Organization>>> + Send {
+        let user = self.user_id();
+        async move {
+            let session = middleware::session().ok_or(Error::NoSession)?;
+            middleware::from_session(&session, user).await
+        }
+    }
 }

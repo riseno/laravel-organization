@@ -91,6 +91,43 @@ async fn a_host_in_capitals_names_its_organization(app: Application) {
     }
 }
 
+/// Outside `IdentifyOrganization`, as in a `web` group middleware, `find_by_host` finds the
+/// organization a host is for as the middleware's resolvers do, whatever its case, and none for
+/// an unverified domain, the application's own host, `www`, a deeper or unknown subdomain or a
+/// trashed organization's.
+#[laravel::test(app = common::create)]
+async fn find_by_host_names_the_organization_the_middleware_would() {
+    let dns = laravel_organization::dns::fake();
+    let (taylor, acme) = taylor_and_acme().await;
+    let mut domain = acme.domains().add("app.hosted-acme.com").await.unwrap();
+    dns.publish(domain.txt_record());
+    domain.verify().await.unwrap();
+    acme.domains().add("app.unverified-acme.com").await.unwrap();
+    let mut globex = organization("Globex", &taylor).await;
+    globex.trash().await.unwrap();
+
+    for (host, found) in [
+        ("App.Hosted-Acme.com", Some("acme")),
+        ("ACME.example.test", Some("acme")),
+        ("first.example.test", Some("first")),
+        ("app.unverified-acme.com", None),
+        ("example.test", None),
+        ("www.example.test", None),
+        ("app.acme.example.test", None),
+        ("nobody.example.test", None),
+        ("globex.example.test", None),
+    ] {
+        let organization = Organization::find_by_host(host).await.unwrap();
+        assert_eq!(
+            organization
+                .map(|organization| organization.slug)
+                .as_deref(),
+            found,
+            "{host}"
+        );
+    }
+}
+
 #[laravel::test(app = common::create)]
 async fn another_organizations_record_doesnt_verify_a_domain() {
     let dns = laravel_organization::dns::fake();

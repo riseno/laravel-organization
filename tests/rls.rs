@@ -127,6 +127,38 @@ async fn a_request_that_fails_rolls_its_writes_back(app: Application) {
     }
 }
 
+/// A request that calls `rls::commit_even_on_error` keeps its writes though it fails, in its
+/// organization: the next request that fails rolls back as ever, and Globex sees none of it.
+/// The test's one pinned connection would hang on a second one taken for the write.
+#[laravel::test(app = with_rls)]
+async fn a_request_that_commits_even_on_error_keeps_its_writes(app: Application) {
+    let (taylor, acme, globex) = world().await;
+
+    for path in ["/rls/kept-write", "/rls/failing-write"] {
+        app.post(path)
+            .header("x-organization", "acme")
+            .acting_as(&taylor)
+            .await
+            .assert_status(422);
+    }
+    let numbers = |organization: Organization| async move {
+        organization
+            .execute(|| {
+                Invoice::scoped()
+                    .order_by(Invoice::id)
+                    .pluck(Invoice::number)
+            })
+            .await
+            .unwrap()
+    };
+    if postgres() {
+        assert_eq!(numbers(acme).await, ["A-1", "K-1"]);
+    } else {
+        assert_eq!(numbers(acme).await, ["A-1", "K-1", "F-1"]);
+    }
+    assert_eq!(numbers(globex).await, ["G-1"]);
+}
+
 /// A code lookup counts in a request that fails, though the `database` cache store writes the
 /// count in the request's transaction: a code that finds nothing is a `404`, and past the
 /// user's limit a `429`.

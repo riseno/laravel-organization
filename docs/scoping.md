@@ -146,8 +146,8 @@ Each attempt of a job with `InOrganization`, and `execute`'s work, run in such a
 which rolls back when they fail; an `execute` inside a request or another `execute` is a savepoint
 that puts the outer organization back when it ends. A request's rolls back when it ends in an
 error, which `Response::error()` tells from a response the handler returned, whatever its status,
-which commits; one that looked up a code commits either way, so the lookup's count stands with a
-`database` cache store.
+which commits; one that called `rls::commit_even_on_error()` commits either way, as one that
+looked up a code does, so the lookup's count stands with a `database` cache store.
 
 - The policy lets no row through when no organization is set, and none in: the function it
   calls, `laravel_organization_id(table)`, which `rls::enable` creates, fails the statement with a
@@ -161,6 +161,22 @@ which commits; one that looked up a code commits either way, so the lookup's cou
   lets every row through for, and turns the guard off as `without_organization_scope` does; an
   `execute` inside it turns it off again for its own work. Migrations' DDL isn't held by the
   policy, so `migrate` itself needs no bypass.
+- A write that must stand though the request fails, as a sign-in link claimed so it works once,
+  a replay row or a lockout counter, calls `rls::commit_even_on_error()` once it's done. The
+  request's transaction then commits whatever it ends in, with every write in it, before the
+  call and after, on its one connection and in its organization, whose policy held each write.
+  A panic still rolls it back, and so does a failed `execute` or `db::transaction` inside it,
+  for what that wrote. A statement that fails aborts the transaction, which then can't commit,
+  so run one that may, as an insert into a unique index, in a `db::transaction`. It does
+  nothing in a job or an `execute` of their own, which commit when their work returns `Ok`.
+
+  ```rust
+  // POST /login: a wrong password is a `422` that keeps the attempt counted
+  create!(LoginAttempt { email: email.clone() }).await?;
+  rls::commit_even_on_error();
+  auth.attempt(&email, &password).await?;
+  ```
+
 - The guard stays the first line everywhere: the policy is behind it, for a query the guard lets
   through, as one inside `without_organization_scope`.
 - A request, job or `execute` holds its connection until it's done, a task it spawns with
@@ -227,3 +243,9 @@ let it:
   listeners could do the same, or after-commit work could keep the values it was registered
   with. Either would let listeners of an event dispatched inside `execute` run in its
   organization without `listen_at_dispatch`.
+- **Resolving an Inertia page's props inside a route's middleware.** Inertia's middleware, in the
+  `web` group, resolves a page's lazy props once the route's middleware is done, and the render
+  that does it is private to `inertia-laravel-rust`, so they run off the organization's database
+  and outside row-level security's transaction, though `Organization::current()` still names it.
+  A public `render(response)`, or a hook around a prop's resolution, would let
+  `IdentifyOrganization` resolve them in the organization, with no `execute` in the prop.

@@ -1,5 +1,5 @@
 //! The `unique` and `exists` rules within the current organization: another organization's rows
-//! don't count, and a rule that forgets the scope fails instead of reading them.
+//! don't count, and a rule that forgets the scope fails instead of reading them. And the slug rule.
 
 mod common;
 
@@ -7,8 +7,8 @@ use common::{Invoice, error, organization, user};
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel::validation::{DatabaseRules, Rule, Rules, ValidationError};
-use laravel_organization::Error;
 use laravel_organization::prelude::*;
+use laravel_organization::{Error, OrganizationSlug};
 use serde_json::json;
 
 struct World {
@@ -166,4 +166,33 @@ async fn a_plain_rule_names_the_fix() {
             .to_string()
             .contains("Rule::unique_in_organization")
     );
+}
+
+/// `OrganizationSlug` passes the slugs an organization may be created with, and refuses the rest
+/// with a message that says what a slug is.
+#[laravel::test(app = common::create)]
+async fn the_slug_rule_is_the_one_organizations_follow() {
+    let taylor = user("Taylor").await;
+    for slug in ["acme-inc", "acme2", "Acme", "acme_inc", "acme inc", "café"] {
+        let input = json!({ "slug": slug });
+        let rule = Rules::new()
+            .field("slug", [Rule::custom(OrganizationSlug)])
+            .validate(input.as_object().unwrap())
+            .await;
+        let created = create!(Organization {
+            name: "Acme",
+            slug,
+            owner_id: taylor.id,
+        })
+        .await;
+        assert_eq!(rule.is_ok(), created.is_ok(), "{slug:?}");
+        if let Err(ValidationError::Invalid(errors)) = rule {
+            assert!(
+                errors
+                    .to_string()
+                    .contains("lowercase letters, digits and dashes"),
+                "{errors}"
+            );
+        }
+    }
 }

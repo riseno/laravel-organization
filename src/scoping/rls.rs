@@ -27,7 +27,9 @@
 //! [`InOrganization`](struct@crate::InOrganization), and [`execute`](crate::Organization::execute)'s
 //! work, run in one too, and the package's purge and export set the organization they're for.
 //! Code that reads or writes every organization's rows, as a scheduled command's read across
-//! organizations or a data migration, runs inside [`bypass`].
+//! organizations or a data migration, runs inside [`bypass`]. A request that ends in an error
+//! rolls its writes back, unless one that must stand, as a counted attempt, called
+//! [`commit_even_on_error`].
 
 use std::cell::Cell;
 
@@ -210,7 +212,7 @@ pub(crate) async fn within<T>(
 }
 
 tokio::task_local! {
-    /// Whether the request's writes stand even if it fails, as [`keep_writes`] asks.
+    /// Whether the request's writes stand even if it fails, as [`commit_even_on_error`] asks.
     static KEPT: Cell<bool>;
 }
 
@@ -218,7 +220,7 @@ tokio::task_local! {
 /// an error, as Laravel's `DB::transaction` does for an exception: a handler's or a later
 /// middleware's `Err`, an abort or a panic, which the framework has already rendered as the
 /// response. A response the handler returns commits, whatever its status, as does a request
-/// that [`keep_writes`] marked.
+/// that [`commit_even_on_error`] marked.
 pub(crate) async fn within_request(
     organization_id: i64,
     work: impl Future<Output = Response>,
@@ -241,9 +243,41 @@ pub(crate) async fn within_request(
     failed.map_or(committed, Ok)
 }
 
-/// Keeps the request's writes, if it fails, as a counted code lookup needs: with a `database`
-/// cache store, the count is a write in the request's transaction.
-pub(crate) fn keep_writes() {
+/// Commits the request's transaction even if the request then ends in an error, for a write that
+/// must stand whatever the handler does next: a sign-in link claimed so it works once, a replay
+/// row, a lockout counter. With
+/// [`row_level_security`](crate::OrganizationServiceProvider::row_level_security), a request
+/// behind [`IdentifyOrganization`](struct@crate::IdentifyOrganization) runs in a transaction that
+/// an `Err` or an abort rolls back, so a refusal after the write would undo it.
+///
+/// ```no_run
+/// use laravel::model::create;
+/// use laravel_organization::rls;
+/// # use laravel::model::model;
+/// # #[laravel_organization::belongs_to_organization]
+/// # #[model]
+/// # pub struct LoginAttempt { pub id: i64, pub organization_id: i64, pub email: String }
+///
+/// # async fn example(email: String, password_matches: bool) -> laravel::Result<()> {
+/// // POST /login
+/// create!(LoginAttempt { email }).await?;
+/// rls::commit_even_on_error();
+/// if !password_matches {
+///     // The attempt stays counted...
+///     return Err(laravel::abort(422));
+/// }
+/// # Ok(()) }
+/// ```
+///
+/// The request's writes are one transaction, so all of them stay, before the call and after:
+/// call it once the write that must stand is done. They stay the request's organization's, which
+/// the policies held them to, and it takes no other connection. A panic still rolls them back;
+/// so does a failed `execute` or `db::transaction` inside the request, for what it wrote, and a
+/// statement that fails aborts the transaction, which then can't commit: run one that may fail,
+/// as an insert into a unique index, in a `db::transaction`. Outside such a request it does
+/// nothing: a job's and an `execute`'s transaction commits when its work returns `Ok`, and on
+/// MySQL and SQLite, or without row-level security, a request's writes stand anyway.
+pub fn commit_even_on_error() {
     let _ = KEPT.try_with(|kept| kept.set(true));
 }
 

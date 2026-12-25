@@ -393,9 +393,9 @@ pub enum Error {
         /// The table.
         table: String,
     },
-    /// `switch_to` ran outside a route with a session.
+    /// `switch_to` or `current_organization` ran outside a route with a session.
     #[error(
-        "`switch_to` keeps the organization in the session, which only routes in the `web` group have. API clients send the `X-Organization` header instead."
+        "The organization `switch_to` chooses is kept in the session, which only routes in the `web` group have. API clients send the `X-Organization` header instead."
     )]
     NoSession,
     /// A request behind [`ScopeSession`](crate::ScopeSession) whose session the first request
