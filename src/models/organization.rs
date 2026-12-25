@@ -125,6 +125,22 @@ impl Organization {
         current::organization()
     }
 
+    /// The key of the organization the queued job was dispatched in, which its payload carries:
+    /// in its `failed` hook too, which the queue runs outside
+    /// [`InOrganization`](struct@crate::InOrganization), where [`current`](Self::current) is none;
+    /// [`InOrganization::run`](crate::InOrganization::run) runs the hook's work in it. Elsewhere,
+    /// the current organization's, which the jobs it dispatches carry.
+    ///
+    /// ```no_run
+    /// if let Some(id) = laravel_organization::Organization::dispatched_in() {
+    ///     println!("Organization {id}'s export failed");
+    /// }
+    /// ```
+    #[must_use]
+    pub fn dispatched_in() -> Option<i64> {
+        current::organization_key()
+    }
+
     /// Makes this the current organization for the rest of the request, command or job. Queued
     /// jobs dispatched afterwards run in it too. With
     /// [`DatabasePerOrganization`](crate::DatabasePerOrganization) it doesn't switch the database,

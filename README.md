@@ -409,6 +409,28 @@ impl SendInvoices {
     }
 }
 ```
+- It runs on that organization's database, and with row-level security in its transaction, whatever is current where it runs: inside `execute`'s work too, as a `sync` job and a test's `app.job(..)` do.
+- A job's `failed` hook runs outside its middleware, as in Laravel, so in no organization. `InOrganization::run(|| ..)` runs the hook's work in the organization and project the job was dispatched in, on its database, a trashed or suspended one's too, as the job may have failed for that; it fails with `TenantGone` once the organization is deleted. `Organization::dispatched_in()` is that organization's key, from the job's payload, so a job needn't carry an `organization_id` of its own:
+
+```rust
+#[job]
+impl BuildExport {
+    fn middleware(&self) -> InOrganization {
+        InOrganization
+    }
+
+    async fn handle(self) -> laravel::Result<()> { /* .. */ Ok(()) }
+
+    async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
+        InOrganization::run(|| async {
+            let mut export = Export::scoped().find_or_fail(self.export_id).await?;
+            update!(export { failed: true }).await?;
+            Ok(())
+        })
+        .await
+    }
+}
+```
 - Instead of failing, `InOrganization.delete_when_missing()` deletes a job whose organization or project is trashed or deleted, as Laravel's `$deleteWhenMissingModels` does, and `InOrganization.release_when_suspended(10.minutes())` puts one back on the queue while its organization is suspended; a job may use both. A release counts toward the job's tries, as in Laravel, so give such a job a window, as `#[job(retry_for = 1.days())]`, or `tries`: with the default single try, it fails for good on the run after its release.
 - `execute`'s organization is current for its work alone: `execute`s at once, as `join_all` over organizations runs them, each see their own, and so do the jobs they dispatch and their log lines. Its work returns a `laravel::Result`, as `db::transaction`'s callback does, and `organization.execute` and `project.execute` both return it.
 - An event dispatched inside `execute` in a transaction, as with row-level security or a `db::transaction` in the work, waits for the commit, and on laravel-rust 0.5.0 its listeners run then, after `execute`'s work and outside its organization. An `InOrganization` queued listener runs in no organization. When the transaction is an outer one, as a request's or an `InOrganization` job's with row-level security around `globex.execute(..)`, or a `db::transaction` of your own around it, Globex's event's listeners run in **the outer organization**, Acme's. That holds for listeners that aren't queued too. So run them at dispatch, inside `execute`. Register a queued listener with `events.listen_at_dispatch(SendReceipt)` in `with_events`: its job is made as the event is dispatched, and is still pushed only once the transaction commits, or dropped if it rolls back. A `#[listener(queued)]` in your `app` crate registers itself, so `listen_at_dispatch` would run it twice: mark its event `#[event(at_dispatch)]` instead, which runs the event's other listeners at dispatch too, inside the transaction, where their error fails the dispatch.
@@ -594,7 +616,7 @@ providers.add(OrganizationServiceProvider::<User>::new().isolation(
 ));
 ```
 
-- Each organization's database, `{database}_organization{id}` beside the default connection's, as `app_organization7`, or a SQLite file beside its file, is created and migrated with `database/tenant` when the organization is created, and dropped when it's purged. No copy of the central database that the framework's `refresh_database` gives a test has such a name, and [in a test](#testing-with-a-database-for-each-organization) each organization's is named after the test's copy. `.database(|organization| ..)` names them yourself, from what never changes and is never another organization's, as the id: a name from the slug follows a rename to another database, and gives the old one, rows and all, to the next organization that takes the slug.
+- Each organization's database, `{database}_organization{id}` beside the default connection's, as `app_organization7`, or a SQLite file beside its file, is created and migrated with `database/tenant` when the organization is created, and dropped when it's purged. On PostgreSQL, the drop ends the application role's own connections to it and waits a few seconds for the others, as an autovacuum worker's, so the role needs neither a superuser nor `pg_signal_backend`. No copy of the central database that the framework's `refresh_database` gives a test has such a name, and [in a test](#testing-with-a-database-for-each-organization) each organization's is named after the test's copy. `.database(|organization| ..)` names them yourself, from what never changes and is never another organization's, as the id: a name from the slug follows a rename to another database, and gives the old one, rows and all, to the next organization that takes the slug.
 - The organization's database is made, migrated and seeded before `create!` returns, in the request, command or job that creates the organization, so a sign-up takes longer with every migration of `database/tenant`, as stancl's pipeline does when it isn't queued.
 - Requests behind `IdentifyOrganization` or [`IdentifyOrganization::guests()`](#routes-before-sign-in), and `execute`, run with the organization's database as their default connection, registered as `organization_{id}`, so `create!(Invoice { .. })` and `Invoice::scoped()` go there.
 - The scope's guard is off, since each database has one organization's rows; scoped models still fill in and check their tenant column. Another guard keeps [each organization's tables to its database](#tables-only-in-each-organizations-database).
@@ -1177,7 +1199,7 @@ acme.clone().purge().await?;
 disk.assert_missing(&acme.storage().path("letters/1.pdf")).await;
 ```
 
-- Fake events with [`event::fake()`](#events). A job dispatched on the `database` connection runs, through `InOrganization`, with `app.command("queue:work --stop-when-empty")`.
+- Fake events with [`event::fake()`](#events). A job dispatched on the `database` connection runs, through `InOrganization`, with `app.command("queue:work --stop-when-empty")`, and `app.job(..)` inside `acme.execute(..)` runs one attempt in Acme, on its database.
 - The package's own tests run with `cargo test` on SQLite in memory; `cargo test --all-features` adds the Inertia props.
 
 **Trying it out.** `examples/organization-demo` is a small JSON app: sign up with a personal organization, create an organization and a project, within a free plan of three members and one project, make an invitation link, accept it as a second user, switch organizations, and write and list notes, a scoped model whose text is unique in its organization. `tests/demo.rs` walks through it, and CI builds it.
@@ -1222,7 +1244,7 @@ app.get("http://acme.localhost/categories").acting_as(&owner).await.assert_ok();
 What a package can't do on Laravel Rust 0.5.0, in short. Each one, the tests that pin it down, and the upstream hook that would lift it are in [`docs/scoping.md`](docs/scoping.md):
 
 - **Model reads aren't scoped automatically:** `Invoice::all()`, `find`, `refresh` and plain route binding fail with `UnscopedQuery`. Use `scoped()`, `tenant_scope()` and `Scoped<M>`.
-- **A queued job runs in its organization only with `InOrganization`** in its `middleware`, since a package can't act when a job starts; and it can't carry a scoped model, which the worker reloads by key alone: carry its key and read it with `scoped()`.
+- **A queued job runs in its organization only with `InOrganization`** in its `middleware`, since a package can't act when a job starts, and its `failed` hook only inside `InOrganization::run(..)`, since the queue runs the hook outside the job's middleware; and it can't carry a scoped model, which the worker reloads by key alone: carry its key and read it with `scoped()`.
 - **Hook-less inserts are refused** inside a tenant: use `create!([..])`, or `without_organization_scope`.
 - **Raw SQL** must compare the tenant column, unqualified or qualified with the table's name; an alias, as `i.organization_id`, isn't recognized, and the query fails closed.
 - **Row-level security** is set per request, job and `execute`, in a transaction, not per query, and code across organizations runs in `rls::bypass`.

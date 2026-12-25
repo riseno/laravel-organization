@@ -127,10 +127,10 @@ impl InOrganization {
 
 impl Middleware for InOrganization {
     async fn handle(self, attempt: &Attempt, next: Next) -> laravel::Result<()> {
-        let Some((organization, project)) = current::dispatched_in() else {
+        let Some((organization, project)) = job_tenant() else {
             return next.run().await;
         };
-        let (organization, project) = match reload(organization, project).await? {
+        let (organization, project) = match reload(organization, project, true).await? {
             Ok(tenant) => tenant,
             Err(refused) => {
                 match (&refused, self.release_when_suspended) {
@@ -141,19 +141,98 @@ impl Middleware for InOrganization {
                 return Ok(());
             }
         };
-        // The job's context is its own, so the tenant is current for all of it, as a request's...
-        current::set_organization(Some(&organization));
-        current::set_project(project.as_ref());
-        let span = current::span(&organization, project.as_ref());
-        let work = crate::scoping::isolation::within(&organization, next.run()).instrument(span);
-        crate::rls::within(organization.id, work).await
+        run_in(&organization, project.as_ref(), next.run()).await
     }
 }
 
-/// The organization and project as they are now, or why the job can't run in them.
+impl InOrganization {
+    /// Runs `work` in the organization and project the job was dispatched in, on its database,
+    /// as the middleware runs `handle`: for the job's `failed` hook, which the queue runs outside
+    /// its middleware, as Laravel does. A trashed or suspended organization's job runs it too, as
+    /// one may have failed for that; [`Organization::dispatched_in`] is the organization's key.
+    ///
+    /// ```no_run
+    /// # use laravel::queue::{Queueable, job};
+    /// # use laravel::model::model;
+    /// use laravel_organization::prelude::*;
+    /// # #[belongs_to_organization]
+    /// # #[model]
+    /// # pub struct Export { pub id: i64, pub organization_id: i64, pub failed: bool }
+    /// # #[derive(Queueable)]
+    /// # pub struct BuildExport { pub export_id: i64 }
+    ///
+    /// #[job]
+    /// impl BuildExport {
+    ///     fn middleware(&self) -> InOrganization {
+    ///         InOrganization
+    ///     }
+    ///     # async fn handle(self) {}
+    ///
+    ///     async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
+    ///         InOrganization::run(|| async {
+    ///             let mut export = Export::scoped().find_or_fail(self.export_id).await?;
+    ///             laravel::model::update!(export { failed: true }).await?;
+    ///             Ok(())
+    ///         })
+    ///         .await
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// A job dispatched outside any organization runs `work` as it is.
+    ///
+    /// # Errors
+    ///
+    /// `work`'s errors, and [`TenantGone`](Error::TenantGone) when the organization or project
+    /// has been deleted.
+    pub async fn run<T, F>(work: impl FnOnce() -> F) -> laravel::Result<T>
+    where
+        F: IntoFuture<Output = laravel::Result<T>>,
+    {
+        let Some((id, project)) = job_tenant() else {
+            return work().await;
+        };
+        let (organization, project) = reload(id, project, false).await??;
+        // Built inside, so its queries resolve their connection there, as `execute`'s work...
+        run_in(
+            &organization,
+            project.as_ref(),
+            Box::pin(async { work().await }),
+        )
+        .await
+    }
+}
+
+/// The keys of the organization and project the job was dispatched in. A test's `app.job` inside
+/// `execute`'s work made its payload in a fresh context, without them: it's the job of `execute`'s
+/// organization.
+fn job_tenant() -> Option<(i64, Option<i64>)> {
+    current::dispatched_in().or_else(current::tenant_keys)
+}
+
+/// Runs a job's `work` in `organization` and `project`, on its connection, in its span, and with
+/// row-level security set when the application turned it on.
+async fn run_in<T>(
+    organization: &Organization,
+    project: Option<&Project>,
+    work: impl Future<Output = laravel::Result<T>>,
+) -> laravel::Result<T> {
+    let span = current::span(organization, project);
+    let work = crate::scoping::isolation::within(organization, work).instrument(span);
+    current::in_job(
+        organization,
+        project,
+        crate::rls::within(organization.id, work),
+    )
+    .await
+}
+
+/// The organization and project as they are now, or why the job can't run in them: deleted, or,
+/// with `refuse_closed`, trashed or suspended.
 async fn reload(
     organization: i64,
     project: Option<i64>,
+    refuse_closed: bool,
 ) -> laravel::Result<Result<(Organization, Option<Project>), Error>> {
     let gone = |level: &'static str, id: i64| Error::TenantGone { level, id };
     let Some(found) = central(|| {
@@ -165,10 +244,10 @@ async fn reload(
     else {
         return Ok(Err(gone("organization", organization)));
     };
-    if found.trashed() {
+    if refuse_closed && found.trashed() {
         return Ok(Err(gone("organization", organization)));
     }
-    if found.suspended() {
+    if refuse_closed && found.suspended() {
         return Ok(Err(Error::Suspended {
             organization: found.name,
         }));
@@ -178,7 +257,7 @@ async fn reload(
     };
     let project = central(|| found.projects().filter(Project::id.eq(id)).first()).await?;
     match project {
-        Some(project) if !project.trashed() => Ok(Ok((found, Some(project)))),
+        Some(project) if !(refuse_closed && project.trashed()) => Ok(Ok((found, Some(project)))),
         _ => Ok(Err(gone("project", id))),
     }
 }

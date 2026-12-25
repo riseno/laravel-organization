@@ -101,6 +101,8 @@ organization table that runs off the current organization's database.
   `middleware`: the framework gives a package no hook when a job starts, so the package can't
   reload the organization for every job. Its payload carries the organization's and project's
   keys, and a job without the middleware runs in none, failing closed with `JobNotInOrganization`.
+  Its `failed` hook, which the queue runs outside its middleware, runs in the organization only
+  inside `InOrganization::run(..)`.
 - An event dispatched inside `execute` in a transaction, row-level security's or the work's own,
   waits for the commit, which runs its listeners after `execute`'s work, outside its organization:
   a queued listener's job is made then, and carries no organization, or the outer one when the
@@ -218,7 +220,8 @@ let it:
 - **A custom storage disk.** The framework has no custom-disk hook, so `storage()` prefixes paths
   on the existing disks.
 - **Acting when a job starts.** A `queue::before(|job| ..)` hook, as Laravel's `Queue::before`,
-  would let the package reload every job's organization, with no `InOrganization` to list.
+  would let the package reload every job's organization, with no `InOrganization` to list, and
+  one around a job's `failed` hook would run it there, with no `InOrganization::run`.
 - **Making a held event's queued listeners' jobs at dispatch.** `queue::dispatch` makes a job
   with the context's values when it's called and pushes it at the commit; a held event's queued
   listeners could do the same, or after-commit work could keep the values it was registered

@@ -30,6 +30,7 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | `Organization` | `#[model]`: `id, owner_id, name, slug, personal, settings, deleted_at, suspended_at, created_at, updated_at` | Created with `create!(Organization { name, owner_id })`; slug from the name, transliterated to ASCII, unique, lowercase letters, digits and dashes; route key `slug` |
 | | `.projects()`, `.invitations()` | Relation queries |
 | | `Organization::current() -> Option<Organization>` | The current organization |
+| | `Organization::dispatched_in() -> Option<i64>` | The key of the organization the queued job was dispatched in, from its payload, in its `failed` hook too; elsewhere the current one's |
 | | `.make_current()`, `Organization::forget_current()` | Set or clear it, not the database: with `DatabasePerOrganization`, `execute` switches that |
 | | `.execute(\|\| work).await -> Result<T>` | Run `work`, which returns a `laravel::Result<T>`, as this organization, for `work` alone: `execute`s at once each see their own; a task `work` spawns doesn't |
 | | `.trash()`, `.restore()`, `.trashed() -> bool` | Soft deletes, purged after `ORGANIZATION_PURGE_AFTER_DAYS`; `delete()` removes for good |
@@ -160,9 +161,10 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | `RequirePermission(permission)` | route middleware | After `IdentifyOrganization`: lets through members whose role in the current project, else the organization, has the permission; `MissingPermission` otherwise |
 | `Current<T>` | extractor for `Organization` and `Project` | The current one, or `NoCurrentOrganization` / `NoCurrentProject` |
 | `without_organization_scope(future).await` | fn | Run `future` with the tenant checks off |
-| `InOrganization` | job middleware | Return it from a job's `middleware`: each attempt reloads the organization and project it was dispatched in and makes them current, and fails the job for good with `TenantGone` or `Suspended`. A job without it runs in none |
+| `InOrganization` | job middleware | Return it from a job's `middleware`: each attempt reloads the organization and project it was dispatched in, or else the one `execute` made current, and makes them current on its database, and fails the job for good with `TenantGone` or `Suspended`. A job without it runs in none |
 | | `.delete_when_missing()` | Delete the job instead when its organization or project is trashed or deleted, as `$deleteWhenMissingModels` |
 | | `.release_when_suspended(delay)` | Put the job back on the queue for `delay` instead while its organization is suspended; counts toward its tries, so give the job `retry_for` or `tries`: with one try it fails on the run after the release |
+| | `InOrganization::run(\|\| work).await -> Result<T>` | Run `work` in the organization and project the job was dispatched in, on its database, as the middleware runs `handle`: for the job's `failed` hook, which runs outside its middleware; a trashed or suspended organization's too, `TenantGone` for a deleted one |
 
 ## Scoped models
 

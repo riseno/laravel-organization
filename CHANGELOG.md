@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.2
+
+Released on 2026-12-25, for `laravel-rust` 0.5.0.
+
+No migrations.
+
+- `InOrganization::run(|| work)` runs a job's `failed` hook's work in the organization and project the job was dispatched in, on its database, as the middleware runs `handle`. The queue runs the hook outside the job's middleware, so it ran in no organization. A trashed or suspended organization's job runs it too, as the job may have failed for that; a deleted one's fails with `TenantGone`.
+- `Organization::dispatched_in()` is the key of the organization a queued job was dispatched in, from its payload, in its `failed` hook too, so a job needn't carry an `organization_id` of its own.
+
+### Fixes
+
+- `InOrganization` trusted an organization already current where a job ran, as `execute`'s is for a `sync` job or a test's `app.job(..)` inside its work, and ran the job as it was: on the central database, so a query of an organization's table failed with `NotInOrganizationDatabase`, and outside row-level security's transaction. Every job now runs on its organization's database, reloaded as a worker reloads it, and for the job alone, so `execute`'s organization stays as it was.
+- Dropping an organization's database on PostgreSQL, at a purge or when a test drops the ones an earlier test left, ran `drop database .. with (force)`, which a role that isn't a superuser can't run without `pg_signal_backend` while an autovacuum worker is on the database: "permission denied to terminate process", now and then. The drop now ends the role's own connections to the database and runs a plain `drop database`, which waits a few seconds for the others, and tries again twice when one of the role's connections opened meanwhile.
+- A purge on SQLite left the organization's database's `-wal` and `-shm` files while a connection to it was still open; it deletes them too.
+
+### Upgrading
+
+Nothing to change. A job that carries an `organization_id` for its `failed` hook can read `Organization::dispatched_in()` instead, or run the hook's work in `InOrganization::run`. A job middleware that entered `Organization::current()` again around `InOrganization` can go, and so can a `pg_signal_backend` grant made for the purge.
+
 ## 0.5.1
 
 Released on 2026-12-25, for `laravel-rust` 0.5.0.

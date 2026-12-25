@@ -5,7 +5,7 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use laravel::config::database::{ConnectionConfig, Host, Source};
 use laravel::config::{Config, cache, queue, session, workflow};
-use laravel::db::{AssertSqlSafe, Connection, Driver, Migrations};
+use laravel::db::{AssertSqlSafe, Connection, DatabaseError, Driver, Migrations};
 use laravel::time::ToSpan;
 use laravel_database::db::migrations::Migrator;
 use laravel_database::db::migrations::refresh::RefreshDatabase;
@@ -450,7 +450,18 @@ impl Isolation for DatabasePerOrganization {
         laravel::db::manager().remove_connection(&Self::connection_name(organization));
         if driver == Driver::Sqlite {
             if let Some(file) = sqlite_file(&source) {
-                for file in [lock::lock_file(&file), file] {
+                // With its lock, and the `-wal` and `-shm` a connection still open leaves...
+                let beside = |suffix: &str| {
+                    let mut path = file.clone().into_os_string();
+                    path.push(suffix);
+                    PathBuf::from(path)
+                };
+                for file in [
+                    lock::lock_file(&file),
+                    beside("-wal"),
+                    beside("-shm"),
+                    file.clone(),
+                ] {
                     if file.exists() {
                         std::fs::remove_file(file)?;
                     }
@@ -465,16 +476,37 @@ impl Isolation for DatabasePerOrganization {
     }
 }
 
-/// Drops the PostgreSQL or MySQL database `name` from `server`.
+/// Drops the PostgreSQL or MySQL database `name` from `server`. On PostgreSQL, a plain `drop
+/// database`, after ending the role's own connections to it, as its pool's: `with (force)` would
+/// end every connection, which a role that isn't a superuser may only do with
+/// `pg_signal_backend`, and fails on an autovacuum worker's. PostgreSQL ends that one itself, and
+/// waits a few seconds for the others; a connection of the role's that opens again meanwhile is
+/// ended again, a few times.
 async fn drop_named(server: &Connection, name: &str) -> laravel::Result<()> {
-    let sql = match server.driver() {
-        Driver::Postgres => format!(
-            "drop database if exists {} with (force)",
-            quote_postgres(name)
-        ),
-        _ => format!("drop database if exists `{}`", name.replace('`', "``")),
-    };
-    server.query(AssertSqlSafe(sql)).statement().await.map(drop)
+    if server.driver() != Driver::Postgres {
+        let sql = format!("drop database if exists `{}`", name.replace('`', "``"));
+        return server.query(AssertSqlSafe(sql)).statement().await.map(drop);
+    }
+    let sql = format!("drop database if exists {}", quote_postgres(name));
+    let own = "select pg_terminate_backend(pid) from pg_stat_activity \
+        where datname = $1 and usename = current_user and pid <> pg_backend_pid()";
+    let mut tries = 1;
+    loop {
+        server.query(own).bind(name).select().await?;
+        match server.query(AssertSqlSafe(sql.clone())).statement().await {
+            Err(error) if tries < 3 && in_use(&error) => tries += 1,
+            dropped => return dropped.map(drop),
+        }
+        laravel::task::sleep(200.milliseconds()).await;
+    }
+}
+
+/// Whether `error` is PostgreSQL's refusal to drop a database that a connection is still on.
+fn in_use(error: &laravel::Error) -> bool {
+    matches!(
+        error.downcast_ref::<DatabaseError>(),
+        Some(DatabaseError::Database(server)) if server.code.as_deref() == Some("55006")
+    )
 }
 
 /// Makes the organization's database if it's missing, runs its pending migrations and, with

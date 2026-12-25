@@ -439,6 +439,32 @@ async fn a_job_sees_its_organization_and_project_as_they_are_when_it_runs(app: A
 
 /// A job whose organization was trashed, suspended or deleted since it was dispatched, or whose
 /// project was trashed, fails for good instead of running in it.
+/// A job run inside `execute`'s work, as a test's `app.job` runs it, reloads its organization
+/// too, for itself alone: `execute`'s stays as it was.
+#[laravel::test(app = common::create)]
+async fn a_job_run_inside_execute_sees_its_organization_as_it_is_now(app: Application) {
+    let acme = organization("Acme", &user("Taylor").await).await;
+
+    acme.execute(|| async {
+        let mut renamed = acme.clone();
+        laravel::model::update!(renamed { name: "Acme Inc" }).await?;
+        let job = RecordNames {
+            tag: "inside execute".into(),
+        };
+        app.job(job).await.assert_succeeded();
+        let current = Organization::current().map(|organization| organization.name);
+        record("inside execute".into(), format!("{current:?}"));
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        recorded("inside execute"),
+        [r#"Some("Acme Inc") None"#, r#"Some("Acme")"#]
+    );
+}
+
 #[laravel::test(app = database_queue)]
 async fn a_job_whose_tenant_is_gone_or_suspended_fails(app: Application) {
     let taylor = user("Taylor").await;

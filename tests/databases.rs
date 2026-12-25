@@ -5,6 +5,7 @@
 
 mod common;
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use common::{
@@ -49,6 +50,35 @@ impl WriteNote {
 
     async fn handle(self) -> laravel::Result<()> {
         create!(Note { body: self.body }).await.map(drop)
+    }
+}
+
+static DISPATCHED_IN: Mutex<Vec<Option<i64>>> = Mutex::new(Vec::new());
+
+/// Fails, then writes its note in its `failed` hook, in the organization it was dispatched in.
+#[derive(Queueable)]
+pub struct WriteNoteWhenFailed {
+    pub body: String,
+}
+
+#[job]
+impl WriteNoteWhenFailed {
+    fn middleware(&self) -> InOrganization {
+        InOrganization
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        Err(laravel::Error::msg("the note can't be written yet"))
+    }
+
+    async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
+        DISPATCHED_IN
+            .lock()
+            .unwrap()
+            .push(Organization::dispatched_in());
+        InOrganization::run(|| create!(Note { body: self.body }))
+            .await
+            .map(drop)
     }
 }
 
@@ -164,6 +194,56 @@ async fn the_frameworks_stores_stay_central_inside_an_organization(app: Applicat
         .assert_successful();
     let notes = acme.execute(|| Note::query().pluck(Note::body)).await;
     assert_eq!(notes.unwrap(), ["Later"]);
+}
+
+/// A job runs on its organization's database though `execute` made it current where it runs, as
+/// a test's `app.job` and a `sync` job run inside `execute`'s work.
+#[laravel::test(app = with_database_stores)]
+async fn a_job_runs_on_its_organizations_database_inside_execute(app: Application) {
+    let acme = organization("Acme", &user("Taylor").await).await;
+
+    acme.execute(|| async {
+        let job = WriteNote {
+            body: "By app.job".into(),
+        };
+        app.job(job).await.assert_succeeded();
+        WriteNote {
+            body: "On the sync queue".into(),
+        }
+        .dispatch_sync()
+        .await
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(notes(&acme).await, ["By app.job", "On the sync queue"]);
+}
+
+/// A job's `failed` hook, which the queue runs outside the job's middleware, reads the
+/// organization the job was dispatched in, and `InOrganization::run` runs its work there, on its
+/// database: a trashed organization's too, whose job failed for that.
+#[laravel::test(app = with_database_stores)]
+async fn a_failed_hook_runs_in_the_organization_the_job_was_dispatched_in(app: Application) {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let mut globex = organization("Globex", &taylor).await;
+    for (organization, body) in [(&acme, "Acme's"), (&globex, "Globex's")] {
+        let job = WriteNoteWhenFailed { body: body.into() };
+        organization.execute(|| job.dispatch()).await.unwrap();
+    }
+    globex.trash().await.unwrap();
+
+    app.command("queue:work --stop-when-empty")
+        .await
+        .assert_successful();
+
+    assert_eq!(notes(&acme).await, ["Acme's"]);
+    assert_eq!(notes(&globex).await, ["Globex's"]);
+    assert_eq!(
+        DISPATCHED_IN.lock().unwrap().as_slice(),
+        [Some(acme.id), Some(globex.id)]
+    );
+    assert_eq!(db::table("failed_jobs").count().await.unwrap(), 2);
 }
 
 /// A connection the environment or the app's own configuration names for a store stays; the
@@ -829,6 +909,116 @@ async fn the_purge_drops_the_organizations_database() {
 
     assert!(db::manager().configuration(&name).is_err());
     assert!(Organization::find(acme.id).await.unwrap().is_none());
+}
+
+/// A purge deletes a SQLite database's file with its `-wal` and `-shm`, which the organization's
+/// connection keeps while it's open, and drops a PostgreSQL or MySQL one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_purge_leaves_nothing_of_the_organizations_database() {
+    let servers = common::servers_on(1, per_organization_servers, &[]).await;
+
+    let name = servers
+        .on(0, async || {
+            storage::fake("local").unwrap();
+            let acme = organization("Acme", &user("Taylor").await).await;
+            let name = acme.execute(|| async {
+                create!(Note { body: "Gone soon" }).await?;
+                common::current_database().await
+            });
+            let name = name.await.unwrap();
+            acme.purge().await.unwrap();
+            assert!(!servers.database.has(&name).await, "{name}");
+            name
+        })
+        .await;
+
+    let left: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|file| file.starts_with(&format!("{name}.")))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// A role that isn't a superuser drops an organization's database while a connection it may not
+/// end is on it, as an autovacuum worker's may be, which `drop database .. with (force)` refused
+/// without `pg_signal_backend`: here a superuser's, which ends a moment later. The role's own,
+/// as another server's pool, it ends. On PostgreSQL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_that_isnt_a_superuser_drops_a_database_another_role_is_on() {
+    if !common::database_url().starts_with("postgres") {
+        return;
+    }
+    let database = common::Database::new("organization_role");
+    let role = database.name.clone();
+    let superuser = url::Url::parse(&database.url).unwrap();
+    let mut as_role = superuser.clone();
+    as_role.set_username(&role).unwrap();
+    as_role.set_password(Some("password")).unwrap();
+    // An app without the package, on `database` of the server...
+    let on = |url: &url::Url, database: &str| {
+        let mut url = url.clone();
+        url.set_path(&format!("/{database}"));
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_env("DATABASE_URL", url.as_str())
+            .create()
+    };
+    let admin = on(&superuser, "postgres");
+    let run = async |sql: String| {
+        let sql = laravel::db::AssertSqlSafe(sql);
+        db::default_connection()?.query(sql).statement().await
+    };
+    admin
+        .scope(async || {
+            run(format!(
+                r#"create role "{role}" login createdb password 'password'"#
+            ))
+            .await?;
+            run(format!(r#"create database "{role}" owner "{role}""#)).await
+        })
+        .await
+        .unwrap();
+    let provider = common::per_organization_servers().dns(laravel_organization::FakeDns::default());
+    let app = common::on_database(provider, as_role.as_str()).create();
+    app.command("migrate:fresh --force")
+        .await
+        .assert_successful();
+    let (acme, name) = app
+        .scope(async || {
+            storage::fake("local").unwrap();
+            let acme = organization("Acme", &user("Taylor").await).await;
+            let name = acme.execute(|| async {
+                create!(Note { body: "Gone soon" }).await?;
+                common::current_database().await
+            });
+            let name = name.await.unwrap();
+            (acme, name)
+        })
+        .await;
+
+    let (theirs, ours) = (on(&superuser, &name), on(&as_role, &name));
+    for on_it in [&theirs, &ours] {
+        let connected = on_it.scope(async || db::query!("select 1").statement().await);
+        connected.await.unwrap();
+    }
+    let ends = theirs.scope(async || {
+        db::query!("select pg_sleep(1)").statement().await?;
+        db::default_connection()?.close().await;
+        Ok::<_, laravel::Error>(())
+    });
+    let purged = app.scope(async move || acme.purge().await);
+    let (ended, purged) = tokio::join!(ends, purged);
+
+    ended.unwrap();
+    purged.unwrap();
+    assert!(!admin.scope(async || database.has(&name).await).await);
+    drop(database);
+    admin
+        .scope(async || run(format!(r#"drop role "{role}""#)).await)
+        .await
+        .unwrap();
 }
 
 #[laravel::test(app = per_organization_on_a_plan)]

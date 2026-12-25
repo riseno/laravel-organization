@@ -173,16 +173,41 @@ pub(crate) fn organization() -> Option<Organization> {
 }
 
 /// The keys of the organization and project a queued job was dispatched in, which its context
-/// carries until [`InOrganization`](struct@crate::InOrganization) reloads them: none once a tenant is
-/// current.
+/// carries until [`InOrganization`](struct@crate::InOrganization) reloads them: none once its
+/// context has a tenant. `execute`'s doesn't count, as a job run inside its work, on the `sync`
+/// queue or by a test's `app.job`, has a context of its own.
 pub(crate) fn dispatched_in() -> Option<(i64, Option<i64>)> {
-    if current()?.organization.is_some() {
+    Context::current()?;
+    if CurrentTenant::of_context().organization.is_some() {
         return None;
     }
     Some((
         context::get_hidden(ORGANIZATION)?,
         context::get_hidden(PROJECT),
     ))
+}
+
+/// The key of the organization the context's queued job was dispatched in, or of the current
+/// one, which the jobs it dispatches carry.
+pub(crate) fn organization_key() -> Option<i64> {
+    Context::current()?;
+    context::get_hidden(ORGANIZATION)
+}
+
+/// Runs a queued job's `work` with `organization` and `project` current: in the job's context, as
+/// `IdentifyOrganization` makes them a request's, and for `work` itself, so a job run inside
+/// `execute`'s work neither sees `execute`'s tenant nor changes it.
+pub(crate) async fn in_job<F: Future>(
+    organization: &Organization,
+    project: Option<&Project>,
+    work: F,
+) -> F::Output {
+    let tenant = CurrentTenant {
+        organization: Some(organization.clone()),
+        project: project.cloned(),
+    };
+    tenant.put_in_context();
+    EXECUTING.scope(RefCell::new(tenant), work).await
 }
 
 pub(crate) fn project() -> Option<Project> {
@@ -234,7 +259,7 @@ pub(crate) fn role(user: i64) -> Option<Role> {
 }
 
 /// The current organization's key and project's.
-fn tenant_keys() -> Option<(i64, Option<i64>)> {
+pub(crate) fn tenant_keys() -> Option<(i64, Option<i64>)> {
     let tenant = current()?;
     Some((
         tenant.organization?.id,
