@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.1
+
+Released on 2026-12-25, for `laravel-rust` 0.5.0.
 
 No migrations, and nothing changes for applications that don't use it.
 
