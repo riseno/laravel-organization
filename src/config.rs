@@ -47,6 +47,18 @@ pub struct OrganizationConfig {
     /// Route it to a handler that calls [`Invitation::accept`](crate::Invitation::accept).
     #[env("ORGANIZATION_INVITATION_URL", default = "/invitations/{token}")]
     pub invitation_url: String,
+    /// The name a custom domain's TXT record goes under, before the domain:
+    /// `ORGANIZATION_VERIFICATION_RECORD`; when it isn't set, as
+    /// [`verification_record`](crate::OrganizationServiceProvider::verification_record) says,
+    /// else `_laravel-organization`.
+    #[env("ORGANIZATION_VERIFICATION_RECORD")]
+    pub verification_record: Option<String>,
+    /// The text that record holds, before the domain's token:
+    /// `ORGANIZATION_VERIFICATION_PREFIX`; when it isn't set, as
+    /// [`verification_record`](crate::OrganizationServiceProvider::verification_record) says,
+    /// else `laravel-organization-verification=`.
+    #[env("ORGANIZATION_VERIFICATION_PREFIX")]
+    pub verification_prefix: Option<String>,
     /// How many days a [trashed](crate::Organization::trash) organization waits before the
     /// daily `organization:purge` [purges](crate::Organization::purge) it: 30.
     #[env("ORGANIZATION_PURGE_AFTER_DAYS", default = 30)]

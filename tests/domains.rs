@@ -232,6 +232,68 @@ async fn a_domain_checked_twice_at_once_is_verified_and_unverified_once() {
     events.assert_dispatched_times::<DomainUnverified>(1);
 }
 
+fn renamed_record() -> Application {
+    let provider = laravel_organization::OrganizationServiceProvider::new()
+        .verification_record("_reqit-verify", "reqit-verification=")
+        .dns(laravel_organization::FakeDns::default());
+    common::with_dns(provider).create()
+}
+
+/// An application's own record names are what a domain is told to publish, and a record under the
+/// package's default names still verifies it, so a domain verified or pending before the names
+/// changed keeps working.
+#[laravel::test(app = renamed_record)]
+async fn a_configured_record_verifies_a_domain_and_the_default_one_still_does(app: Application) {
+    let dns = laravel_organization::dns::fake();
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+
+    let mut new = acme.domains().add("app.new-acme.com").await.unwrap();
+    let record = new.txt_record();
+    assert_eq!(record.name, "_reqit-verify.app.new-acme.com");
+    assert_eq!(record.value, format!("reqit-verification={}", new.token));
+    dns.publish(record);
+    assert!(new.verify().await.unwrap());
+
+    let mut old = acme.domains().add("app.old-acme.com").await.unwrap();
+    let default = |token: &str| laravel_organization::TxtRecord {
+        name: "_laravel-organization.app.old-acme.com".into(),
+        value: format!("laravel-organization-verification={token}"),
+    };
+    dns.publish(default("another-token"));
+    assert!(!old.verify().await.unwrap());
+    dns.publish(default(&old.token));
+    assert!(old.verify().await.unwrap());
+    app.command("organization:verify-domains")
+        .await
+        .assert_successful();
+    let old = acme.domains().find("app.old-acme.com").await.unwrap();
+    assert!(old.unwrap().verified());
+}
+
+fn record_from_env() -> Application {
+    let provider = laravel_organization::OrganizationServiceProvider::new()
+        .verification_record("_reqit-verify", "reqit-verification=");
+    common::with_dns(provider)
+        .with_env("ORGANIZATION_VERIFICATION_RECORD", "_staging-verify")
+        .create()
+}
+
+/// The environment overrides the provider, one name at a time.
+#[laravel::test(app = record_from_env)]
+async fn the_environment_names_the_record_over_the_provider() {
+    let taylor = user("Taylor").await;
+    let acme = organization("Acme", &taylor).await;
+    let record = acme
+        .domains()
+        .add("app.acme.com")
+        .await
+        .unwrap()
+        .txt_record();
+    assert_eq!(record.name, "_staging-verify.app.acme.com");
+    assert!(record.value.starts_with("reqit-verification="));
+}
+
 /// A name server that takes a tenth of a second to find no record.
 struct SlowDns;
 

@@ -12,13 +12,14 @@ use laravel_core::context::Internals as _;
 
 use crate::service_provider::Tenancy;
 use crate::{
-    DomainUnverified, DomainVerified, Error, Organization, Role, central, service_provider,
+    DomainUnverified, DomainVerified, Error, Organization, OrganizationConfig, Role, central,
+    service_provider,
 };
 
-/// The name the TXT record goes under, before the domain.
+/// The name the TXT record goes under, before the domain, unless configured.
 const RECORD: &str = "_laravel-organization";
 
-/// The text the TXT record holds, before the token.
+/// The text the TXT record holds, before the token, unless configured.
 const VALUE: &str = "laravel-organization-verification=";
 
 /// A custom domain of an organization's, as `app.acme.com`, which names it in the `domain`
@@ -44,7 +45,7 @@ pub struct Domain {
     pub organization_id: i64,
     /// The domain, in lower case, as `app.acme.com`.
     pub domain: String,
-    /// What the TXT record must hold, after `laravel-organization-verification=`.
+    /// What the TXT record must hold, after its prefix.
     pub token: String,
     /// When its TXT record was found, or `None` while it's unverified.
     pub verified_at: Option<Timestamp>,
@@ -76,9 +77,9 @@ pub struct Domain {
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct TxtRecord {
-    /// The record's name, as `_laravel-organization.app.acme.com`.
+    /// The record's name, as `_laravel-organization.app.acme.com` by default.
     pub name: String,
-    /// What it holds, as `laravel-organization-verification=4f9c..`.
+    /// What it holds, as `laravel-organization-verification=4f9c..` by default.
     pub value: String,
 }
 
@@ -89,7 +90,9 @@ impl fmt::Display for TxtRecord {
 }
 
 impl Domain {
-    /// The TXT record to publish.
+    /// The TXT record to publish, named as
+    /// [`verification_record`](crate::OrganizationServiceProvider::verification_record) or the
+    /// environment says.
     ///
     /// ```no_run
     /// # fn example(domain: laravel_organization::Domain) {
@@ -98,9 +101,26 @@ impl Domain {
     /// ```
     #[must_use]
     pub fn txt_record(&self) -> TxtRecord {
+        // Outside the application, as in a `tokio::spawn`ed task, the default record, which
+        // `verify` accepts too...
+        let context = Context::current();
+        let config = context
+            .as_ref()
+            .map(|context| context.config().section::<OrganizationConfig>());
+        self.record(
+            config
+                .and_then(|config| config.verification_record.as_deref())
+                .unwrap_or(RECORD),
+            config
+                .and_then(|config| config.verification_prefix.as_deref())
+                .unwrap_or(VALUE),
+        )
+    }
+
+    fn record(&self, name: &str, prefix: &str) -> TxtRecord {
         TxtRecord {
-            name: format!("{RECORD}.{}", self.domain),
-            value: format!("{VALUE}{}", self.token),
+            name: format!("{name}.{}", self.domain),
+            value: format!("{prefix}{}", self.token),
         }
     }
 
@@ -117,7 +137,10 @@ impl Domain {
     }
 
     /// Looks the TXT record up, and keeps whether it's there: a domain whose record is found is
-    /// verified, and one whose record is gone isn't any more.
+    /// verified, and one whose record is gone isn't any more. The
+    /// [`txt_record`](Self::txt_record) counts, and so does the default one,
+    /// `_laravel-organization` with `laravel-organization-verification=`, which a domain may have
+    /// published before the application named its own.
     ///
     /// ```no_run
     /// # async fn example(mut domain: laravel_organization::Domain) -> laravel::Result<()> {
@@ -133,13 +156,10 @@ impl Domain {
     /// lookup's own failure, which leaves the domain as it was.
     pub async fn verify(&mut self) -> laravel::Result<bool> {
         let record = self.txt_record();
-        let found = service_provider::tenancy()
-            .await?
-            .dns()
-            .txt(&record.name)
-            .await?
-            .iter()
-            .any(|value| value.trim() == record.value);
+        let default = self.record(RECORD, VALUE);
+        let dns = service_provider::tenancy().await?.dns();
+        let found = published(&*dns, &record).await?
+            || (record != default && published(&*dns, &default).await?);
         let domain = self;
         let now = laravel::now().timestamp();
         let verified_at = if found {
@@ -207,6 +227,12 @@ impl Domain {
         }
         Ok(found)
     }
+}
+
+/// Whether `record` is among the TXT records under its name.
+async fn published(dns: &dyn Dns, record: &TxtRecord) -> laravel::Result<bool> {
+    let values = dns.txt(&record.name).await?;
+    Ok(values.iter().any(|value| value.trim() == record.value))
 }
 
 impl Organization {

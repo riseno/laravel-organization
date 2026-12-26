@@ -980,6 +980,18 @@ acme.domains().all().await?;                     // each with `verified()`
 acme.domains().remove("app.acme.com").await?;
 ```
 
+**Your own record name.** By default the record names this package. To have your customers publish your application's name instead, set it on the provider, or with `ORGANIZATION_VERIFICATION_RECORD` and `ORGANIZATION_VERIFICATION_PREFIX`, which override the provider:
+
+```rust
+providers.add(
+    OrganizationServiceProvider::<User>::new()
+        .verification_record("_acme-verify", "acme-verification="),
+);
+// _acme-verify.app.customer.com TXT "acme-verification=4f9c.."
+```
+
+`txt_record()` gives the configured record, and `verify()` and the daily check look it up. A record under the default name, with the default prefix, still counts, so domains verified or pending before you renamed it keep working. Only the default is remembered: if you change from one name of your own to another, a domain pending under the old one stays pending until its organization publishes the new record, and a verified one is unverified by the next daily check unless it has been published by then. So pick the name before customers add domains.
+
 - The provider schedules `organization:verify-domains` daily, which checks every domain again: one whose record is gone is unverified, and one whose lookup fails stays as it was.
 - Several organizations may add the same domain, so nobody can squat one and block its owner, but only one may have it verified: verifying a domain another organization holds fails with `DomainTaken` until that one's record is gone. A unique column holds it to one, even when several organizations verify the same domain at once, on several servers.
 - The lookup goes through the `Dns` trait, the system's resolver by default through hickory-resolver, or your own with the provider's `.dns(..)`. Tests fake it with `laravel_organization::dns::fake()`, under [Testing](#testing).

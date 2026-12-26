@@ -60,6 +60,8 @@ pub struct OrganizationServiceProvider<U> {
     /// The isolation, when it's a `DatabasePerOrganization`, whose pools the boot sizes up.
     databases: Option<DatabasePerOrganization>,
     dns: Arc<dyn Dns>,
+    /// The TXT record's name and value prefix, unless the environment says otherwise.
+    verification_record: Option<(String, String)>,
     rls: bool,
     /// Whether the boot refuses, rather than warns, when row-level security can't hold, unless
     /// `ORGANIZATION_REQUIRE_RLS` says otherwise.
@@ -88,6 +90,7 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
             isolation: Arc::new(SharedDatabase),
             databases: None,
             dns: Arc::new(SystemDns),
+            verification_record: None,
             rls: false,
             require_rls: false,
             code_limits: (Limit::per_hour(10), Limit::per_hour(50)),
@@ -212,6 +215,35 @@ impl<U: HasOrganizations + Authenticatable> OrganizationServiceProvider<U> {
         self
     }
 
+    /// The TXT record that verifies a custom domain, so your customers' DNS names your
+    /// application: it goes under `{name}.{domain}` and holds `prefix` then the domain's token.
+    /// `_laravel-organization` and `laravel-organization-verification=` by default.
+    ///
+    /// ```no_run
+    /// # use laravel::model::model;
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    /// # impl laravel_organization::HasOrganizations for User {}
+    /// let provider = laravel_organization::OrganizationServiceProvider::<User>::new()
+    ///     .verification_record("_acme-verify", "acme-verification=");
+    /// // _acme-verify.app.customer.com TXT "acme-verification=4f9c.."
+    /// ```
+    ///
+    /// `ORGANIZATION_VERIFICATION_RECORD` and `ORGANIZATION_VERIFICATION_PREFIX` override either.
+    /// A record under the default name, with the default prefix, still verifies a domain, so
+    /// domains verified or pending before you set this keep working. Names you configured
+    /// before aren't looked up: after changing them, a pending domain stays pending until its
+    /// organization publishes the new [`txt_record`](crate::Domain::txt_record), and a verified
+    /// one is unverified by the next `organization:verify-domains` unless it has by then.
+    #[must_use]
+    pub fn verification_record(
+        mut self,
+        name: impl Into<String>,
+        prefix: impl Into<String>,
+    ) -> Self {
+        self.verification_record = Some((name.into(), prefix.into()));
+        self
+    }
+
     /// Runs each request behind [`IdentifyOrganization`](struct@crate::IdentifyOrganization), each
     /// attempt of a job with [`InOrganization`](struct@crate::InOrganization), and the work of
     /// [`execute`](crate::Organization::execute) in a transaction that sets the organization for
@@ -323,6 +355,15 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
     fn config(&self, config: &mut Config, env: &Env) {
         config.discover(env!("CARGO_CRATE_NAME"), env);
         config.section_mut::<OrganizationConfig>().own_databases = !self.isolation.scopes_rows();
+        if let Some((name, prefix)) = &self.verification_record {
+            let section = config.section_mut::<OrganizationConfig>();
+            section
+                .verification_record
+                .get_or_insert_with(|| name.clone());
+            section
+                .verification_prefix
+                .get_or_insert_with(|| prefix.clone());
+        }
         if !self.isolation.scopes_rows() {
             crate::scoping::isolation::pin_stores(config);
         }

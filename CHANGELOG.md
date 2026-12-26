@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+A patch release. No migrations.
+
+- The TXT record that verifies a custom domain can carry your application's name instead of this package's: `OrganizationServiceProvider::verification_record("_acme-verify", "acme-verification=")`, or `ORGANIZATION_VERIFICATION_RECORD` and `ORGANIZATION_VERIFICATION_PREFIX`, which override it. The defaults are as before.
+- A record under the default name and prefix still verifies a domain, so renaming leaves domains verified or pending under the defaults working. A change from one name of your own to another isn't remembered: a domain pending under the old one stays pending until the new record is published, and a verified one is unverified by the next daily check unless it has been by then.
+
+### Upgrading
+
+Nothing to change. `OrganizationConfig` gains two fields, `verification_record` and `verification_prefix`, which breaks only a struct literal of it.
+
 ## 0.5.3
 
 Released on 2026-12-25, for `laravel-rust` 0.5.0.

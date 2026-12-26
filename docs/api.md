@@ -15,12 +15,13 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | | `.isolation(impl Isolation)` | How tenants are kept apart: `SharedDatabase` by default, or `DatabasePerOrganization` |
 | | `.members::<Member>()` | Signs in members kept in each organization's database, a model that derives `Authenticatable`, with `MemberAuth` and `AuthenticateMember`; in a shared database it must be `#[belongs_to_organization]`, else the boot is refused |
 | | `.dns(impl Dns)` | Where custom domains' TXT records are looked up; `SystemDns` by default |
+| | `.verification_record(name, prefix)` | The TXT record that verifies a custom domain: `_laravel-organization` and `laravel-organization-verification=` by default; `ORGANIZATION_VERIFICATION_RECORD` and `ORGANIZATION_VERIFICATION_PREFIX` override it |
 | | `.row_level_security()` | Run requests, jobs with `InOrganization` and `execute` in a transaction that sets the organization for PostgreSQL's row-level security, which a request that ends in an error (an `Err`, abort or panic, not a response it returns, whatever its status) rolls back, but for one that called `rls::commit_even_on_error()`, as a code lookup does; refused at boot with `DatabasePerOrganization`; a server warns when it starts as a superuser or `BYPASSRLS` role, with a table's policy from before 0.4, or with one that doesn't apply to its role, as row-level security is off for the table or not forced on its owner, and when a scoped table but `projects` has no policy |
 | | `.require_row_level_security()` | `row_level_security()`, on a server that refuses to start on PostgreSQL where it would warn, naming each scoped table without a policy; `ORGANIZATION_REQUIRE_RLS` overrides it, `true` for `row_level_security()` alone and `false` for a command run as the owner, as `migrate`; nothing on MySQL and SQLite |
 | | `.invitation_code_limits(per_user, per_ip)` | How many code lookups a user, and an address, an IPv6 one by its /64, may make: `Limit::per_hour(10)` and `Limit::per_hour(50)` by default |
 | `HasOrganizations` | `impl HasOrganizations for User {}` | The user as a member; its key is a `UserKey`: the `u64` that `laravel new` generates, or an `i64` |
 | `UserKey` | `u64`, `i64`; `.to_i64()`, `from_i64(key)` | A user model's key, which the package keeps as an `i64` |
-| `OrganizationConfig` | section | `resolvers`, `header`, `project_header`, `domain`, `projects`, `personal`, `invitation_lifetime`, `invitation_url`, `purge_after_days`, `require_row_level_security` (`Option<bool>`, `None` leaves it to the provider), `roles` |
+| `OrganizationConfig` | section | `resolvers`, `header`, `project_header`, `domain`, `projects`, `personal`, `invitation_lifetime`, `invitation_url`, `purge_after_days`, `verification_record`, `verification_prefix` (`Option<String>`, `None` leaves them to the provider), `require_row_level_security` (`Option<bool>`, `None` leaves it to the provider), `roles` |
 | `Resolver` | `Domain`, `Subdomain`, `Path`, `Header`, `Session` | `Resolver::ALL` is the default order; `.name()`; parses from its name |
 
 ## Tenants
@@ -139,8 +140,8 @@ imports the traits, the common types and `central`. Methods return `laravel::Res
 | | `.find(domain) -> Option<Domain>`, `.all() -> Vec<Domain>` | Look them up |
 | | `.verify(domain) -> bool`, `.remove(domain)` | Verify or remove one by name |
 | `Domain` | `#[model]`, central: `id, organization_id, domain, token, verified_at, checked_at, auto_join_role, auto_join_at_signup, created_at, updated_at` | The `organization_domains` table |
-| | `.txt_record() -> TxtRecord`, `.verified() -> bool`, `.verify() -> bool` | The record to publish; look it up and keep the result |
-| `TxtRecord` | `name, value`; `Display` | `_laravel-organization.{domain}` TXT `laravel-organization-verification={token}` |
+| | `.txt_record() -> TxtRecord`, `.verified() -> bool`, `.verify() -> bool` | The record to publish; look it up, or the default record, and keep the result |
+| `TxtRecord` | `name, value`; `Display` | `{name}.{domain}` TXT `{prefix}{token}`, as `.verification_record` or the environment names them |
 | `Dns` | `async fn txt(&self, name) -> Result<Vec<String>>` | TXT lookups |
 | `SystemDns` | `Dns` | The system's resolver, through hickory-resolver |
 | `FakeDns` | `Dns`; `.publish(record)`, `.unpublish(name)` | For tests: answers with what was published |
