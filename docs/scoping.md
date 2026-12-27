@@ -202,7 +202,7 @@ looked up a code does, so the lookup's count stands with a `database` cache stor
 
 ## Upstream hooks
 
-What a package can't do on Laravel Rust 0.5.0, and the hook in `laravel-rust-database` that would
+What a package can't do on Laravel Rust 0.7.0, and the hook in `laravel-rust-database` that would
 let it:
 
 - **Scoping every model query.** Have `model::__query::<M>()`, which every model query starts from

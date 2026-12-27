@@ -8,11 +8,11 @@ Every SaaS needs the same account layer: organizations with projects, members wi
 
 ## Installation
 
-Requires Rust 1.99 or newer and `laravel-rust` 0.5.0, on SQLite, PostgreSQL or MySQL. For `laravel-rust` 0.4, use laravel-organization 0.4.x, and for 0.3, 0.2.x.
+Requires Rust 1.99 or newer and `laravel-rust` 0.7.0, on SQLite, PostgreSQL or MySQL. laravel-organization 0.5.x is for `laravel-rust` 0.5, 0.4.x for 0.4, and 0.2.x for 0.3.
 
 ```toml
 [dependencies]
-laravel-organization = "0.5"
+laravel-organization = "0.6"
 ```
 
 Then register the provider and run `migrate`: see [Setup](#setup).
@@ -447,7 +447,7 @@ impl BuildExport {
 ```
 - Instead of failing, `InOrganization.delete_when_missing()` deletes a job whose organization or project is trashed or deleted, as Laravel's `$deleteWhenMissingModels` does, and `InOrganization.release_when_suspended(10.minutes())` puts one back on the queue while its organization is suspended; a job may use both. A release counts toward the job's tries, as in Laravel, so give such a job a window, as `#[job(retry_for = 1.days())]`, or `tries`: with the default single try, it fails for good on the run after its release.
 - `execute`'s organization is current for its work alone: `execute`s at once, as `join_all` over organizations runs them, each see their own, and so do the jobs they dispatch and their log lines. Its work returns a `laravel::Result`, as `db::transaction`'s callback does, and `organization.execute` and `project.execute` both return it.
-- An event dispatched inside `execute` in a transaction, as with row-level security or a `db::transaction` in the work, waits for the commit, and on laravel-rust 0.5.0 its listeners run then, after `execute`'s work and outside its organization. An `InOrganization` queued listener runs in no organization. When the transaction is an outer one, as a request's or an `InOrganization` job's with row-level security around `globex.execute(..)`, or a `db::transaction` of your own around it, Globex's event's listeners run in **the outer organization**, Acme's. That holds for listeners that aren't queued too. So run them at dispatch, inside `execute`. Register a queued listener with `events.listen_at_dispatch(SendReceipt)` in `with_events`: its job is made as the event is dispatched, and is still pushed only once the transaction commits, or dropped if it rolls back. A `#[listener(queued)]` in your `app` crate registers itself, so `listen_at_dispatch` would run it twice: mark its event `#[event(at_dispatch)]` instead, which runs the event's other listeners at dispatch too, inside the transaction, where their error fails the dispatch.
+- An event dispatched inside `execute` in a transaction, as with row-level security or a `db::transaction` in the work, waits for the commit, and on laravel-rust 0.7.0 its listeners run then, after `execute`'s work and outside its organization. An `InOrganization` queued listener runs in no organization. When the transaction is an outer one, as a request's or an `InOrganization` job's with row-level security around `globex.execute(..)`, or a `db::transaction` of your own around it, Globex's event's listeners run in **the outer organization**, Acme's. That holds for listeners that aren't queued too. So run them at dispatch, inside `execute`. Register a queued listener with `events.listen_at_dispatch(SendReceipt)` in `with_events`: its job is made as the event is dispatched, and is still pushed only once the transaction commits, or dropped if it rolls back. A `#[listener(queued)]` in your `app` crate registers itself, so `listen_at_dispatch` would run it twice: mark its event `#[event(at_dispatch)]` instead, which runs the event's other listeners at dispatch too, inside the transaction, where their error fails the dispatch.
 - Work for every organization, as stancl's `tenants:run` does it, as a scheduled command's, is `execute` in a loop over the organizations that aren't trashed or suspended:
 
 ```rust
@@ -460,7 +460,7 @@ for organization in Organization::query().filter(active).get().await? {
 - **API clients** authenticate with a bearer token, as [laravel-sanctum](https://crates.io/crates/laravel-sanctum)'s, and name the organization with the `X-Organization` header. `IdentifyOrganization` checks the token's user as it does the session's, so put it after Sanctum's `authenticate::<User>()`; without a session, a request that names no organization is a `404`, and a token of someone who isn't a member a `403`:
 
 ```rust
-// Cargo.toml: laravel-sanctum, its release for laravel-rust 0.5, with
+// Cargo.toml: laravel-sanctum, once it has a release for laravel-rust 0.7 (0.6.0 is for 0.5), with
 // `impl laravel_sanctum::HasApiTokens for User { type Token = laravel_sanctum::PersonalAccessToken; }`
 // (its token model takes an `i64` key, which the package takes too)
 use laravel_sanctum::authenticate;
@@ -808,7 +808,7 @@ pub async fn dashboard(Authenticated(member): Authenticated<Member>) -> String {
 }
 ```
 
-- `attempt` finds the member by their `email`, or the field marked `#[auth(username)]`, in the current organization, and checks the password, taking as long when no member has it. A failed attempt is the validation error "These credentials do not match our records." on that field.
+- `attempt` finds the member by their `email`, or the field marked `#[auth(username)]`, in the current organization, and checks the password, taking as long when no member has it. A failed attempt is the validation error "These credentials do not match our records." on that field. Unlike `Auth`'s `attempt`, it doesn't throttle logins: put `Throttle::per_minute(5)` from `laravel::http::middleware` on the login route.
 - Each organization's members are numbered from 1, so the session keeps a member's key under the organization they signed in to, and the guard reads the current organization's alone. The sign-in binds the session to the organization too, as `ScopeSession` does, so the same session at another organization's member routes or login is the `403` `SessionOfAnotherOrganization`: a member signed in to Acme is refused at Globex until they sign out, even with a cookie that every subdomain shares, as with `SESSION_DOMAIN=.example.com`.
 - The sign-in gives the session a new id, which prevents session fixation, and a new password signs the member out of their other sessions, as the framework's session guard does.
 - `logout` ends the session. Keep the sign-out route out of `AuthenticateMember`, so a session refused there can end.
@@ -1267,7 +1267,7 @@ app.get("http://acme.localhost/categories").acting_as(&owner).await.assert_ok();
 
 ## Limits
 
-What a package can't do on Laravel Rust 0.5.0, in short. Each one, the tests that pin it down, and the upstream hook that would lift it are in [`docs/scoping.md`](docs/scoping.md):
+What a package can't do on Laravel Rust 0.7.0, in short. Each one, the tests that pin it down, and the upstream hook that would lift it are in [`docs/scoping.md`](docs/scoping.md):
 
 - **Model reads aren't scoped automatically:** `Invoice::all()`, `find`, `refresh` and plain route binding fail with `UnscopedQuery`. Use `scoped()`, `tenant_scope()` and `Scoped<M>`.
 - **A queued job runs in its organization only with `InOrganization`** in its `middleware`, since a package can't act when a job starts, and its `failed` hook only inside `InOrganization::run(..)`, since the queue runs the hook outside the job's middleware; and it can't carry a scoped model, which the worker reloads by key alone: carry its key and read it with `scoped()`.

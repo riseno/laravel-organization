@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.0
+
+Released on 2026-12-27, for `laravel-rust` 0.7.0.
+
+For `laravel-rust` 0.7.0, skipping 0.6. 0.5.x stays the line for `laravel-rust` 0.5.0. No migrations, and the package's API is unchanged: it built on 0.7.0 as it was.
+
+- Requires `laravel-rust` 0.7.0, with `laravel-rust-core` and `laravel-rust-database` at `=0.7.0` too.
+- `MemberAuth::attempt` doesn't throttle logins, as before, though the framework's `Auth` does since `laravel-rust` 0.6. The README says to put a `Throttle` on the members' login route.
+
+### Upgrading
+
+Move the application to `laravel-rust` 0.7.0 with its upgrade guide, its 0.6.0 section first, and set `laravel-organization = "0.6"`.
+
+**API clients on laravel-sanctum** have to wait: it has no release for `laravel-rust` 0.7 yet. Since 0.6 a `User` that derives `Authenticatable` has a `token_can` of its own, so once it does, a call of `user.token_can(..)` with `HasApiTokens` in scope is ambiguous: write `HasApiTokens::token_can(&user, ..)`.
+
 ## 0.5.4
 
 Released on 2026-12-27, for `laravel-rust` 0.5.0.

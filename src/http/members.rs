@@ -240,7 +240,8 @@ impl<M: Model + Authenticatable<Id = <M as Model>::Key>> MemberAuth<M> {
 
     /// Finds the member who logs in as `login`, such as by their email address, in the current
     /// organization, checks their password, and signs them in, as [`login`](Self::login) does. A
-    /// failed attempt takes as long whether or not the member exists.
+    /// failed attempt takes as long whether or not the member exists. Unlike `Auth`'s `attempt`,
+    /// it doesn't throttle logins: put a `Throttle` middleware on the login route.
     ///
     /// # Errors
     ///
