@@ -9,11 +9,14 @@ use common::{
 };
 use futures_util::future::join_all;
 use laravel::auth::events::LoginThrottled;
-use laravel::auth::{Authenticatable, Authenticate, Authenticated, RememberToken, RequestGuard};
+use laravel::auth::{
+    Auth, Authenticatable, Authenticate, Authenticated, RememberToken, RequestGuard,
+};
 use laravel::crypt::{Cipher, Encrypter};
 use laravel::event;
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::{Password, PasswordHash};
+use laravel::http::middleware::Throttle;
 use laravel::http::{Json, Redirect, Request};
 use laravel::model::{self, create, model, update};
 use laravel::rate_limit::Limit;
@@ -22,7 +25,7 @@ use laravel::testing::prelude::*;
 use laravel::validation::Valid;
 use laravel_organization::prelude::*;
 use laravel_organization::{
-    OrganizationConfig, OrganizationServiceProvider, OrganizationSwitched, Resolver,
+    OrganizationConfig, OrganizationServiceProvider, OrganizationSwitched, Resolver, rls,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -918,6 +921,20 @@ where
     Ok(Redirect::to("/"))
 }
 
+/// The application's own users' login on an organization's host: `{how}` is `kept` to commit
+/// the request first, as the README says, `plain` not to.
+async fn user_login(
+    Params(how): Params<String>,
+    auth: Auth<User>,
+    Valid(form): Valid<MemberLogin>,
+) -> laravel::Result<&'static str> {
+    if how == "kept" {
+        rls::commit_even_on_error();
+    }
+    auth.attempt(&form.email, &form.password).await?;
+    Ok("signed in")
+}
+
 async fn member_logout<M>(auth: MemberAuth<M>) -> laravel::Result<&'static str>
 where
     M: model::Model + Authenticatable<Id = <M as model::Model>::Key>,
@@ -947,6 +964,10 @@ where
             route.post("/members/login", member_login::<M>);
             route.post("/members/login/{limit}", member_login_limits::<M>);
             route.post("/members/logout", member_logout::<M>);
+            route.post("/users/login/{how}", user_login);
+            route
+                .post("/users/throttled/{how}", user_login)
+                .middleware(Throttle::per_minute(5));
             route.middleware(AuthenticateMember).group(|route| {
                 route.get("/members/me", member_me::<M>);
                 route.get("/members/home", member_home);
@@ -1235,6 +1256,27 @@ async fn a_member_login_counts_in_a_request_that_rolls_back(app: Application) {
         attempt().await.assert_status(422);
     }
     attempt().await.assert_status(429);
+}
+
+/// The README's line for the framework's own limits: `Auth`'s `attempt` and a `Throttle` count in
+/// the request's transaction too, so a failed login counts once the request is committed first.
+#[laravel::test(app = with_agents_and_rls_and_a_database_cache)]
+async fn committing_first_keeps_the_frameworks_login_counts(app: Application) {
+    organization("Acme", &user("Taylor").await).await;
+    // Another login for each, so `Auth`'s own limit isn't what refuses the second...
+    for (path, email) in [
+        ("/users/login/kept", "dana@example.com"),
+        ("/users/throttled/kept", "sam@example.com"),
+    ] {
+        for _ in 0..5 {
+            log_in(&app, "acme", path, email, "wrong")
+                .await
+                .assert_status(422);
+        }
+        log_in(&app, "acme", path, email, "wrong")
+            .await
+            .assert_status(429);
+    }
 }
 
 /// A shared database keeps a plain model's members in one table for every organization, which
