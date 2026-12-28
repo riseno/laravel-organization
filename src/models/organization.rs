@@ -1,8 +1,12 @@
+use laravel::db::DatabaseError;
 use laravel::feature::{HasFeatures, ScopeKey};
+use laravel::http::{IntoResponse, Json, Redirect, Request, Response, StatusCode};
 use laravel::model::{Changes, Draft, HasMany, Hooks, model, update};
 use laravel::str::Str;
 use laravel::time::Timestamp;
+use laravel::validation::InvalidInput;
 use serde::Deserialize;
+use serde_json::json;
 
 use crate::models::invitation::{PendingInvitation, PendingInviteCode, PendingInviteLink};
 use crate::models::membership::Membership;
@@ -460,6 +464,42 @@ pub(crate) fn check_slug(slug: &str) -> Result<(), Error> {
         });
     }
     Ok(())
+}
+
+/// Renders the database's refusal of a slug another create or rename took after the form's
+/// `unique` rule passed, as the rule renders it: without this it's a `500`. Any other error is
+/// left to the framework.
+pub(crate) fn slug_taken(
+    error: &DatabaseError,
+    request: &Request,
+    _: StatusCode,
+) -> Option<Response> {
+    // The index's name, as PostgreSQL and MySQL report it, or its columns, as SQLite does...
+    const SLUG_INDEXES: [&str; 4] = [
+        "organizations_slug_unique",
+        "projects_organization_id_slug_unique",
+        "organizations.slug",
+        "projects.organization_id, projects.slug",
+    ];
+    let server = error.as_server_error()?;
+    let message = server.message.trim_end_matches(['\'', '"']);
+    if !error.is_unique_violation() || !SLUG_INDEXES.iter().any(|index| message.ends_with(index)) {
+        return None;
+    }
+    let taken = laravel::lang::get!("The :attribute has already been taken.", attribute = "slug");
+    let invalid = InvalidInput::new().with("slug", taken);
+    let status = StatusCode::UNPROCESSABLE_ENTITY;
+    Some(if request.expects_json() {
+        let body = json!({ "message": invalid.to_string(), "errors": invalid });
+        (status, Json(body)).into_response()
+    } else if request.session().is_ok() {
+        Redirect::back()
+            .with_errors(&invalid)
+            .with_input(request)
+            .into_response()
+    } else {
+        status.into_response()
+    })
 }
 
 /// `name` as a slug that no row `taken` finds has, with `-2`, `-3`... added while one does. It's

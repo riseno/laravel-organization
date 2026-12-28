@@ -4,9 +4,12 @@
 mod common;
 
 use common::{Invoice, error, organization, user};
+use laravel::auth::{Authenticate, Authenticated};
+use laravel::db::{self, col, values};
 use laravel::model::create;
+use laravel::routing::Router;
 use laravel::testing::prelude::*;
-use laravel::validation::{DatabaseRules, Rule, Rules, ValidationError};
+use laravel::validation::{DatabaseRules, Rule, Rules, Valid, ValidationError};
 use laravel_organization::prelude::*;
 use laravel_organization::{Error, OrganizationSlug};
 use serde_json::json;
@@ -195,4 +198,112 @@ async fn the_slug_rule_is_the_one_organizations_follow() {
             );
         }
     }
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+struct NewOrganization {
+    #[validate(required, OrganizationSlug, unique(Organization::slug))]
+    slug: String,
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+struct NewProject {
+    #[validate(required, OrganizationSlug)]
+    slug: String,
+}
+
+async fn new_organization(slug: &str, owner: i64) -> laravel::Result<Organization> {
+    create!(Organization {
+        name: "Racer",
+        slug: slug,
+        owner_id: owner
+    })
+    .await
+}
+
+/// Creates the organization another request made between the `unique` rule and this insert.
+async fn racing_organization(
+    Authenticated(user): Authenticated<common::User>,
+    Valid(input): Valid<NewOrganization>,
+) -> laravel::Result<()> {
+    new_organization(&input.slug, user.id).await?;
+    new_organization(&input.slug, user.id).await?;
+    Ok(())
+}
+
+/// Takes one custom domain twice: a unique violation that isn't a slug's.
+async fn taken_domain(Authenticated(user): Authenticated<common::User>) -> laravel::Result<()> {
+    for slug in ["globex", "initrode"] {
+        let organization = new_organization(slug, user.id).await?;
+        without_organization_scope(
+            db::table("organizations")
+                .filter(col("id").eq(organization.id))
+                .update(values! { domain: "globex.test" }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn racing_project(Valid(input): Valid<NewProject>) -> laravel::Result<()> {
+    let organization = Organization::query().first_or_fail().await?;
+    for name in ["Racer", "Late"] {
+        create!(Project {
+            organization_id: organization.id,
+            name: name,
+            slug: input.slug.clone()
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+fn racing_routes(route: &mut Router) {
+    route.middleware(Authenticate).group(|route| {
+        route.post("/organizations", racing_organization);
+        route.post("/projects", racing_project);
+        route.post("/domains", taken_domain);
+    });
+}
+
+fn racing() -> Application {
+    common::configure()
+        .with_routing(|routing, _| {
+            routing.web(racing_routes);
+        })
+        .create()
+}
+
+/// A slug taken between the form's check and the insert is refused as the check refuses it, not
+/// with a `500`; another unique column's refusal stays one.
+#[laravel::test(app = racing)]
+async fn a_slug_taken_after_the_check_is_a_validation_error(app: Application) {
+    let taylor = user("Taylor").await;
+    let post = |path: &'static str, body| app.post(path).acting_as(&taylor).json(body);
+    let taken = json!({
+        "message": "The slug has already been taken.",
+        "errors": { "slug": ["The slug has already been taken."] },
+    });
+
+    post("/organizations", json!({ "slug": "acme" }))
+        .await
+        .assert_status(422)
+        .assert_json(taken.clone());
+    // As the `unique` rule answers, now that the slug is there...
+    post("/organizations", json!({ "slug": "acme" }))
+        .await
+        .assert_status(422)
+        .assert_json(taken.clone());
+    post("/projects", json!({ "slug": "website" }))
+        .await
+        .assert_status(422)
+        .assert_json(taken);
+    post("/domains", json!({})).await.assert_status(500);
+    app.post("/organizations")
+        .acting_as(&taylor)
+        .form([("slug", "initech")])
+        .await
+        .assert_invalid(&["slug"]);
 }

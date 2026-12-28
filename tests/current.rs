@@ -8,6 +8,7 @@ use common::{
     Invoice, Note, User, isolation, organization, per_organization, per_organization_servers, user,
 };
 use futures_util::future::join_all;
+use laravel::auth::events::LoginThrottled;
 use laravel::auth::{Authenticatable, Authenticate, Authenticated, RememberToken, RequestGuard};
 use laravel::crypt::{Cipher, Encrypter};
 use laravel::event;
@@ -15,6 +16,7 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::hash::{Password, PasswordHash};
 use laravel::http::{Json, Redirect, Request};
 use laravel::model::{self, create, model, update};
+use laravel::rate_limit::Limit;
 use laravel::routing::Router;
 use laravel::testing::prelude::*;
 use laravel::validation::Valid;
@@ -899,6 +901,23 @@ where
     Ok(Redirect::intended(member_home, ()))
 }
 
+/// Two a minute, then with no limit of the package's.
+async fn member_login_limits<M>(
+    Params(limit): Params<String>,
+    auth: MemberAuth<M>,
+    Valid(form): Valid<MemberLogin>,
+) -> laravel::Result<Redirect>
+where
+    M: model::Model + Authenticatable<Id = <M as model::Model>::Key>,
+{
+    let attempt = auth.attempt(&form.email, &form.password);
+    match limit.as_str() {
+        "none" => attempt.without_throttling().await?,
+        _ => attempt.throttle(Limit::per_minute(2)).await?,
+    };
+    Ok(Redirect::to("/"))
+}
+
 async fn member_logout<M>(auth: MemberAuth<M>) -> laravel::Result<&'static str>
 where
     M: model::Model + Authenticatable<Id = <M as model::Model>::Key>,
@@ -926,6 +945,7 @@ where
         .middleware(IdentifyOrganization::guests())
         .group(|route| {
             route.post("/members/login", member_login::<M>);
+            route.post("/members/login/{limit}", member_login_limits::<M>);
             route.post("/members/logout", member_logout::<M>);
             route.middleware(AuthenticateMember).group(|route| {
                 route.get("/members/me", member_me::<M>);
@@ -1121,6 +1141,100 @@ async fn a_member_signs_in_to_their_organization_alone_in_a_shared_database(app:
         .with_cookies_from(&dana)
         .await
         .assert_redirect_to("http://acme.example.test/login");
+}
+
+/// An agent of Acme and one of Globex, both `dana@example.test` with the password `secret`.
+async fn two_danas() {
+    let World { acme, globex, .. } = world().await;
+    let secret = laravel::hash::make("secret").await.unwrap();
+    for organization in [&acme, &globex] {
+        organization
+            .execute(|| {
+                create!(Agent {
+                    email: "dana@example.test",
+                    password: secret.clone()
+                })
+            })
+            .await
+            .unwrap();
+    }
+}
+
+async fn log_in(
+    app: &Application,
+    slug: &str,
+    path: &str,
+    email: &str,
+    password: &str,
+) -> laravel::testing::TestResponse {
+    app.post(path)
+        .header("host", format!("{slug}.example.test"))
+        .header("accept", "application/json")
+        .json(json!({ "email": email, "password": password }))
+        .await
+}
+
+/// Five failed logins lock the email in that organization alone, whatever its case, and a right
+/// password before then clears the count.
+#[laravel::test(app = with_agents)]
+async fn failed_member_logins_are_throttled_in_their_organization(app: Application) {
+    two_danas().await;
+    let throttled = event::fake().only::<LoginThrottled>();
+    let email = "dana@example.test";
+    let attempt = |slug: &'static str, email: &'static str, password: &'static str| {
+        log_in(&app, slug, "/members/login", email, password)
+    };
+
+    for _ in 0..4 {
+        attempt("acme", email, "wrong").await.assert_status(422);
+    }
+    attempt("acme", email, "secret").await.assert_status(302);
+    for _ in 0..5 {
+        attempt("acme", email, "wrong").await.assert_status(422);
+    }
+    throttled.assert_nothing_dispatched();
+    let refused = attempt("acme", " DANA@example.test ", "secret").await;
+    refused.assert_status(429);
+    assert!(refused.text().contains("Too many login attempts."));
+    throttled.assert_dispatched_times::<LoginThrottled>(1);
+    attempt("globex", email, "secret").await.assert_status(302);
+}
+
+/// A route picks its own limit, or none.
+#[laravel::test(app = with_agents)]
+async fn a_member_login_takes_another_limit_or_none(app: Application) {
+    two_danas().await;
+    let attempt = |path: &'static str| log_in(&app, "acme", path, "dana@example.test", "wrong");
+
+    for _ in 0..2 {
+        attempt("/members/login/two").await.assert_status(422);
+    }
+    attempt("/members/login/two").await.assert_status(429);
+    for _ in 0..7 {
+        attempt("/members/login/none").await.assert_status(422);
+    }
+}
+
+fn with_agents_and_rls_and_a_database_cache() -> Application {
+    let provider = OrganizationServiceProvider::new()
+        .row_level_security()
+        .members::<Agent>();
+    with_member_routes::<Agent>(
+        common::configure_with(provider).with_env("CACHE_STORE", "database"),
+    )
+}
+
+/// A failed login counts though its request fails, when the `database` cache store writes the
+/// count in the request's row-level security transaction.
+#[laravel::test(app = with_agents_and_rls_and_a_database_cache)]
+async fn a_member_login_counts_in_a_request_that_rolls_back(app: Application) {
+    two_danas().await;
+    let attempt = || log_in(&app, "acme", "/members/login", "dana@example.test", "wrong");
+
+    for _ in 0..5 {
+        attempt().await.assert_status(422);
+    }
+    attempt().await.assert_status(429);
 }
 
 /// A shared database keeps a plain model's members in one table for every organization, which

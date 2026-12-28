@@ -23,6 +23,7 @@ use crate::console::{
 use crate::http::members::{self, Registered};
 use crate::http::middleware::RememberSession;
 use crate::models::membership::Membership;
+use crate::models::organization::slug_taken;
 use crate::scoping::isolation;
 use crate::tenancy::plan::PlanProvider;
 use crate::user::text_column;
@@ -400,6 +401,7 @@ impl<U: HasOrganizations + Authenticatable> ServiceProvider for OrganizationServ
             }
             None::<laravel::http::Response>
         });
+        app.errors().render(slug_taken);
         app.migrations().add(migrations());
         if projects {
             app.migrations().add(project_migrations());

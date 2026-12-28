@@ -1,8 +1,12 @@
 use std::any::{TypeId, type_name};
+use std::future::IntoFuture;
 use std::marker::PhantomData;
+use std::net::IpAddr;
 
 use futures_util::future::BoxFuture;
+use laravel::auth::events::LoginThrottled;
 use laravel::auth::{Authenticatable, Authenticate, RequestGuard};
+use laravel::axum::body::Body;
 use laravel::axum::extract::FromRequestParts;
 use laravel::axum::http::request::Parts;
 use laravel::container::Registrar;
@@ -11,7 +15,9 @@ use laravel::db::{Builder, col};
 use laravel::hash::Password;
 use laravel::http::{Method, Middleware, Next, Redirect, Request, Response, StatusCode};
 use laravel::model::Model;
+use laravel::rate_limit::{self, Limit};
 use laravel::session::Session;
+use laravel::str::Str;
 use laravel::validation::InvalidInput;
 use laravel_core::crypt::hmac;
 use serde::{Deserialize, Serialize};
@@ -189,6 +195,10 @@ impl<M: Model + Authenticatable<Id = <M as Model>::Key>> RequestGuard for Member
 pub struct MemberAuth<M> {
     session: Session,
     encrypter: Encrypter,
+    /// The client's address, and its IPv4 address or IPv6 `/64` network, which logins are
+    /// throttled by.
+    ip: IpAddr,
+    network: String,
     member: PhantomData<fn() -> M>,
 }
 
@@ -206,7 +216,13 @@ impl<S: Send + Sync, M: Model + Authenticatable<Id = <M as Model>::Key>> FromReq
                 registered.name,
             )));
         }
+        let request = Request::from_http(laravel::axum::http::Request::from_parts(
+            parts.clone(),
+            Body::empty(),
+        ));
         Ok(Self {
+            ip: request.ip(),
+            network: request.ip_network(),
             session: Session::from_request_parts(parts, state).await?,
             encrypter: laravel_core::crypt::of_request(&parts.extensions)?,
             member: PhantomData,
@@ -240,44 +256,88 @@ impl<M: Model + Authenticatable<Id = <M as Model>::Key>> MemberAuth<M> {
 
     /// Finds the member who logs in as `login`, such as by their email address, in the current
     /// organization, checks their password, and signs them in, as [`login`](Self::login) does. A
-    /// failed attempt takes as long whether or not the member exists. Unlike `Auth`'s `attempt`,
-    /// it doesn't throttle logins: put a `Throttle` middleware on the login route.
+    /// failed attempt takes as long whether or not the member exists.
+    ///
+    /// Attempts are throttled as `Auth`'s `attempt` throttles them: five a minute for the login,
+    /// whatever its case, accents and surrounding whitespace, from the client's network, counted
+    /// before the password is checked and cleared when it matches. Each organization counts its
+    /// own, apart from the others' and from `Auth`'s. Change the limit with
+    /// [`throttle`](PendingMemberAttempt::throttle):
+    ///
+    /// ```no_run
+    /// use laravel::rate_limit::Limit;
+    /// # use laravel::model::model;
+    /// # #[laravel_organization::in_organization_database]
+    /// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct Member { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+    ///
+    /// # async fn example(auth: laravel_organization::MemberAuth<Member>, password: laravel::hash::Password) -> laravel::Result<()> {
+    /// auth.attempt("dana@acme.test", &password)
+    ///     .throttle(Limit::per_minute(3))
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
     ///
     /// # Errors
     ///
     /// A validation error, "These credentials do not match our records.", on the member's login
     /// field, such as `email`, when no member matches: a browser goes back to the form, and a JSON
-    /// client gets a `422`. And [`login`](Self::login)'s.
-    pub async fn attempt(&self, login: &str, password: &Password) -> laravel::Result<M> {
-        current::organization().ok_or(Error::NoCurrentOrganization)?;
-        let column = M::META
-            .columns
-            .iter()
-            .find(|column| column.field == M::LOGIN_FIELD)
-            .ok_or_else(|| {
-                laravel::Error::msg(format!(
-                    "`{}` has no `{}` column to log in by",
-                    M::META.name,
-                    M::LOGIN_FIELD
-                ))
-            })?;
-        let member = in_organization::<M>()
-            .filter(col(format!("{}.{}", M::META.table, column.name)).eq(login.to_owned()))
-            .first()
-            .await?;
-        // Checked whether or not the member exists, so a missing one takes as long...
-        let hash = member.as_ref().and_then(M::auth_password);
-        let valid = laravel_core::hash::check_login(password.as_str(), hash).await;
-        match member {
-            Some(member) if valid => {
-                self.login(&member)?;
-                Ok(member)
-            }
-            _ => {
-                let failed = laravel::lang::get!("These credentials do not match our records.");
-                Err(InvalidInput::new().with(M::LOGIN_FIELD, failed).into())
-            }
+    /// client gets a `422`. Past the limit, the framework's "Too many login attempts." on the same
+    /// field with a `429`, after its [`LoginThrottled`] event. With row-level security, a failed
+    /// attempt [commits](crate::rls::commit_even_on_error) the request's transaction, so its
+    /// count stands. And [`login`](Self::login)'s, and the cache store's.
+    pub fn attempt<'a>(
+        &'a self,
+        login: &'a str,
+        password: &'a Password,
+    ) -> PendingMemberAttempt<'a, M> {
+        PendingMemberAttempt {
+            auth: self,
+            login,
+            password,
+            limit: Some(Limit::per_minute(5)),
         }
+    }
+
+    /// Counts an attempt to log in to `organization` as `login` against `limit`, and returns the
+    /// key to clear when it succeeds. The framework's `login:` key, with the organization in it.
+    async fn count_attempt(
+        &self,
+        organization: &Organization,
+        login: &str,
+        limit: Limit,
+    ) -> laravel::Result<String> {
+        let key = format!(
+            "laravel_organization:login:{}:{limit:?}:{}|{}",
+            organization.id,
+            login.trim().ascii().to_lowercase(),
+            self.network
+        );
+        let Err(too_many) = rate_limit::attempt(&key, limit).await? else {
+            return Ok(key);
+        };
+        let retry_after = too_many.retry_after();
+        let event = LoginThrottled {
+            login: login.to_owned(),
+            ip: self.ip,
+            retry_after,
+        };
+        // Reported, as the framework's own are, so a failing listener keeps the refusal...
+        if let Err(error) = laravel::event::dispatch(event).await {
+            tracing::error!(target: "laravel_organization", %error, "a `LoginThrottled` listener failed");
+        }
+        let seconds = u64::try_from(retry_after.as_nanos().div_ceil(1_000_000_000))
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let message = laravel::lang::choice!(
+            seconds,
+            "Too many login attempts. Please try again in :seconds second.",
+            "Too many login attempts. Please try again in :seconds seconds.",
+            seconds = seconds,
+        );
+        Err(laravel::Error::new(
+            429,
+            InvalidInput::new().with(M::LOGIN_FIELD, message),
+        ))
     }
 
     /// Signs the member out: the session's data goes, the organization it was bound to with it,
@@ -289,6 +349,92 @@ impl<M: Model + Authenticatable<Id = <M as Model>::Key>> MemberAuth<M> {
     /// The session's error when it can't be invalidated.
     pub fn logout(&self) -> laravel::Result<()> {
         self.session.invalidate()
+    }
+}
+
+/// A member's login attempt, which [`MemberAuth::attempt`] returns. Await it to check the
+/// password and sign the member in.
+#[must_use = "a login attempt does nothing unless awaited"]
+pub struct PendingMemberAttempt<'a, M> {
+    auth: &'a MemberAuth<M>,
+    login: &'a str,
+    password: &'a Password,
+    /// `None` without throttling.
+    limit: Option<Limit>,
+}
+
+impl<M: Model + Authenticatable<Id = <M as Model>::Key>> PendingMemberAttempt<'_, M> {
+    /// Allows `limit` attempts instead of five a minute, as `Auth`'s `throttle` does. Different
+    /// limits count attempts separately.
+    pub fn throttle(mut self, limit: Limit) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Checks the password without counting the attempt, for a route that limits logins itself,
+    /// as with a `Throttle` middleware.
+    pub fn without_throttling(mut self) -> Self {
+        self.limit = None;
+        self
+    }
+
+    async fn run(self) -> laravel::Result<M> {
+        let organization = current::organization().ok_or(Error::NoCurrentOrganization)?;
+        let column = M::META
+            .columns
+            .iter()
+            .find(|column| column.field == M::LOGIN_FIELD)
+            .ok_or_else(|| {
+                laravel::Error::msg(format!(
+                    "`{}` has no `{}` column to log in by",
+                    M::META.name,
+                    M::LOGIN_FIELD
+                ))
+            })?;
+        let key = match self.limit {
+            Some(limit) => Some(
+                self.auth
+                    .count_attempt(&organization, self.login, limit)
+                    .await?,
+            ),
+            None => None,
+        };
+        let member = in_organization::<M>()
+            .filter(col(format!("{}.{}", M::META.table, column.name)).eq(self.login.to_owned()))
+            .first()
+            .await?;
+        // Checked whether or not the member exists, so a missing one takes as long...
+        let hash = member.as_ref().and_then(M::auth_password);
+        let valid = laravel_core::hash::check_login(self.password.as_str(), hash).await;
+        match member {
+            Some(member) if valid => {
+                if let Some(key) = key {
+                    rate_limit::clear(&key).await?;
+                }
+                self.auth.login(&member)?;
+                Ok(member)
+            }
+            _ => {
+                // The `database` cache store counts in the request's transaction, which the
+                // refusal would roll back...
+                if key.is_some() {
+                    crate::rls::commit_even_on_error();
+                }
+                let failed = laravel::lang::get!("These credentials do not match our records.");
+                Err(InvalidInput::new().with(M::LOGIN_FIELD, failed).into())
+            }
+        }
+    }
+}
+
+impl<'a, M: Model + Authenticatable<Id = <M as Model>::Key>> IntoFuture
+    for PendingMemberAttempt<'a, M>
+{
+    type Output = laravel::Result<M>;
+    type IntoFuture = BoxFuture<'a, laravel::Result<M>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.run())
     }
 }
 
