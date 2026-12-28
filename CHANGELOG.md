@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.6.1
+
+Released on 2026-12-28.
 
 No migrations.
 
