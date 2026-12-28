@@ -4,20 +4,22 @@
 
 No migrations.
 
-- `MemberAuth::attempt` throttles failed logins, as the framework's `Auth::attempt` does since `laravel-rust` 0.6, with its rate limiter: five a minute for a login, whatever its case, accents and surrounding whitespace, from one client network, then "Too many login attempts." on the login field with a `429`, after the framework's `LoginThrottled` event. A right password clears the count. Each organization counts its own, apart from `Auth`'s. With row-level security, a failed attempt commits the request's transaction, so a `database` cache store keeps its count, with nothing for the application to do.
-- `auth.attempt(..).throttle(limit)` sets another limit, and `.without_throttling()` turns it off. `attempt` returns a `PendingMemberAttempt`, awaited as before.
+- `MemberAuth::attempt` throttles failed logins, as the framework's `Auth::attempt` does since `laravel-rust` 0.6, with its rate limiter: five a minute for a login, whatever its case, accents, whitespace and invisible characters, from one client network, then "Too many login attempts." on the login field with a `429`, after the framework's `LoginThrottled` event. A right password clears the count. Each organization counts its own, apart from `Auth`'s. With row-level security, a failed or refused attempt commits the request's transaction, so a `database` cache store keeps the counts, this one and a route `Throttle`'s, and a `LoginThrottled` listener's writes stand.
+- `auth.attempt(..).throttle(limit)` sets another limit, and `.without_throttling()` turns it off. `attempt` returns a `PendingMemberAttempt`, a future, so code written for 0.6.0 compiles as it did.
 
 ### Fixes
 
 - A slug another create or rename took between the form's `unique` rule and the write was a `500` with the database's unique violation. An organization's or a project's is now the rule's own answer, "The slug has already been taken." on `slug`: a `422` for a JSON client, and back to the form for a browser. The error is still logged, and outside a request the write fails with the database's error, as before.
 
-The framework's `Auth::attempt` and `Throttle` middleware lose their counts that way behind `IdentifyOrganization`, with row-level security and a `database` cache store, so they never refuse: call `rls::commit_even_on_error()` first in such a handler, as the README shows. The package doesn't change them.
+The framework's `Auth::attempt` and `Throttle` middleware lose their counts behind `IdentifyOrganization`, with row-level security and a `database` cache store, so they don't refuse: call `rls::commit_even_on_error()` first in such a handler, as the README shows. The package doesn't change them.
 
 ### Upgrading
 
-- A members' login now answers "Too many login attempts." with a `429` where it didn't before. With a `Throttle` middleware on the route, both limits apply: drop the middleware, or call `.without_throttling()` to keep yours alone.
+- A members' login now answers "Too many login attempts." with a `429` where it didn't before, so a test that fails more than five logins a minute sees it.
+- Keep a `Throttle` middleware on the members' login route. The new limit counts each login apart, so it doesn't stop one address trying a password against every email; the route's does, by address across all logins. Make it looser than five a minute if many people share an address, as `Throttle::per_minute(30)`.
+- A `LoginThrottled` listener now gets members' logins too. The event doesn't say which organization, so one that looks up a user of the application by `login` could reach the wrong person: check `Organization::current()`.
+- `attempt` now uses the cache store: with Redis unreachable or the `cache` table missing, a members' login is a `500`.
 - Logins are counted by `request.ip()`'s network, which reads forwarded headers only from the application's trusted proxies: behind a load balancer that isn't one, every client counts as one address.
-- Code that uses `attempt(..)` as a `Future` without awaiting it needs `.into_future()`.
 - With row-level security, a failed member login commits what the request wrote before it.
 
 ## 0.6.0

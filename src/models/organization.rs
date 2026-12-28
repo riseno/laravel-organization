@@ -474,16 +474,10 @@ pub(crate) fn slug_taken(
     request: &Request,
     _: StatusCode,
 ) -> Option<Response> {
-    // The index's name, as PostgreSQL and MySQL report it, or its columns, as SQLite does...
-    const SLUG_INDEXES: [&str; 4] = [
-        "organizations_slug_unique",
-        "projects_organization_id_slug_unique",
-        "organizations.slug",
-        "projects.organization_id, projects.slug",
-    ];
     let server = error.as_server_error()?;
-    let message = server.message.trim_end_matches(['\'', '"']);
-    if !error.is_unique_violation() || !SLUG_INDEXES.iter().any(|index| message.ends_with(index)) {
+    if !error.is_unique_violation()
+        || !names_slug_index(server.constraint.as_deref(), &server.message)
+    {
         return None;
     }
     let taken = laravel::lang::get!("The :attribute has already been taken.", attribute = "slug");
@@ -499,6 +493,29 @@ pub(crate) fn slug_taken(
             .into_response()
     } else {
         status.into_response()
+    })
+}
+
+/// Whether a unique violation is of an organization's or a project's slug. PostgreSQL names the
+/// `constraint`; MySQL's message ends with the index's name and SQLite's with its columns.
+fn names_slug_index(constraint: Option<&str>, message: &str) -> bool {
+    const NAMES: [&str; 2] = [
+        "organizations_slug_unique",
+        "projects_organization_id_slug_unique",
+    ];
+    const COLUMNS: [&str; 2] = [
+        "organizations.slug",
+        "projects.organization_id, projects.slug",
+    ];
+    if let Some(constraint) = constraint {
+        return NAMES.contains(&constraint);
+    }
+    let message = message.trim_end_matches(['\'', '"']);
+    NAMES.into_iter().chain(COLUMNS).any(|index| {
+        // Not the end of a longer name, as `partner_organizations.slug`...
+        message.strip_suffix(index).is_some_and(|before| {
+            !before.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$')
+        })
     })
 }
 
@@ -528,4 +545,37 @@ pub(crate) async fn unique_slug<M: laravel::model::Model>(
         slug = format!("{base}-{number}");
     }
     Ok(slug)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_slug_index;
+
+    #[test]
+    fn only_the_slug_indexes_are_a_taken_slug() {
+        for message in [
+            "UNIQUE constraint failed: organizations.slug",
+            "UNIQUE constraint failed: projects.organization_id, projects.slug",
+            "Duplicate entry 'acme' for key 'organizations.organizations_slug_unique'",
+            "Duplicate entry '1-web' for key 'projects_organization_id_slug_unique'",
+        ] {
+            assert!(names_slug_index(None, message), "{message}");
+        }
+        for message in [
+            "UNIQUE constraint failed: partner_organizations.slug",
+            "Duplicate entry 'a' for key 'partner_organizations.partner_organizations_slug_unique'",
+            "UNIQUE constraint failed: organizations.domain",
+        ] {
+            assert!(!names_slug_index(None, message), "{message}");
+        }
+        // PostgreSQL's, whatever language its message is in...
+        assert!(names_slug_index(
+            Some("organizations_slug_unique"),
+            "doppelt"
+        ));
+        assert!(!names_slug_index(
+            Some("partner_organizations_slug_unique"),
+            "violates unique constraint \"partner_organizations_slug_unique\""
+        ));
+    }
 }

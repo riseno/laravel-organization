@@ -7,13 +7,15 @@ mod common;
 use common::{
     Invoice, Note, User, isolation, organization, per_organization, per_organization_servers, user,
 };
-use futures_util::future::join_all;
+use futures_util::FutureExt;
+use futures_util::future::{join, join_all};
 use laravel::auth::events::LoginThrottled;
 use laravel::auth::{
     Auth, Authenticatable, Authenticate, Authenticated, RememberToken, RequestGuard,
 };
 use laravel::crypt::{Cipher, Encrypter};
-use laravel::event;
+use laravel::db::col;
+use laravel::event::{self, Event};
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::{Password, PasswordHash};
 use laravel::http::middleware::Throttle;
@@ -935,6 +937,33 @@ async fn user_login(
     Ok("signed in")
 }
 
+/// Every way 0.6.0's `attempt(..)` could be used as a future, which only has to compile.
+#[allow(dead_code)]
+async fn a_member_login_is_a_future(auth: &MemberAuth<Agent>, password: &Password) {
+    fn argument(attempt: impl Future<Output = laravel::Result<Agent>> + Send) -> impl Send {
+        attempt
+    }
+    fn returned<'a>(
+        auth: &'a MemberAuth<Agent>,
+        password: &'a Password,
+    ) -> impl Future<Output = laravel::Result<Agent>> + Send + 'a {
+        auth.attempt("dana@example.test", password)
+    }
+    let attempt = || auth.attempt("dana@example.test", password);
+
+    let _ = attempt().await;
+    let _ = Box::pin(attempt()).await;
+    let pinned = std::pin::pin!(attempt());
+    let _ = pinned.await;
+    let _ = attempt().map(|result| result.is_ok()).await;
+    let _ = join_all([attempt(), attempt()]).await;
+    let _ = join(attempt(), attempt()).await;
+    let _ = tokio::join!(attempt(), attempt());
+    let _ = argument(attempt());
+    let _ = returned(auth, password).await;
+    let _ = attempt().into_future().await;
+}
+
 async fn member_logout<M>(auth: MemberAuth<M>) -> laravel::Result<&'static str>
 where
     M: model::Model + Authenticatable<Id = <M as model::Model>::Key>,
@@ -963,6 +992,9 @@ where
         .group(|route| {
             route.post("/members/login", member_login::<M>);
             route.post("/members/login/{limit}", member_login_limits::<M>);
+            route
+                .post("/members/throttled/{limit}", member_login_limits::<M>)
+                .middleware(Throttle::per_minute(3));
             route.post("/members/logout", member_logout::<M>);
             route.post("/users/login/{how}", user_login);
             route
@@ -1256,6 +1288,110 @@ async fn a_member_login_counts_in_a_request_that_rolls_back(app: Application) {
         attempt().await.assert_status(422);
     }
     attempt().await.assert_status(429);
+}
+
+/// Every way to write one address shares its count, so no variant gets attempts of its own, as it
+/// would where the database's comparison ignores what's invisible.
+#[laravel::test(app = with_agents)]
+async fn a_member_logins_variants_share_its_count(app: Application) {
+    two_danas().await;
+    let attempt = |email: String| {
+        let app = &app;
+        async move { log_in(app, "acme", "/members/login", &email, "wrong").await }
+    };
+    let email = "dana@example.test";
+
+    for _ in 0..5 {
+        attempt(email.to_owned()).await.assert_status(422);
+    }
+    // Zero-width, soft hyphen, joiners, marks, selectors, tags and a character `deunicode`
+    // doesn't know, all of which the `email` rule accepts...
+    let invisible = [
+        "\u{200b}",
+        "\u{200c}",
+        "\u{200d}",
+        "\u{2060}",
+        "\u{feff}",
+        "\u{ad}",
+        "\u{34f}",
+        "\u{200e}",
+        "\u{202e}",
+        "\u{2064}",
+        "\u{180e}",
+        "\u{3164}",
+        "\u{fe0f}",
+        "\u{e0001}",
+        "\u{e0100}",
+        "\u{1d173}",
+        "\u{e000}",
+    ];
+    for character in invisible {
+        let variant = format!("da{character}na{character}@example.test");
+        let status = attempt(variant).await.status();
+        assert_eq!(status, 429, "{character:?}");
+    }
+}
+
+/// A route's `Throttle` keeps counting with the package's limit off, or on, when the failed
+/// login's request would roll its `database` cache write back.
+#[laravel::test(app = with_agents_and_rls_and_a_database_cache)]
+async fn a_route_throttle_counts_failed_member_logins(app: Application) {
+    two_danas().await;
+    for limit in ["none", "two"] {
+        // Another login each time, so the package's own limit never refuses...
+        let attempt = |number: u8| {
+            let path = format!("/members/throttled/{limit}");
+            let email = format!("{limit}{number}@example.test");
+            let app = &app;
+            async move { log_in(app, "acme", &path, &email, "wrong").await }
+        };
+        for number in 0..3 {
+            attempt(number).await.assert_status(422);
+        }
+        attempt(3).await.assert_status(429);
+        laravel::cache::flush().await.unwrap();
+    }
+}
+
+fn with_agents_and_a_lockout_log() -> Application {
+    let provider = OrganizationServiceProvider::new()
+        .row_level_security()
+        .members::<Agent>();
+    let app = common::configure_with(provider).with_events(|events, _| {
+        events.listen(async |event: Event<LoginThrottled>| {
+            let password = laravel::hash::make("locked").await?;
+            create!(Agent {
+                email: format!("locked out: {}", event.login),
+                password: password
+            })
+            .await?;
+            laravel::Result::Ok(())
+        });
+    });
+    with_member_routes::<Agent>(app)
+}
+
+/// What a `LoginThrottled` listener writes stands, though the refusal is an error.
+#[laravel::test(app = with_agents_and_a_lockout_log)]
+async fn a_lockout_listeners_write_stands(app: Application) {
+    two_danas().await;
+    let attempt = || log_in(&app, "acme", "/members/login", "dana@example.test", "wrong");
+    for _ in 0..5 {
+        attempt().await.assert_status(422);
+    }
+    attempt().await.assert_status(429);
+
+    let acme = Organization::query()
+        .filter(col("slug").eq("acme"))
+        .first_or_fail()
+        .await
+        .unwrap();
+    let agents = acme.execute(|| Agent::scoped().get()).await.unwrap();
+    assert!(
+        agents
+            .iter()
+            .any(|agent| agent.email == "locked out: dana@example.test")
+    );
 }
 
 /// The README's line for the framework's own limits: `Auth`'s `attempt` and a `Throttle` count in
