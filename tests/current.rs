@@ -27,7 +27,8 @@ use laravel::testing::prelude::*;
 use laravel::validation::Valid;
 use laravel_organization::prelude::*;
 use laravel_organization::{
-    OrganizationConfig, OrganizationServiceProvider, OrganizationSwitched, Resolver, rls,
+    MemberGuard, OrganizationConfig, OrganizationServiceProvider, OrganizationSwitched, Resolver,
+    rls,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -1000,6 +1001,10 @@ where
             route
                 .post("/users/throttled/{how}", user_login)
                 .middleware(Throttle::per_minute(5));
+            // The guard alone, as code outside the package takes it...
+            route
+                .get("/members/guard", member_me::<M>)
+                .middleware(Authenticate::via::<MemberGuard<M>>());
             route.middleware(AuthenticateMember).group(|route| {
                 route.get("/members/me", member_me::<M>);
                 route.get("/members/home", member_home);
@@ -1080,6 +1085,19 @@ async fn members_sign_in_to_their_organization_alone(app: &Application) {
         .await
         .assert_ok()
         .assert_see("dana@acme.test");
+    app.get("/members/guard")
+        .header("host", host("acme"))
+        .with_cookies_from(&dana)
+        .await
+        .assert_ok()
+        .assert_see("dana@acme.test");
+    // Without `AuthenticateMember`'s refusal, her session still signs in nobody at Globex...
+    app.get("/members/guard")
+        .header("host", host("globex"))
+        .header("accept", "application/json")
+        .with_cookies_from(&dana)
+        .await
+        .assert_unauthorized();
     // Her session at Globex, whose member has her key in its own database, or its own number...
     app.get("/members/me")
         .header("host", host("globex"))

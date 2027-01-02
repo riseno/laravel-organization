@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `MemberGuard<M>`, the members' request guard, is public, for code that takes a guard, as `Authenticate::via::<MemberGuard<Member>>()` or an admin panel's.
+
 ## 0.6.1
 
 Released on 2026-12-28.

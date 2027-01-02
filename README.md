@@ -65,6 +65,7 @@ route.middleware(IdentifyOrganization::guests()).group(|route| { // login, SSO: 
     route.post("/login", login);                                  // auth.attempt(..), auth: MemberAuth<Member>
     route.get("/", home).middleware(AuthenticateMember);          // a guest goes to its own /login
 });
+Authenticate::via::<MemberGuard<Member>>();                     // the guard alone, as for an admin panel
 #[in_organization_database]
 #[model]
 pub struct Category { pub id: i64, pub name: String }   // in each organization's database alone
