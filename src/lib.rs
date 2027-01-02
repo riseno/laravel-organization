@@ -96,7 +96,7 @@ pub use events::{
     OwnershipTransferred, ProjectCreated, ProjectRestored, ProjectTrashed, RoleChanged,
 };
 pub use http::current::{Current, without_organization_scope};
-pub use http::members::{AuthenticateMember, MemberAuth, PendingMemberAttempt};
+pub use http::members::{AuthenticateMember, MemberAuth, MemberGuard, PendingMemberAttempt};
 pub use http::middleware::{IdentifyOrganization, RequirePermission, RequireRole, ScopeSession};
 pub use models::audit::Audit;
 pub use models::domains::{Dns, Domain, Domains, FakeDns, SystemDns, TxtRecord};

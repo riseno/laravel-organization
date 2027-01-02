@@ -81,12 +81,50 @@ fn scoped(table: &str) -> Option<&'static ScopedTable> {
         .find(|scoped| scoped.table == table)
 }
 
-/// The guard that reads the member the session keeps for the current organization.
-struct MemberGuard<M>(PhantomData<fn() -> M>);
+/// The [`RequestGuard`] that authenticates an organization's members, for code that takes a
+/// guard: the framework's `Authenticate::via`, or an admin panel's, as Halogen's `Panel::guard`.
+/// [`members`](crate::OrganizationServiceProvider::members) registers it in the container:
+///
+/// ```no_run
+/// use laravel::auth::Authenticate;
+/// use laravel::routing::Router;
+/// use laravel_organization::{IdentifyOrganization, MemberGuard};
+/// # use laravel::model::model;
+/// # #[laravel_organization::in_organization_database]
+/// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct Member { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+///
+/// # async fn dashboard() {}
+/// pub fn routes(route: &mut Router) {
+///     route.middleware(IdentifyOrganization::guests()).group(|route| {
+///         route.get("/", dashboard).middleware(Authenticate::via::<MemberGuard<Member>>());
+///     });
+/// }
+/// ```
+///
+/// Its user is the member [`MemberAuth`] signed in to the current organization, and nobody when no
+/// organization is current, so make one current before it runs. On your own routes prefer
+/// [`AuthenticateMember`](struct@AuthenticateMember), which also refuses a session signed in to
+/// another organization with a `403`, and sends guests to the organization's login page.
+pub struct MemberGuard<M>(PhantomData<fn() -> M>);
 
 impl<M> MemberGuard<M> {
-    const fn new() -> Self {
+    /// The guard for the member model `M`, the one given to
+    /// [`members`](crate::OrganizationServiceProvider::members).
+    #[must_use]
+    pub const fn new() -> Self {
         Self(PhantomData)
+    }
+}
+
+impl<M> Default for MemberGuard<M> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<M> fmt::Debug for MemberGuard<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemberGuard").finish()
     }
 }
 
